@@ -1,7 +1,8 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use host::{
-    HostError, MANIFEST_FILE, boot, builtin, discover, events_json, register_all, services,
+    HostError, MANIFEST_FILE, boot, builtin, diagnostics, discover, events_json, history,
+    register_all, services,
     signing::{parse_verifying_key, verify_manifest},
     status_lines,
     trust::TrustStore,
@@ -26,6 +27,10 @@ commands:
            --trusted-keys (fail closed: an unsigned plugin is refused when the
            flag is given). Without the flag the signature is only checked for
            integrity against the key it carries, not for trust.
+
+  history  print the operation history, newest first: history [--limit N]
+  rollback undo the last plugin operations: rollback [--steps N]
+  doctor   check the installed plugins and exit non-zero on errors
 
 defaults: --plugins ./plugins  --data ./data
 ";
@@ -74,6 +79,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if command == "verify" {
         let directory = plugin.ok_or("verify needs --plugin DIR")?;
         return verify_plugin(&directory, trusted_keys.as_deref());
+    }
+
+    // These commands inspect or repair the plugins directory itself, so they
+    // must run even when a manifest in it does not parse.
+    match command.as_str() {
+        "history" => return print_history(&plugins, &rest),
+        "rollback" => return run_rollback(&plugins, &rest),
+        "doctor" => return run_doctor(&plugins),
+        _ => {}
     }
 
     let registry = Registry::new();
@@ -206,4 +220,117 @@ fn verify_plugin(
         }
     }
     Ok(())
+}
+
+/// Parse `--flag N` and `--flag=N` options (default when absent).
+fn parse_limit(args: &[String], flag: &str, default: usize) -> Result<usize, String> {
+    let mut limit = default;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if let Some(value) = arg
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            limit = value
+                .parse()
+                .map_err(|_| format!("{flag} needs a number, got `{value}`"))?;
+        } else if arg == flag {
+            index += 1;
+            let value = args
+                .get(index)
+                .ok_or_else(|| format!("{flag} needs a number"))?;
+            limit = value
+                .parse()
+                .map_err(|_| format!("{flag} needs a number, got `{value}`"))?;
+        } else {
+            return Err(format!("unexpected argument `{arg}`"));
+        }
+        index += 1;
+    }
+    Ok(limit)
+}
+
+fn describe(entry: &history::Entry) -> String {
+    let from = entry
+        .from_version
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), ToString::to_string);
+    let to = entry
+        .to_version
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), ToString::to_string);
+    let backup = entry
+        .backup
+        .as_ref()
+        .map_or_else(|| "-".to_owned(), |path| path.display().to_string());
+    format!(
+        "{}  {:<9} {:<20} {} -> {}  backup={}  actor={}",
+        entry.at, entry.op, entry.plugin, from, to, backup, entry.actor
+    )
+}
+
+fn print_history(
+    plugins: &std::path::Path,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let limit = parse_limit(args, "--limit", 0)?;
+    let history = history::History::open(plugins)?;
+    for entry in history.entries(limit) {
+        println!("{}", describe(&entry));
+    }
+    Ok(())
+}
+
+fn run_rollback(
+    plugins: &std::path::Path,
+    args: &[String],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let steps = parse_limit(args, "--steps", 1)?;
+    match history::rollback(plugins, steps) {
+        Ok(done) => {
+            for entry in &done {
+                println!("{}", describe(entry));
+            }
+            eprintln!("rolled back {} entr(y/ies)", done.len());
+            Ok(())
+        }
+        Err(error) => {
+            if let HostError::Rollback { done, .. } = &error {
+                for entry in done {
+                    println!("{}", describe(entry));
+                }
+                eprintln!("rolled back {} entr(y/ies) before stopping", done.len());
+            }
+            Err(error.into())
+        }
+    }
+}
+
+fn run_doctor(plugins: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {
+    let report = diagnostics::diagnose(plugins);
+    for issue in &report.issues {
+        let plugin = issue
+            .plugin
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), ToString::to_string);
+        println!(
+            "{:<8} {:<6} {:<20} {}",
+            issue.severity.as_str(),
+            issue.code,
+            plugin,
+            issue.message
+        );
+    }
+    if report.ok() {
+        eprintln!("doctor: ok ({} warning(s))", report.warnings());
+        Ok(())
+    } else {
+        eprintln!(
+            "doctor: {} error(s), {} warning(s)",
+            report.errors(),
+            report.warnings()
+        );
+        std::process::exit(1);
+    }
 }
