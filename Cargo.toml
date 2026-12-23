@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/kernel", "crates/host", "crates/plugin-sdk"]
+members = [
+    "crates/kernel",
+    "crates/host",
+    "crates/plugin-sdk",
+    "plugins/hello-tool",
+]
 
 [workspace.package]
 version = "0.1.0"
