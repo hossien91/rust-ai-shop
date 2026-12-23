@@ -81,6 +81,7 @@ mod capability;
 mod context;
 mod error;
 mod plugin;
+mod runtime;
 
 #[cfg(feature = "wasm")]
 pub mod wasm;
@@ -91,6 +92,7 @@ pub use context::{
 };
 pub use error::PluginError;
 pub use plugin::{Plugin, Tool, unsupported};
+pub use runtime::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox};
 
 #[cfg(test)]
 mod tests;
