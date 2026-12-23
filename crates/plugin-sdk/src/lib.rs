@@ -47,6 +47,8 @@
 //!             provides: Default::default(),
 //!             requires: Default::default(),
 //!             capabilities: Default::default(),
+//!             signature: None,
+//!             host_min: None,
 //!         }
 //!     }
 //!

@@ -67,4 +67,7 @@ pub enum KernelError {
         from: String,
         to: String,
     },
+
+    #[error("plugin needs host >= {required} but this host is {host}")]
+    HostTooOld { host: String, required: String },
 }

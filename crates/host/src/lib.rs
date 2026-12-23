@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod builtin;
+pub mod signing;
+pub mod trust;
 
 use std::{
     fs,
@@ -35,6 +37,35 @@ pub enum HostError {
     },
     #[error(transparent)]
     Kernel(#[from] KernelError),
+    #[error("plugin `{plugin}` has no signature")]
+    Unsigned { plugin: String },
+    #[error("plugin `{plugin}` uses unsupported signature algorithm `{algorithm}`")]
+    UnsupportedAlgorithm { plugin: String, algorithm: String },
+    #[error("plugin `{plugin}` is signed by untrusted key `{public_key}`")]
+    UnknownKey { plugin: String, public_key: String },
+    #[error("plugin `{plugin}` has a bad signature: the manifest was modified")]
+    BadSignature { plugin: String },
+    #[error("decoding the {field} from base64: {source}")]
+    Base64 {
+        field: &'static str,
+        #[source]
+        source: base64::DecodeError,
+    },
+    #[error("invalid {field}: {message}")]
+    InvalidKey {
+        field: &'static str,
+        message: String,
+    },
+    #[error("invalid signature: {message}")]
+    InvalidSignature { message: String },
+    #[error("reading trusted keys from {path}: {source}")]
+    TrustStoreIo {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("parsing trusted keys from {path}: {message}")]
+    TrustStore { path: PathBuf, message: String },
 }
 
 /// A manifest together with where it was found.

@@ -139,6 +139,8 @@ pub fn install(registry: &Registry, data_dir: &Path) -> std::io::Result<Builtins
                 provides: [("log".to_owned(), version())].into(),
                 requires: Default::default(),
                 capabilities: [Capability::Log].into(),
+                signature: None,
+                host_min: None,
             })
             .map_err(kernel_error)?;
         registry
@@ -169,6 +171,8 @@ pub fn install(registry: &Registry, data_dir: &Path) -> std::io::Result<Builtins
                     Capability::Fs(vec![data_dir.display().to_string()]),
                 ]
                 .into(),
+                signature: None,
+                host_min: None,
             })
             .map_err(kernel_error)?;
         registry

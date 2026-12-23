@@ -27,6 +27,6 @@ pub use capability::Capability;
 pub use error::KernelError;
 pub use event::LifecycleEvent;
 pub use id::PluginId;
-pub use manifest::Manifest;
+pub use manifest::{Manifest, Signature};
 pub use registry::{PluginState, PluginSummary, Registry, ServiceInfo};
 pub use service::Service;
