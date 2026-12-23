@@ -1,10 +1,39 @@
 # نقشه راه rust-ai-shop
 
-**هدف:** یک هستهٔ Rust که ایجنت مغز آن است و همه‌چیز دیگر (ابزارها، فروشگاه، پلاگین‌ها، درگاه‌ها) به‌صورت پلاگین به آن متصل می‌شود، بدون بیلد مجدد اپ قابل تغییر/آپدیت/عیب‌یابی باشد، و zenproxy را هم اجرا کند.
+**هدف:** یک هستهٔ Rust که فقط **رجیستری** است و همهٔ قابلیت‌ها (ایجنت، مدل، ابزارها، فروشگاه، MCP، درگاه‌ها، zenproxy، aether) به‌صورت پلاگین روی آن سوار می‌شوند؛ نصب/حذف/آپدیت/عیب‌یابی بدون بیلد مجدد اپ.
 
 **اپ مرجع:** `leverpol9797/ai-shop-manager` (اندروید Kotlin/Compose، ۸ ماژول Gradle، موتور KMP Agent Runtime). این ریپو فقط برای خواندن و مقایسه است؛ بازنویسی اینجاست.
 
-**وضعیت:** پیش‌نویس نقشه؛ تصمیم‌ها در بخش ۹ باید تأیید شوند.
+**وضعیت:** پیش‌نویس نقشه با تصمیم «هسته = فقط رجیستری».
+
+---
+
+## ۰. اصل حاکم: هسته فقط رجیستری است
+
+هسته (`crates/kernel`) هیچ منطق دامنه‌ای ندارد. نه ایجنت، نه کلاینت مدل، نه ابزار، نه فروشگاه، نه شبکه، نه ذخیره‌سازی و نه async runtime. فقط این چهار مسئولیت:
+
+1. **رجیستری سرویس‌ها:** ثبت و یافتن سرویس با نام و نسخه (`provide` / `require`).
+2. **رجیستری پلاگین‌ها:** manifest، شناسه، نسخه، وابستگی‌ها، فعال/غیرفعال، چرخهٔ عمر.
+3. **مجوز قابلیت‌ها:** هر پلاگین فقط capabilityهای صریح را می‌گیرد.
+4. **رویدادها:** `loaded` / `started` / `stopped` / `failed` برای لاگ و عیب‌یابی.
+
+اگر کدی به I/O، شبکه، مدل، ابزار یا UI نیاز دارد، جای آن **پلاگین** است، نه kernel.
+
+```rust
+pub trait Service: Send + Sync + 'static {}
+
+impl Registry {
+    pub fn provide<T: Service>(&self, name: &str, version: Version, service: Arc<T>) -> Result<()>;
+    pub fn require<T: Service>(&self, name: &str) -> Result<Arc<T>>;
+    pub fn register(&self, manifest: Manifest) -> Result<PluginId>;
+    pub fn grant(&self, plugin: PluginId, capability: Capability) -> Result<()>;
+    pub fn start(&self, plugin: PluginId) -> Result<()>;
+}
+```
+
+**قاعدهٔ بوت‌استرپ:** `host` برای بالا آوردن اولین پلاگین به یک runtime پایه نیاز دارد؛ این runtime بوت‌استرپ در `host` تعبیه می‌شود و بعد از بالا آمدن، خودِ runtime هم می‌تواند به‌صورت پلاگین جایگزین شود.
+
+**تست معماری (در CI):** `cargo tree -p kernel` فقط وابستگی‌های خالص (مثل `serde`/`semver`/`thiserror`) را نشان دهد؛ هر کلمه از `agent`، `openai`، `woo`، `reqwest`، `tokio` در سورس kernel وجود نداشته باشد.
 
 ---
 
@@ -12,31 +41,34 @@
 
 | موضوع | پروژه | ستاره | نتیجهٔ بررسی برای ما |
 |---|---|---|---|
-| پلاگین WASM | [extism](https://github.com/extism/extism) | ۵٬۸۹۱ | لایهٔ سندباکس روی wasmtime ؛ بهترین گزینه برای «همه‌چیز پلاگین» |
+| پلاگین WASM | [extism](https://github.com/extism/extism) | ۵٬۸۹۱ | لایهٔ سندباکس روی wasmtime؛ بهترین گزینه برای «همه‌چیز پلاگین» |
 | runtime WASM | [wasmtime](https://github.com/bytecodealliance/wasmtime) | ۱۹٬۰۳۴ | اندروید رسماً پشتیبانی می‌شود ولی «کم‌آزمایش»؛ باید روی CI واقعاً بیلد شود |
-| async | [tokio](https://github.com/tokio-rs/tokio) | ۳۴٬۱۹۵ | پایهٔ شبکه/فرآیند در هسته |
-| MCP | [rust-sdk](https://github.com/modelcontextprotocol/rust-sdk) | ۴٬۲۷۲ | رسمی و فعال؛ کلاینت MCP هسته |
-| کلاینت LLM | [rig](https://github.com/0xPlaygrounds/rig) | ۹٬۵۳۰ | فعال؛ ولی مسیر OpenAI-compatible را خودمان هم می‌توانیم با `reqwest` بزنیم |
-| کلاینت LLM | [rust-genai](https://github.com/jeremychone/rust-genai) | ۹۸۱ | چند-پرووایدری؛ گزینهٔ جایگزین |
-| ایجنت Rust | [chidori](https://github.com/ThousandBirdsInc/chidori) | ۱٬۳۷۱ | durable/resumable؛ الگوی خوب برای حلقهٔ ایجنت |
+| async | [tokio](https://github.com/tokio-rs/tokio) | ۳۴٬۱۹۵ | پایهٔ شبکه/فرآیند در host و پلاگین‌های native |
+| MCP | [rust-sdk](https://github.com/modelcontextprotocol/rust-sdk) | ۴٬۲۷۲ | رسمی و فعال؛ کلاینت MCP به‌صورت پلاگین |
+| کلاینت LLM | [rig](https://github.com/0xPlaygrounds/rig) | ۹٬۵۳۰ | فعال؛ ولی مسیر OpenAI-compatible را خودمان هم با `reqwest` می‌زنیم |
+| کلاینت LLM | [rust-genai](https://github.com/jeremychone/rust-genai) | ۹۸۱ | چند-پرووایدری؛ گزینهٔ جایگزین برای پلاگین مدل |
+| ایجنت Rust | [chidori](https://github.com/ThousandBirdsInc/chidori) | ۱٬۳۷۱ | durable/resumable؛ الگوی خوب برای پلاگین ایجنت |
 | ایجنت Rust | [mobius](https://github.com/citizenhicks/mobius) | ۷۰۱ | کوچک و embedded؛ نزدیک‌ترین فلسفه به درخواست ما |
 | Node کامل | [nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile) | ۸۹۹ | تنها راه بالغ برای اجرای مستقیم zenproxy (Node 18، ریلیز ۲۰۲۴) |
 | JS سبک | [deno](https://github.com/denoland/deno) | ۱۰۹٬۱۶۷ | Rust؛ برای اندروید باید خودمان بیلد کنیم؛ deno_core برای پلاگین JS |
 | JS سبک | [rquickjs](https://github.com/DelSkayn/rquickjs) | ۱٬۰۹۲ | اتصال Rust به QuickJS؛ سبک ولی بدون Node |
 
-## ۲. تصمیم‌های معماری (پیشنهادی)
+## ۲. تصمیم‌های معماری
 
 | موضوع | تصمیم | دلیل |
 |---|---|---|
 | زبان هسته | Rust (edition 2024، آخرین stable) | ایمنی، async، native اندروید |
+| **هسته** | **فقط رجیستری (`kernel`)، بدون I/O و بدون دامنه** | **خواست کاربر؛ هر قابلیت پلاگین** |
 | چارچوب اپ اندروید | Kotlin/Compose به‌عنوان پوسته؛ هسته Rust از طریق JNI | بازنویسی UI اندروید در Rust یعنی از دست دادن Compose و Keystore/Room |
-| مرز پلاگین | WASM با [extism](https://github.com/extism/extism) + capability-based host functions | سندباکس واقعی، هر دو جهت (Rust/JS/Go ...) |
-| موتور ایجنت | خودمان، الگوگرفته از [mobius](https://github.com/citizenhicks/mobius) و [chidori](https://github.com/ThousandBirdsInc/chidori) | API دقیق برای turn/approval/session مثل KMP فعلی |
-| کلاینت مدل | OpenAI-compatible با `reqwest`؛ [rig](https://github.com/0xPlaygrounds/rig) اختیاری | اپ فعلی همین پروتکل را می‌خواهد |
-| MCP | [rust-sdk](https://github.com/modelcontextprotocol/rust-sdk) | رسمی |
-| ذخیره‌سازی | SQLite (rusqlite) یا JSONL برای لاگ/نشست | همان دادهٔ اپ فعلی |
-| تنظیمات/کلیدها | Keystore اندروید از طریق پوسته Kotlin؛ در Rust فقط یک trait | کلید هرگز در Rust یا فایل‌های معمولی نماند |
-| اجرای zenproxy | فرآیند Node از طریق nodejs-mobile (ABI arm64) به‌عنوان یک «پلاگین native» | همان کد فعلی بدون بازنویسی |
+| مرز پلاگین | WASM با [extism](https://github.com/extism/extism) + host functionهای capability-based | سندباکس واقعی، پلاگین به هر زبان (Rust/JS/Go...) |
+| ایجنت | پلاگین `agent` (حلقهٔ نوبت، registry ابزار، تأیید، نشست) | قابل حذف/تعویض/آپدیت بدون بیلد |
+| کلاینت مدل | پلاگین `model-openai` با `reqwest`؛ [rig](https://github.com/0xPlaygrounds/rig) اختیاری | اپ فعلی همین پروتکل را می‌خواهد |
+| MCP | پلاگین `mcp` با [rust-sdk](https://github.com/modelcontextprotocol/rust-sdk) | رسمی |
+| ذخیره‌سازی | پلاگین `storage-sqlite` (rusqlite) یا JSONL | قابل تعویض بدون دست‌زدن به هسته |
+| تنظیمات/کلیدها | Keystore اندروید از طریق پوسته Kotlin؛ در Rust فقط trait | کلید هرگز در Rust یا فایل‌های معمولی نماند |
+| اجرای zenproxy | پلاگین native: فرآیند Node از nodejs-mobile (arm64) | همان کد فعلی بدون بازنویسی |
+| aether | پلاگین native با باینری‌های arm64 | بدون بیلد هسته |
+| UI | Kotlin/Compose (پوسته)؛ هیچ UI در Rust | Compose، فونت فارسی، RTL و Keystore |
 
 ## ۳. ساختار crateها
 
@@ -44,69 +76,85 @@
 rust-ai-shop/
   Cargo.toml            (workspace)
   crates/
-    core/               # types: ids, messages, items, errors (no I/O)
-    agent/              # the agent loop: turn, tools registry, approvals, session
-    runtime-host/       # extism plugin host + capability grants
-    runtime-openai/     # OpenAI-compatible model client
-    store-woo/          # WooCommerce client (module)
-    mcp/                # MCP client
-    gateway/            # channel adapters (telegram/bale/rubika) later
-    node-host/          # runs nodejs-mobile for plugins that need Node
-    android-bridge/     # JNI entry points (cdylib) used by the Kotlin shell
-  apps/
-    android/            # Kotlin/Compose shell (reference: ai-shop-manager)
-    server/             # optional Ubuntu VPS binary
+    kernel/             # فقط رجیستری: سرویس، پلاگین، capability، رویداد (no I/O)
+    host/               # باینری/کتابخانهٔ بوت: بارگذاری manifest، اجرای پلاگین‌ها، CLI/JSON-RPC
+    host-android/       # JNI (cdylib) برای پوستهٔ Kotlin
   plugins/
-    hello-tool/         # sample WASM plugin
+    runtime-wasm/       # سندباکس WASM (extism) به‌عنوان پلاگین سیستمی
+    runtime-native/     # مدیریت sidecarهای native (Node، aether)
+    config/             # خواندن تنظیمات
+    storage-sqlite/     # پایگاه داده و لاگ
+    model-openai/       # کلاینت مدل سازگار با OpenAI
+    agent/              # حلقهٔ ایجنت، turn، approval، session
+    tool-fs/            # ابزار فایل محدود به workspace
+    tool-shell/         # اجرای shell با تأیید
+    tool-logs/          # خواندن لاگ ساختاریافته
+    tool-system/        # وضعیت سیستم/منابع
+    mcp/                # کلاینت MCP
+    store-woo/          # عملیات فروشگاه ووکامرس
+    zenproxy/           # پلاگین native: zenproxy روی Node
+    aether/             # پلاگین native: aether
+    gateway-telegram/   # درگاه پیام‌رسان (نمونه)
+  apps/
+    android/            # پوستهٔ Kotlin/Compose (رفرنس: ai-shop-manager)
+    server/             # باینری اختیاری Ubuntu VPS
 ```
 
-قواعد وابستگی (همان مدل اپ فعلی): `core` به هیچ crate؛ `agent` → `core`; بقیه → `core` (+ `agent` اگر لازم)؛ هرگز `android-bridge` از featureها import نشود.
+**قواعد وابستگی:** `kernel` به هیچ crate داخلی وابسته نیست. پلاگین‌ها فقط به `kernel` (و کتابخانه‌های خودشان) وابسته‌اند. `host` به `kernel` وابسته است. هیچ پلاگینی به `host` وابسته نیست. `host-android` فقط نقاط ورود JNI را صادر می‌کند.
 
 ## ۴. مراحل
 
 | فاز | کار | معیار پذیرش |
 |---|---|---|
-| ۰ | Scaffold: workspace، CI اندروید (NDK arm64)، یک تست | CI سبز، APK با یک library Rust |
-| ۱ | `core`: types و traitهای ابزار/پیام/خطا | تست واحد؛ هیچ I/O در core |
-| ۲ | `runtime-host`: بارگذاری WASM با extism، manifest، capability (log، kv، http محدود) | یک پلاگین نمونه اجرا و تست می‌شود |
-| ۳ | `agent`: حلقهٔ نوبت، registry ابزار، تأیید (hash آرگومان)، نشست | تست‌های JVM/Rust؛ رفتار مشابه اپ فعلی |
-| ۴ | `runtime-openai` + JNI: پوستهٔ Kotlin یک نوبت واقعی اجرا می‌کند | روی emulator/دستگاه، پاسخ مدل واقعی |
-| ۵ | پلاگین‌های ابزار: logs، filesystem محدود، shell با تأیید، system status | هر ابزار یک پلاگین WASM؛ نصب/حذف بدون بیلد |
-| ۶ | `store-woo` به‌صورت پلاگین/ماژول | همان عملیات فروشگاه اپ فعلی |
-| ۷ | `node-host` (nodejs-mobile arm64) + نصب zenproxy به‌عنوان پلاگین native | zenproxy داخل اپ بالا بیاید و `/health` جواب دهد |
-| ۸ | aether: باینری‌های arm64 در assets، فرآیند و تنظیمات (کلیدها Keystore) | SOCKS5 محلی روی دستگاه |
-| ۹ | به‌روزرسانی/عیب‌یابی: نصب پلاگین از فایل/URL، نسخه‌ها، لاگ ساختاریافته، rollback | یک پلاگین بدون بیلد APK ارتقا یا برگشت داده شود |
-| ۱۰ | Gateway (تلگرام/بله/روبیکا) به‌صورت پلاگین | پیام از تلگرام به ایجنت برسد |
-| ۱۱ | حالت سرور Ubuntu (`apps/server`) | همان هسته روی VPS |
+| ۰ | Scaffold: workspace، `kernel` با رجیستری سرویس/پلاگین + تست‌های واحد، `host` که یک manifest داخلی را ثبت می‌کند، CI | CI سبز؛ `cargo test -p kernel` |
+| ۱ | `kernel` نهایی: نسخه‌بندی، حل وابستگی، capability، رویدادهای چرخهٔ عمر، تست معماری | هیچ وابستگی سنگین در kernel؛ تست حل تعارض نسخه |
+| ۲ | `host`: loader، manifest (TOML)، نصب از پوشه/URL، enable/disable، rollback، لاگ | نصب/حذف یک پلاگین بدون بیلد host |
+| ۳ | `runtime-wasm` (extism) + host functionهای لاگ، kv، http محدود + پلاگین نمونه `hello` | پلاگین WASM اجرا و تست می‌شود |
+| ۴ | `runtime-native`: مدیریت sidecar با manifest امضاشده | یک sidecar آزمایشی نصب/اجرا/توقف |
+| ۵ | `config` + `storage-sqlite` + trait `Secrets` متصل به Keystore در پوسته | دادهٔ ماندگار و کلید امن |
+| ۶ | `model-openai` + `agent` + `host-android` (JNI): پوسته یک نوبت واقعی اجرا می‌کند | روی شبیه‌ساز/دستگاه، پاسخ واقعی مدل |
+| ۷ | `tool-fs`، `tool-shell`، `tool-logs`، `tool-system` | هر ابزار یک پلاگین مستقل؛ نصب/حذف بدون بیلد |
+| ۸ | `mcp` | اتصال به یک سرور MCP و فراخوانی ابزار |
+| ۹ | `store-woo` | همان عملیات فروشگاه اپ فعلی |
+| ۱۰ | `zenproxy` (nodejs-mobile arm64) | zenproxy داخل اپ بالا بیاید و `/health` جواب دهد |
+| ۱۱ | `aether` (باینری arm64 در assets) | SOCKS5 محلی روی دستگاه |
+| ۱۲ | `gateway-telegram` | پیام از تلگرام به ایجنت برسد |
+| ۱۳ | `apps/server` | همان هسته روی VPS اوبونتو |
 
 ## ۵. مدل امنیت
 
 - پلاگین‌ها WASM سندباکس‌شده با capability صریح: `log`, `kv`, `http(hosts)`, `fs(scope)`, `process(spawn با تأیید)`.
-- پلاگین native (node/aether) با manifest امضاشده و تأیید کاربر نصب می‌شود؛ نه هر فایل دلخواه.
+- پلاگین native (Node/aether) با manifest امضاشده و تأیید کاربر نصب می‌شود؛ نه هر فایل دلخواه.
+- هسته هیچ کد پلاگینی را خودش اجرا نمی‌کند؛ تنها درِ ورود، host functionها هستند.
 - مدل هرگز تأیید نمی‌دهد؛ تأیید به hash آرگومان‌ها گره خورده (همان اصل اپ فعلی).
-- کلیدها فقط در Keystore اندروید (پوسته Kotlin)؛ هیچ کلیدی در Rust یا فایل‌های dep نیست.
+- کلیدها فقط در Keystore اندروید (پوسته Kotlin)؛ هیچ کلیدی در Rust یا فایل‌های dep نماند.
+- هر پلاگین manifest نسخه/هش/امضا دارد؛ به‌روزرسانی فقط با تطبیق امضا.
 
 ## ۶. ریسک‌ها و کاهش
 
 | ریسک | کاهش |
 |---|---|
-| wasmtime روی اندروید «کم‌آزمایش» است | فاز ۰/۲ روی CI واقعاً بیلد و اجرا شود؛ اگر شکست خورد، جایگزین: wasmer یا QuickJS-WASM |
+| wasmtime روی اندروید «کم‌آزمایش» است | فاز ۰/۳ روی CI واقعاً بیلد و اجرا شود؛ اگر شکست خورد، جایگزین: wasmer یا QuickJS-WASM |
 | nodejs-mobile از Node 18 قدیمی است | فقط برای پلاگین Node؛ هسته مستقل است؛ امکان بیلد سفارشی در آینده |
 | حجم APK (arm64 Node ~۶۰MB) | فقط arm64؛ Node فقط اگر پلاگین Node نصب شود |
-| JNI و دو زبان | مرز باریک: فقط `android-bridge` با چند تابع |
+| JNI و دو زبان | مرز باریک: فقط `host-android` با چند تابع |
 | aether کلید WireGuard دارد | Keystore + فایل داخلی؛ هرگز در APK یا git |
+| هستهٔ «فقط رجیستری» نتواند کافی باشد | سرویس‌های سیستمی (runtime، config، storage) هم پلاگین‌اند؛ bootstrap حداقلی در host |
 
 ## ۷. معیار نهایی «موفق»
 
-1. یک هستهٔ Rust که ابزارها و پلاگین‌ها را از registry می‌گیرد.
+1. `kernel` فقط رجیستری باشد (تست معماری CI) و هیچ کلمه‌ای از دامنه در آن نباشد.
 2. نصب/حذف/آپدیت یک پلاگین بدون بیلد APK.
-3. اجرای zenproxy داخل اپ.
-4. ایجنت بتواند فایل‌ها را ویرایش کند، تست اجرا کند، لاگ بخواند و خودش یک پلاگین بنویسد و (با تأیید) نصب کند.
-5. همان هسته روی Ubuntu VPS هم اجرا شود.
+3. با خاموش‌کردن پلاگین `agent`، اپ باز شود و رجیستری/ذخیره‌سازی کار کند.
+4. اجرای zenproxy داخل اپ.
+5. ایجنت بتواند فایل‌ها را ویرایش کند، تست اجرا کند، لاگ بخواند و خودش یک پلاگین بنویسد و (با تأیید) نصب کند.
+6. همان هسته روی Ubuntu VPS هم اجرا شود.
 
-## ۸. تصمیم‌های اولیه برای فاز ۰
+## ۸. تصمیم‌های فاز ۰
 
-1. شروع با `:engine` در همین اپ فعلی (JNI در `ai-shop-manager`) یا کل اپ جدید از صفر در `rust-ai-shop`؟ (پیشنهاد: ریپوی جدید، اپ فعلی فقط رفرنس)
-2. ABI: فقط `arm64-v8a` در ابتدا؟
-3. برای zenproxy: nodejs-mobile یا Deno؟
-4. موتور WASM: extism/wasmtime را اول امتحان کنیم یا wasmer؟
+1. ریپوی جدید `rust-ai-shop` از صفر؛ اپ فعلی فقط رفرنس. (تأیید شد)
+2. ABI: فقط `arm64-v8a` در ابتدا. (تأیید شد)
+3. UI: Kotlin/Compose به‌عنوان پوسته. (تأیید شد)
+4. هسته: فقط رجیستری؛ ایجنت و مدل و ابزار پلاگین. (تأیید شد)
+5. runtime بوت‌استرپ اولیه: extism/wasmtime؛ در صورت شکست روی اندروید، wasmer یا QuickJS-WASM.
+6. برای zenproxy: nodejs-mobile به‌عنوان پلاگین native؛ Deno فقط اگر nodejs-mobile جواب نداد.
