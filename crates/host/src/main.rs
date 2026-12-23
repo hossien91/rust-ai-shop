@@ -29,7 +29,8 @@ commands:
   disable ID        disable a plugin without uninstalling it
   update --from DIR install or update a plugin from a directory, keeping its enabled flag
   log               print the built-in JSONL log
-  kv                read/write the built-in storage: kv get KEY | kv set KEY VALUE | kv del KEY  verify            check one plugin's manifest: host_min, and its signature against
+  kv                read/write the built-in storage: kv get KEY | kv set KEY VALUE | kv del KEY
+  verify            check one plugin's manifest: host_min, and its signature against
                     --trusted-keys (fail closed when the flag is given)
   history           print the operation history, newest first: history [--limit N]
   rollback          undo the last plugin operations: rollback [--steps N]
