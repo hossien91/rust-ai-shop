@@ -7,6 +7,8 @@
 #![forbid(unsafe_code)]
 
 pub mod builtin;
+pub mod diagnostics;
+pub mod history;
 
 use std::{
     fs,
@@ -16,8 +18,13 @@ use std::{
 use kernel::{KernelError, LifecycleEvent, Manifest, PluginId, Registry, ServiceInfo};
 use thiserror::Error;
 
+use crate::history::{Entry, Op};
+
 /// File name every plugin directory carries.
 pub const MANIFEST_FILE: &str = "plugin.toml";
+
+/// The host version the diagnostics compare `host_min` against.
+pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Error)]
 pub enum HostError {
@@ -32,6 +39,31 @@ pub enum HostError {
         path: PathBuf,
         #[source]
         source: toml::de::Error,
+    },
+    #[error("parsing history {path}, line {line}: {source}")]
+    History {
+        path: PathBuf,
+        line: usize,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("encoding history {path}: {source}")]
+    HistoryEncode {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error(
+        "rollback stopped at `{op}` of `{plugin}` ({reason}); {remaining} entr(y/ies) left untouched"
+    )]
+    Rollback {
+        /// Entries already undone, oldest undo first.
+        done: Vec<Entry>,
+        op: Op,
+        plugin: PluginId,
+        /// Entries that were not touched, including the failing one.
+        remaining: usize,
+        reason: String,
     },
     #[error(transparent)]
     Kernel(#[from] KernelError),
