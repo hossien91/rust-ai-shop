@@ -16,6 +16,7 @@ ed25519-dalek = "3.0.0"
 extism = "1.42.0"
 flate2 = "1.1.11"
 kernel = { workspace = true }
+plugin-sdk = { path = "../plugin-sdk" }
 rustls = { version = "0.23.49", default-features = false, features = ["ring"] }
 semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
