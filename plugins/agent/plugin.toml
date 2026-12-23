@@ -1,0 +1,9 @@
+# Sample manifest-only plugin: shows a dependency on a service that the
+# host provides. Real agent behaviour ships as a plugin in a later phase.
+id = "agent"
+name = "Agent loop"
+version = "0.1.0"
+capabilities = ["log", "kv", "http:api.openai.com"]
+
+[requires]
+storage = "^1"

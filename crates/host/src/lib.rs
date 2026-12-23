@@ -1,0 +1,168 @@
+//! # host
+//!
+//! Boots the [`kernel`] registry: reads plugin manifests from a directory,
+//! registers them, grants what the user allows and starts them in dependency
+//! order. It owns all I/O; the kernel owns none.
+
+#![forbid(unsafe_code)]
+
+pub mod builtin;
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use kernel::{KernelError, LifecycleEvent, Manifest, PluginId, Registry, ServiceInfo};
+use thiserror::Error;
+
+/// File name every plugin directory carries.
+pub const MANIFEST_FILE: &str = "plugin.toml";
+
+#[derive(Debug, Error)]
+pub enum HostError {
+    #[error("reading {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("parsing {path}: {source}")]
+    Manifest {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error(transparent)]
+    Kernel(#[from] KernelError),
+}
+
+/// A manifest together with where it was found.
+#[derive(Debug, Clone)]
+pub struct DiscoveredPlugin {
+    pub manifest: Manifest,
+    pub directory: PathBuf,
+}
+
+fn read_manifest(directory: &Path) -> Result<DiscoveredPlugin, HostError> {
+    let path = directory.join(MANIFEST_FILE);
+    let text = fs::read_to_string(&path).map_err(|source| HostError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let manifest: Manifest = toml::from_str(&text).map_err(|source| HostError::Manifest {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(DiscoveredPlugin {
+        manifest,
+        directory: directory.to_path_buf(),
+    })
+}
+
+/// Every plugin under `root`, sorted by id so discovery is deterministic.
+/// Directories without a `plugin.toml` are skipped.
+pub fn discover(root: &Path) -> Result<Vec<DiscoveredPlugin>, HostError> {
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(source) => {
+            return Err(HostError::Io {
+                path: root.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let mut plugins = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|source| HostError::Io {
+            path: root.to_path_buf(),
+            source,
+        })?;
+        let directory = entry.path();
+        if directory.is_dir() && directory.join(MANIFEST_FILE).is_file() {
+            plugins.push(read_manifest(&directory)?);
+        }
+    }
+    plugins.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    Ok(plugins)
+}
+
+/// Register every discovered plugin. Capabilities are not granted here: the
+/// caller decides per plugin, exactly like the approval flow in the app.
+pub fn register_all(
+    registry: &Registry,
+    plugins: &[DiscoveredPlugin],
+) -> Result<Vec<PluginId>, HostError> {
+    let mut ids = Vec::new();
+    for plugin in plugins {
+        ids.push(registry.register(plugin.manifest.clone())?);
+    }
+    Ok(ids)
+}
+
+/// Load and start every registered plugin in dependency order, skipping the
+/// ones already started (such as the built-ins). A plugin that fails is
+/// marked failed and does not stop the others.
+pub fn boot(registry: &Registry) -> Result<Vec<PluginId>, HostError> {
+    let order = registry.startup_order()?;
+    let mut started = Vec::new();
+    for plugin in order {
+        if registry
+            .plugin(&plugin)
+            .is_some_and(|summary| summary.state == kernel::PluginState::Started)
+        {
+            continue;
+        }
+        if let Err(error) = registry
+            .load(&plugin)
+            .and_then(|()| registry.start(&plugin))
+        {
+            registry.fail(&plugin, error.to_string())?;
+            continue;
+        }
+        started.push(plugin);
+    }
+    Ok(started)
+}
+
+/// Human-readable one-line status per plugin.
+pub fn status_lines(registry: &Registry) -> Vec<String> {
+    registry
+        .plugins()
+        .into_iter()
+        .map(|plugin| {
+            format!(
+                "{:<20} {:<10} v{} provides=[{}] requires=[{}]",
+                plugin.id,
+                plugin.state.label(),
+                plugin.version,
+                plugin.provides.join(","),
+                plugin.requires.join(","),
+            )
+        })
+        .collect()
+}
+
+/// Services currently published, for the CLI.
+pub fn services(registry: &Registry) -> Vec<ServiceInfo> {
+    let mut names: Vec<String> = registry
+        .plugins()
+        .into_iter()
+        .flat_map(|plugin| plugin.provides)
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+        .into_iter()
+        .filter_map(|name| registry.service(&name))
+        .collect()
+}
+
+/// Events as JSON lines, for logs.
+pub fn events_json(events: &[LifecycleEvent]) -> Vec<String> {
+    events
+        .iter()
+        .filter_map(|event| serde_json::to_string(event).ok())
+        .collect()
+}

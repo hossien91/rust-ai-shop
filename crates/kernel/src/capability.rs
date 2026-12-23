@@ -1,0 +1,78 @@
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+use crate::KernelError;
+
+/// A permission a plugin can ask for in its manifest and be granted at
+/// runtime. The kernel only stores grants; the host functions that enforce
+/// them live in the plugin runtime.
+///
+/// Manifests write capabilities as strings: `"log"`, `"kv"`, `"process"`,
+/// `"http:api.example.com,cdn.example.com"` or `"fs:/data/workspace"`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Capability {
+    /// Write to the structured log.
+    Log,
+    /// Keep small values in the host key-value store.
+    Kv,
+    /// Talk HTTP to the listed hosts only.
+    Http(Vec<String>),
+    /// Read and write files under the listed roots only.
+    Fs(Vec<String>),
+    /// Read named secrets (API keys, tokens) from the host secret store. The
+    /// values themselves never enter the plugin's memory beyond the call.
+    Secrets,
+    /// Spawn processes (always behind a user approval).
+    Process,
+}
+
+impl Capability {
+    fn parse(text: &str) -> Result<Self, KernelError> {
+        let (kind, rest) = text
+            .split_once(':')
+            .map_or((text, ""), |(kind, rest)| (kind, rest));
+        let list = || -> Vec<String> {
+            rest.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_owned)
+                .collect()
+        };
+        match (kind.trim(), rest.is_empty()) {
+            ("log", _) => Ok(Self::Log),
+            ("kv", _) => Ok(Self::Kv),
+            ("secrets", _) => Ok(Self::Secrets),
+            ("process", _) => Ok(Self::Process),
+            ("http", false) => Ok(Self::Http(list())),
+            ("fs", false) => Ok(Self::Fs(list())),
+            _ => Err(KernelError::InvalidCapability(text.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for Capability {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Log => f.write_str("log"),
+            Self::Kv => f.write_str("kv"),
+            Self::Http(hosts) => write!(f, "http:{}", hosts.join(",")),
+            Self::Fs(roots) => write!(f, "fs:{}", roots.join(",")),
+            Self::Secrets => f.write_str("secrets"),
+            Self::Process => f.write_str("process"),
+        }
+    }
+}
+
+impl Serialize for Capability {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Capability {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}

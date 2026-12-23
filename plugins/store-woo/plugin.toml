@@ -1,0 +1,13 @@
+# WooCommerce is a plugin: it talks REST wc/v3 to the shop domain only,
+# reads consumer key/secret from the Keystore-backed secrets service, and
+# asks for approval before anything that writes.
+id = "store-woo"
+name = "WooCommerce store"
+version = "0.1.0"
+capabilities = ["log", "kv", "http:shop.example.com", "secrets"]
+
+[provides]
+store = "1.0.0"
+
+[requires]
+storage = "^1"
