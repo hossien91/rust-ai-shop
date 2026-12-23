@@ -11,6 +11,8 @@ name = "rust-ai-shop"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.23.1"
+ed25519-dalek = "3.0.0"
 flate2 = "1.1.11"
 kernel = { workspace = true }
 rustls = { version = "0.23.49", default-features = false, features = ["ring"] }

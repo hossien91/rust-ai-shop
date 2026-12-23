@@ -40,6 +40,8 @@ impl Plugin for GreeterPlugin {
             provides,
             requires: BTreeMap::new(),
             capabilities,
+            signature: None,
+            host_min: None,
         }
     }
 

@@ -44,6 +44,8 @@ fn manifest(plugin: &str, provides: &[(&str, &str)], requires: &[(&str, &str)]) 
         capabilities: [Capability::Log, Capability::Http(vec!["shop.test".into()])]
             .into_iter()
             .collect(),
+        signature: None,
+        host_min: None,
     }
 }
 
@@ -382,4 +384,116 @@ name = "bad"
 version = "0.1.0"
 "#;
     assert!(toml::from_str::<Manifest>(bad).is_err());
+}
+
+// Manifests written before signatures and host_min existed keep parsing, and
+// the new fields are simply absent.
+#[test]
+fn old_manifests_parse_without_the_new_fields() {
+    let text = r#"
+id = "agent"
+name = "Agent loop"
+version = "0.1.0"
+capabilities = ["log", "kv"]
+
+[requires]
+storage = "^1"
+"#;
+    let manifest: Manifest = toml::from_str(text).unwrap();
+    assert_eq!(manifest.signature, None);
+    assert_eq!(manifest.host_min, None);
+
+    // Round-tripping to TOML does not invent the optional fields.
+    let encoded = toml::to_string(&manifest).unwrap();
+    assert!(!encoded.contains("signature"), "{encoded}");
+    assert!(!encoded.contains("host_min"), "{encoded}");
+    assert_eq!(toml::from_str::<Manifest>(&encoded).unwrap(), manifest);
+}
+
+#[test]
+fn signed_manifests_parse_and_carry_host_min() {
+    let text = r#"
+id = "store-woo"
+name = "WooCommerce store"
+version = "0.1.0"
+host_min = "0.2.0"
+capabilities = ["log"]
+
+[signature]
+algorithm = "ed25519"
+public_key = "cHVibGljLWtleQ=="
+signature = "c2lnbmF0dXJl"
+"#;
+    let manifest: Manifest = toml::from_str(text).unwrap();
+    let signature = manifest.signature.clone().expect("signature parsed");
+    assert_eq!(signature.algorithm, "ed25519");
+    assert_eq!(signature.public_key, "cHVibGljLWtleQ==");
+    assert_eq!(signature.signature, "c2lnbmF0dXJl");
+    assert_eq!(manifest.host_min, Some(version("0.2.0")));
+}
+
+#[test]
+fn host_min_is_checked_against_the_running_host() {
+    let mut manifest = manifest("agent", &[], &[]);
+    // No host_min: every host is new enough.
+    assert_eq!(manifest.check_host(&version("0.0.1")), Ok(()));
+
+    manifest.host_min = Some(version("0.2.0"));
+    assert_eq!(manifest.check_host(&version("0.2.0")), Ok(()));
+    assert_eq!(manifest.check_host(&version("1.0.0")), Ok(()));
+    assert_eq!(
+        manifest.check_host(&version("0.1.9")),
+        Err(KernelError::HostTooOld {
+            host: "0.1.9".into(),
+            required: "0.2.0".into(),
+        })
+    );
+}
+
+#[test]
+fn canonical_bytes_are_deterministic_and_exclude_the_signature() {
+    let manifest = manifest("store-woo", &[("store", "1.0.0")], &[("storage", "^1")]);
+
+    // Same manifest, same bytes; TOML field order does not matter.
+    let text = r#"
+id = "store-woo"
+name = "store-woo"
+version = "1.0.0"
+capabilities = ["log", "http:shop.test"]
+
+[requires]
+storage = "^1"
+
+[provides]
+store = "1.0.0"
+"#;
+    let reordered: Manifest = toml::from_str(text).unwrap();
+    assert_eq!(reordered.canonical_bytes(), manifest.canonical_bytes());
+
+    // Exactly the documented JSON object, with sorted keys.
+    let canonical = String::from_utf8(manifest.canonical_bytes()).unwrap();
+    assert_eq!(
+        canonical,
+        r#"{"capabilities":["log","http:shop.test"],"host_min":null,"id":"store-woo","name":"store-woo","provides":{"store":"1.0.0"},"requires":{"storage":"^1"},"version":"1.0.0"}"#
+    );
+
+    // The signature is not covered: changing it leaves the bytes untouched.
+    let mut signed = manifest.clone();
+    signed.signature = Some(kernel::Signature {
+        algorithm: "ed25519".into(),
+        public_key: "a2V5".into(),
+        signature: "c2ln".into(),
+    });
+    assert_eq!(signed.canonical_bytes(), manifest.canonical_bytes());
+
+    // Everything else is covered.
+    let mut tampered = manifest.clone();
+    tampered.version = version("1.0.1");
+    assert_ne!(tampered.canonical_bytes(), manifest.canonical_bytes());
+    let mut tampered = manifest.clone();
+    tampered.capabilities.insert(Capability::Kv);
+    assert_ne!(tampered.canonical_bytes(), manifest.canonical_bytes());
+    let mut tampered = manifest;
+    tampered.host_min = Some(version("0.2.0"));
+    assert_ne!(tampered.canonical_bytes(), signed.canonical_bytes());
 }
