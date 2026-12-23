@@ -1,8 +1,11 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
 use host::{
-    HostError, MANIFEST_FILE, boot, builtin, diagnostics, discover, events_json, history, ops,
-    register_all_with_state, services,
+    HostError, MANIFEST_FILE, boot, builtin, diagnostics, discover, events_json, history,
+    installer, ops, register_all_with_state, services,
     signing::{parse_verifying_key, verify_manifest},
     status_lines,
     trust::TrustStore,
@@ -31,8 +34,20 @@ commands:
   history           print the operation history, newest first: history [--limit N]
   rollback          undo the last plugin operations: rollback [--steps N]
   doctor            check the installed plugins and exit non-zero on errors
+  install           put a plugin into the plugin directory:
+                      install --from DIR | --archive FILE | --url URL
+                              [--overwrite] [--sha256 HEX]
+  uninstall ID      remove the plugin directory of ID
 
-defaults: --plugins ./plugins  --data ./data
+options:
+  --plugins DIR   plugin directory (default ./plugins)
+  --data DIR      data directory for the built-ins (default ./data)
+  --from DIR      install from a directory containing plugin.toml
+  --archive FILE  install from a .zip or .tar.gz
+  --url URL       install from a URL serving a .zip or .tar.gz
+  --overwrite     replace an already installed plugin with the same id
+  --sha256 HEX    refuse unless the content hashes to HEX (archive bytes, or
+                  the directory digest for --from)
 ";
 
 fn plugin_id(text: &str) -> Result<PluginId, Box<dyn std::error::Error>> {
@@ -49,6 +64,15 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug, Default)]
+struct InstallArgs {
+    from: Option<PathBuf>,
+    archive: Option<PathBuf>,
+    url: Option<String>,
+    overwrite: bool,
+    sha256: Option<String>,
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut plugins = PathBuf::from("plugins");
@@ -57,6 +81,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut trusted_keys: Option<PathBuf> = None;
     let mut command = String::new();
     let mut rest: Vec<String> = Vec::new();
+    let mut install = InstallArgs::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--plugins" => plugins = args.next().ok_or("--plugins needs a directory")?.into(),
@@ -65,6 +90,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "--trusted-keys" => {
                 trusted_keys = Some(args.next().ok_or("--trusted-keys needs a file")?.into())
             }
+            "--from" => install.from = Some(args.next().ok_or("--from needs a directory")?.into()),
+            "--archive" => {
+                install.archive = Some(args.next().ok_or("--archive needs a file")?.into());
+            }
+            "--url" => install.url = Some(args.next().ok_or("--url needs a URL")?),
+            "--overwrite" => install.overwrite = true,
+            "--sha256" => install.sha256 = Some(args.next().ok_or("--sha256 needs a digest")?),
             "-h" | "--help" | "help" => {
                 print!("{USAGE}");
                 return Ok(());
@@ -103,6 +135,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             let changed = ops::set_enabled(&plugins, &id, enabled)?;
             let action = if enabled { "enabled" } else { "disabled" };
             if changed {
+                let version = ops::current_version(&plugins, &id)?;
+                let history = history::History::open(&plugins)?;
+                let mut entry = history::Entry::new(
+                    history::unix_now(),
+                    if enabled {
+                        history::Op::Enable
+                    } else {
+                        history::Op::Disable
+                    },
+                    id.clone(),
+                );
+                entry.from_version = version.clone();
+                entry.to_version = version;
+                history.record(entry)?;
                 println!("{id}: {action}");
             } else {
                 println!("{id}: already {action}");
@@ -131,7 +177,21 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
             let source = source.ok_or("update needs --from DIR")?;
+            let id = manifest_id(&source)?;
+            let previous = ops::current_version(&plugins, &id)?;
+            let history = history::History::open(&plugins)?;
+            let backup = match &previous {
+                Some(version) if history.plugin_dir_is_installed(&id) => {
+                    Some(history.backup(&id, version)?)
+                }
+                _ => None,
+            };
             let installed = ops::update_from_dir(&source, &plugins)?;
+            let mut entry = history::Entry::new(history::unix_now(), history::Op::Update, id);
+            entry.from_version = previous;
+            entry.to_version = Some(installed.version.clone());
+            entry.backup = backup;
+            history.record(entry)?;
             println!(
                 "{}: v{} ({})  {}",
                 installed.id,
@@ -167,6 +227,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("usage: installed");
             std::process::exit(2);
         }
+        // `install` and `uninstall` only move files; they need neither the
+        // built-ins nor a booted registry.
+        ("install", _) => return install_command(&plugins, &install),
+        ("uninstall", _) => return uninstall_command(&plugins, &rest),
         _ => {}
     }
 
@@ -416,4 +480,102 @@ fn run_doctor(plugins: &std::path::Path) -> Result<(), Box<dyn std::error::Error
         );
         std::process::exit(1);
     }
+}
+
+/// Read the manifest id of a plugin directory without registering it.
+fn manifest_id(directory: &Path) -> Result<PluginId, Box<dyn std::error::Error>> {
+    let path = directory.join(MANIFEST_FILE);
+    let text = std::fs::read_to_string(&path).map_err(|source| HostError::Io {
+        path: path.clone(),
+        source,
+    })?;
+    let manifest: Manifest = toml::from_str(&text).map_err(|source| HostError::Manifest {
+        path: path.clone(),
+        source,
+    })?;
+    Ok(manifest.id)
+}
+
+fn install_command(plugins: &Path, args: &InstallArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let sources = [
+        args.from.is_some(),
+        args.archive.is_some(),
+        args.url.is_some(),
+    ]
+    .iter()
+    .filter(|chosen| **chosen)
+    .count();
+    if sources != 1 {
+        return Err("install needs exactly one of --from DIR, --archive FILE or --url URL".into());
+    }
+    let mut options = installer::InstallOptions::new().overwrite(args.overwrite);
+    if let Some(hex) = &args.sha256 {
+        options = options.verify(host::installer::Sha256::parse_hex(hex)?);
+    }
+    let installed = if let Some(from) = &args.from {
+        installer::install_from_dir_with(from, plugins, &options)?
+    } else if let Some(archive) = &args.archive {
+        installer::install_from_archive(archive, plugins, &options)?
+    } else if let Some(url) = &args.url {
+        installer::install_from_url(url, plugins, &options)?
+    } else {
+        unreachable!("exactly one source was checked above");
+    };
+    let history = history::History::open(plugins)?;
+    let mut entry = history::Entry::new(
+        history::unix_now(),
+        history::Op::Install,
+        installed.id.clone(),
+    );
+    entry.to_version = Some(installed.version.clone());
+    history.record(entry)?;
+    println!(
+        "installed {} v{}  -> {}",
+        installed.id,
+        installed.version,
+        installed.path.display()
+    );
+    Ok(())
+}
+
+fn uninstall_command(plugins: &Path, rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [id] = rest else {
+        return Err("usage: uninstall ID".into());
+    };
+    let id = PluginId::new(id.clone())?;
+    let history = history::History::open(plugins)?;
+    // The version may only exist in the manifest (an install through the
+    // installer does not write plugins.lock), so fall back to it.
+    let version = match ops::current_version(plugins, &id)? {
+        Some(version) => Some(version),
+        None => {
+            let directory = plugins.join(id.as_str());
+            if directory.join(MANIFEST_FILE).is_file() {
+                let text = std::fs::read_to_string(directory.join(MANIFEST_FILE))?;
+                Some(toml::from_str::<Manifest>(&text)?.version)
+            } else {
+                None
+            }
+        }
+    };
+    // Moving the directory into the backup is the uninstall itself when the
+    // version is known; otherwise there is nothing to keep and it is removed.
+    let backup = match &version {
+        Some(version) => Some(history.backup(&id, version)?),
+        None => None,
+    };
+    let removed = match &backup {
+        Some(backup) => history.resolve(backup),
+        None => installer::uninstall(plugins, &id)?,
+    };
+    if let Ok(mut state) = ops::PluginStateFile::load(plugins) {
+        state.forget(&id);
+        let _ = state.save(plugins);
+    }
+    let mut entry = history::Entry::new(history::unix_now(), history::Op::Uninstall, id.clone());
+    entry.from_version = version;
+    entry.backup = backup;
+    history.record(entry)?;
+    println!("removed {}  <- {}", id, removed.display());
+    Ok(())
 }

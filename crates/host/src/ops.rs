@@ -94,6 +94,11 @@ impl PluginStateFile {
     pub fn enabled(&self, plugin: &PluginId) -> bool {
         self.entry(plugin).is_none_or(|entry| entry.enabled)
     }
+
+    /// Drop a plugin's record after it was uninstalled.
+    pub fn forget(&mut self, plugin: &PluginId) {
+        self.plugins.remove(plugin.as_str());
+    }
 }
 
 /// Lowercase hex SHA-256 of `bytes`.

@@ -92,7 +92,11 @@ fn history_lists_entries_newest_first_with_limit() {
 fn rollback_undoes_and_records() {
     let plugins = tempdir().unwrap();
     write_plugin(plugins.path(), "agent", VALID);
-    fs::write(plugins.path().join("agent/.disabled"), "").unwrap();
+    fs::write(
+        plugins.path().join("plugins.lock"),
+        r#"{"plugins":{"agent":{"version":"0.1.0","manifest_hash":"00","enabled":false}}}"#,
+    )
+    .unwrap();
     fs::write(
         plugins.path().join(".history.jsonl"),
         concat!(
@@ -111,7 +115,10 @@ fn rollback_undoes_and_records() {
         "stderr: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(!plugins.path().join("agent/.disabled").exists());
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(plugins.path().join("plugins.lock")).unwrap())
+            .unwrap();
+    assert_eq!(state["plugins"]["agent"]["enabled"], true, "{state}");
 
     let history = fs::read_to_string(plugins.path().join(".history.jsonl")).unwrap();
     assert_eq!(history.lines().count(), 2, "{history}");

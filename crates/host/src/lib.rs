@@ -9,6 +9,7 @@
 pub mod builtin;
 pub mod diagnostics;
 pub mod history;
+pub mod installer;
 pub mod ops;
 pub mod signing;
 pub mod trust;
@@ -80,6 +81,26 @@ pub enum HostError {
     InvalidUpdateSource { path: PathBuf, reason: String },
     #[error("update of plugin `{plugin}` rejected: {reason}")]
     UpdateRejected { plugin: String, reason: String },
+    #[error("plugin `{id}` is already installed at {path} (pass --overwrite to replace it)")]
+    AlreadyInstalled { id: String, path: PathBuf },
+    #[error("plugin `{0}` is not installed")]
+    NotInstalled(String),
+    #[error("no {file} in the archive root or its top-level directory ({path})")]
+    MissingManifest { path: PathBuf, file: &'static str },
+    #[error("unsafe archive entry `{entry}`: {reason}")]
+    UnsafeEntry { entry: String, reason: &'static str },
+    #[error("bad archive: {0}")]
+    Archive(String),
+    #[error("sha256 mismatch: expected {expected}, got {found}")]
+    ChecksumMismatch { expected: String, found: String },
+    #[error("invalid sha256 `{0}` (expected 64 hex characters)")]
+    InvalidChecksum(String),
+    #[error("downloading {url}: {source}")]
+    Download {
+        url: String,
+        #[source]
+        source: ureq::Error,
+    },
     #[error(transparent)]
     Kernel(#[from] KernelError),
     #[error("plugin `{plugin}` has no signature")]

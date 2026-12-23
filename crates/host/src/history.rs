@@ -278,39 +278,31 @@ impl History {
         atomic_move(&source, &target)
     }
 
-    /// Enable or disable a plugin by adding/removing its `.disabled` marker.
+    /// Enable or disable a plugin in the same state file the CLI uses
+    /// (`plugins.lock`), so a rollback is visible to the next boot.
     pub fn set_enabled(&self, plugin: &PluginId, enabled: bool) -> Result<(), HostError> {
-        let directory = self.plugin_dir(plugin);
-        if !directory.is_dir() {
+        if !self.plugin_dir(plugin).is_dir() {
             return Err(HostError::Io {
-                path: directory,
+                path: self.plugin_dir(plugin),
                 source: io::Error::new(
                     io::ErrorKind::NotFound,
                     "the plugin directory does not exist",
                 ),
             });
         }
-        let marker = directory.join(DISABLED_MARKER);
-        if enabled {
-            match fs::remove_file(&marker) {
-                Ok(()) => Ok(()),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-                Err(source) => Err(HostError::Io {
-                    path: marker,
-                    source,
-                }),
-            }
-        } else {
-            fs::write(&marker, b"").map_err(|source| HostError::Io {
-                path: marker,
-                source,
-            })
-        }
+        crate::ops::set_enabled(&self.plugins_dir, plugin, enabled).map(|_| ())
     }
 
-    /// A plugin is enabled unless its `.disabled` marker exists.
+    /// Whether `<plugins_dir>/<id>` is a directory (the backup source).
+    pub fn plugin_dir_is_installed(&self, plugin: &PluginId) -> bool {
+        self.plugin_dir(plugin).is_dir()
+    }
+
+    /// A plugin is enabled unless `plugins.lock` says otherwise.
     pub fn is_enabled(&self, plugin: &PluginId) -> bool {
-        !self.plugin_dir(plugin).join(DISABLED_MARKER).exists()
+        crate::ops::PluginStateFile::load(&self.plugins_dir)
+            .map(|state| state.enabled(plugin))
+            .unwrap_or(true)
     }
 
     /// Join a relative backup path against the plugins directory.

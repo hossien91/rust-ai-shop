@@ -250,11 +250,7 @@ fn rollback_stops_at_the_first_failure() {
     let mut disable = entry(Op::Disable, "agent");
     disable.to_version = Some(version("0.1.0"));
     history.record(disable).unwrap();
-    fs::write(
-        plugins.path().join("agent").join(history::DISABLED_MARKER),
-        b"",
-    )
-    .unwrap();
+    history.set_enabled(&id("agent"), false).unwrap();
 
     // Newer entry: an uninstall whose backup is gone, so it cannot be undone.
     let mut uninstall = entry(Op::Uninstall, "beta");
