@@ -1,13 +1,13 @@
 use std::{path::PathBuf, process::ExitCode};
 
 use host::{
-    HostError, MANIFEST_FILE, boot, builtin, diagnostics, discover, events_json, history,
-    register_all, services,
+    HostError, MANIFEST_FILE, boot, builtin, diagnostics, discover, events_json, history, ops,
+    register_all_with_state, services,
     signing::{parse_verifying_key, verify_manifest},
     status_lines,
     trust::TrustStore,
 };
-use kernel::{Manifest, Registry};
+use kernel::{Manifest, PluginId, Registry};
 use semver::Version;
 
 const USAGE: &str = "\
@@ -18,22 +18,26 @@ usage:
   rust-ai-shop verify --plugin DIR [--trusted-keys FILE]
 
 commands:
-  status   install built-ins, discover and start plugins, print status (default)
-  events   same as status, then print lifecycle events as JSON lines
-  list     print only the discovered manifests
-  log      print the built-in JSONL log
-  kv       read/write the built-in storage: kv get KEY | kv set KEY VALUE | kv del KEY
-  verify   check one plugin's manifest: host_min, and its signature against
-           --trusted-keys (fail closed: an unsigned plugin is refused when the
-           flag is given). Without the flag the signature is only checked for
-           integrity against the key it carries, not for trust.
-
-  history  print the operation history, newest first: history [--limit N]
-  rollback undo the last plugin operations: rollback [--steps N]
-  doctor   check the installed plugins and exit non-zero on errors
+  status            install built-ins, discover and start plugins, print status (default)
+  events            same as status, then print lifecycle events as JSON lines
+  list              print only the discovered manifests
+  installed         print the installed plugins as a table (id, version, enabled)
+  enable ID         re-enable a disabled plugin (next boot starts it)
+  disable ID        disable a plugin without uninstalling it
+  update --from DIR install or update a plugin from a directory, keeping its enabled flag
+  log               print the built-in JSONL log
+  kv                read/write the built-in storage: kv get KEY | kv set KEY VALUE | kv del KEY  verify            check one plugin's manifest: host_min, and its signature against
+                    --trusted-keys (fail closed when the flag is given)
+  history           print the operation history, newest first: history [--limit N]
+  rollback          undo the last plugin operations: rollback [--steps N]
+  doctor            check the installed plugins and exit non-zero on errors
 
 defaults: --plugins ./plugins  --data ./data
 ";
+
+fn plugin_id(text: &str) -> Result<PluginId, Box<dyn std::error::Error>> {
+    Ok(PluginId::new(text)?)
+}
 
 fn main() -> ExitCode {
     match run() {
@@ -90,19 +94,98 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         _ => {}
     }
 
+    // Commands that only touch the plugin directory on disk do not boot the
+    // engine, exactly like `log` and `kv` below.
+    match (command.as_str(), rest.as_slice()) {
+        ("enable", [id]) | ("disable", [id]) => {
+            let id = plugin_id(id)?;
+            let enabled = command == "enable";
+            let changed = ops::set_enabled(&plugins, &id, enabled)?;
+            let action = if enabled { "enabled" } else { "disabled" };
+            if changed {
+                println!("{id}: {action}");
+            } else {
+                println!("{id}: already {action}");
+            }
+            return Ok(());
+        }
+        ("enable" | "disable", _) => {
+            eprintln!("usage: {command} ID");
+            std::process::exit(2);
+        }
+        ("update", rest) => {
+            let mut source: Option<PathBuf> = None;
+            let mut index = 0;
+            while index < rest.len() {
+                match rest[index].as_str() {
+                    "--from" => {
+                        source = Some(
+                            rest.get(index + 1)
+                                .ok_or("--from needs a directory")?
+                                .clone()
+                                .into(),
+                        );
+                        index += 2;
+                    }
+                    other => return Err(format!("unexpected argument `{other}`").into()),
+                }
+            }
+            let source = source.ok_or("update needs --from DIR")?;
+            let installed = ops::update_from_dir(&source, &plugins)?;
+            println!(
+                "{}: v{} ({})  {}",
+                installed.id,
+                installed.version,
+                if installed.enabled {
+                    "enabled"
+                } else {
+                    "disabled"
+                },
+                installed.path.display()
+            );
+            return Ok(());
+        }
+        ("installed", []) => {
+            let installed = ops::list_installed(&plugins)?;
+            println!("{:<20} {:<10} {:<8} PATH", "ID", "VERSION", "STATUS");
+            for plugin in installed {
+                println!(
+                    "{:<20} {:<10} {:<8} {}",
+                    plugin.id.as_str(),
+                    plugin.version,
+                    if plugin.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
+                    plugin.path.display()
+                );
+            }
+            return Ok(());
+        }
+        ("installed", _) => {
+            eprintln!("usage: installed");
+            std::process::exit(2);
+        }
+        _ => {}
+    }
+
     let registry = Registry::new();
     let builtins = builtin::install(&registry, &data)?;
     let discovered = discover(&plugins)?;
-    register_all(&registry, &discovered)?;
+    let state = ops::PluginStateFile::load(&plugins)?;
+    register_all_with_state(&registry, &discovered, &state)?;
 
     match command.as_str() {
         "list" => {
             for plugin in &discovered {
+                let enabled = state.enabled(&plugin.manifest.id);
                 println!(
-                    "{:<20} v{}  {}",
-                    plugin.manifest.id,
+                    "{:<20} v{}  {}{}",
+                    plugin.manifest.id.as_str(),
                     plugin.manifest.version,
-                    plugin.directory.display()
+                    plugin.directory.display(),
+                    if enabled { "" } else { "  (disabled)" }
                 );
             }
         }

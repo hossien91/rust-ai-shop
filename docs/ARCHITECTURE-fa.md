@@ -119,6 +119,44 @@ registered -> loaded -> started -> stopped -> started
 - `stop` اگر پلاگینی که started است به آن وابسته باشد `PluginInUse` می‌دهد.
 - `provide` فقط در حالت `Loaded` یا `Started` مجاز است.
 
+### ۴.۱ فعال/غیرفعال (enable/disable) بدون حذف
+
+به‌جای افزودن `PluginState::Disabled`، یک فیلد `enabled: bool` به رکورد پلاگین
+اضافه شده و در `PluginSummary.enabled` دیده می‌شود. دلیل: ماشین حالت دست‌نخورده
+می‌ماند (پلاگین غیرفعال همان `Stopped` یا قبل از آن است) و تاریخچهٔ چرخهٔ عمر و
+`Failed(reason)` از دست نمی‌رود؛ enable/disable یک محور جدا از state است.
+
+- `Registry::disable(plugin)`: اگر پلاگین started باشد اول `stop` می‌شود. اگر
+  پلاگینی که started است به آن وابسته باشد، کل عملیات با `PluginInUse` رد
+  می‌شود و هیچ چیز تغییر نمی‌کند (همان قاعدهٔ `stop`). رکورد و مانیفست می‌مانند،
+  ولی سرویس‌هایش از `require`/`service` خارج می‌شوند و پلاگین نمی‌تواند
+  `load`/`start`/`provide` کند (`PluginDisabled`).
+- `Registry::enable(plugin)`: فقط پرچم را برمی‌گرداند؛ سرویس‌ها دوباره دیده
+  می‌شوند و فراخواننده باید دوباره `load`/`start` کند.
+- `startup_order` از گراف ایستا (همهٔ پلاگین‌های ثبت‌شده) استفاده می‌کند تا یک
+  پلاگین غیرفعال کل ترتیب را خراب نکند؛ `boot` پلاگین غیرفعال را رد می‌کند و
+  وابسته‌هایش یکی‌یکی با خطای روشن شکست می‌خورند.
+- `status_lines` برای پلاگین غیرفعال به‌جای state، `disabled` چاپ می‌کند.
+
+### ۴.۲ آپدیت درجا: `Registry::replace_manifest`
+
+قواعد دقیق (همه قبل از هر تغییری بررسی می‌شوند):
+
+1. پلاگین با `id` در مانیفست جدید باید ثبت شده باشد (`PluginNotRegistered`).
+2. نباید `Started` باشد (`UpdateRejected`؛ اول stop کنید) و نباید `Failed` باشد
+   (شکست نهایی است؛ باید unregister و دوباره register شود).
+3. هر سرویسی که قبلاً provide می‌کرد باید در مانیفست جدید هم باشد.
+4. هر بازهٔ `requires` وابسته‌های ثبت‌شده باید با نسخهٔ جدید (و قبلی) سازگار
+   بماند؛ نام سرویس‌های provideشده عوض نمی‌شوند، فقط نسخه می‌تواند عوض شود.
+5. نام سرویس تازه‌ای که provide می‌شود نباید قبلاً ادعا شده باشد.
+
+در صورت موفقیت: ورودی‌های سرویس قدیمی حذف، state به `Registered` ریست (تا
+چرخهٔ `load`/`provide`/`start` مثل نصب تازه اجرا شود)، مانیفست جایگزین و
+grantهای مربوط به capabilityهایی که دیگر درخواست نشده‌اند حذف می‌شوند. grant
+جدیدی خودکار داده نمی‌شود. پرچم `enabled` حفظ می‌شود. خطا همیشه
+`KernelError::UpdateRejected { plugin, reason }` است و registry دست‌نخورده
+می‌ماند.
+
 ## ۵. سرویس‌ها: provide/require با نام + نسخه + نوع
 
 `Service` هر تایپ `Any + Send + Sync` است؛ خود تایپ نقش interface را دارد، پس
@@ -312,10 +350,33 @@ storage = "^1"
 ندارند.
 
 CLI در `main.rs` گزینه‌های `--plugins` و `--data` (پیش‌فرض `./plugins` و
-`./data`) و دستورهای `status`، `events`، `list`، `log` و `kv` را دارد. `status`
+`./data`) و دستورهای `status`، `events`، `list`، `log`، `kv`، `installed`،
+`enable ID`، `disable ID` و `update --from DIR` را دارد. `status`
 و `events` پس از boot، وضعیت پلاگین‌ها و سرویس‌ها را چاپ می‌کنند؛ `events` در
 پایان `registry.drain_events()` را به JSON line تبدیل می‌کند. `log` و `kv` مستقیماً
-از built-inها می‌خوانند/می‌نویسند و موتور پلاگین را boot نمی‌کنند.
+از built-inها می‌خوانند/می‌نویسند و موتور پلاگین را boot نمی‌کنند. `installed`،
+`enable`، `disable` و `update` هم فقط پوشهٔ پلاگین‌ها را روی دیسک می‌خوانند و
+نوشته و engine را boot نمی‌کنند.
+
+### ۹.۱ چرخهٔ عمر روی دیسک (`ops.rs`)
+
+- `plugin.toml` برای هر پلاگین **منبع حقیقت** است: id، نسخه، provides/requires و
+  capabilityها از همان خوانده می‌شوند.
+- `plugins.lock` (JSON، `PluginStateFile`) وضعیت اپراتور و نسخهٔ نصب‌شده را
+  نگه می‌دارد: برای هر id یک `{ version, manifest_hash, enabled }` که
+  `manifest_hash` همان SHA-256 هگز مانیفست نصب‌شده است. پلاگینی که در لاک نیست
+  enabled فرض می‌شود. نوشتن لاک اتمیک است (`plugins.lock.tmp` + rename).
+- `set_enabled(plugins_dir, &PluginId, bool) -> Result<bool>` فقط پرچم را
+  عوض می‌کند و پوشهٔ پلاگین را دست نمی‌زند؛ خروجی می‌گوید آیا پرچم واقعاً عوض شد.
+- `current_version` نسخهٔ `plugin.toml` را برمی‌گرداند (`None` اگر نصب نشده).
+- `list_installed` پوشه‌های دارای `plugin.toml` را مرتب برمی‌گرداند:
+  `InstalledPlugin { id, version, enabled, path }`.
+- `update_from_dir(source, plugins_dir)`: اول سازگاری با وابسته‌های نصب‌شده را
+  با همان قاعدهٔ kernel بررسی می‌کند (`HostError::UpdateRejected`)، بعد در
+  `<id>.new` کپی می‌کند، پوشهٔ فعلی را به `<id>.previous-<version>` منتقل و
+  جدید را rename می‌کند، نسخه/هش را در `plugins.lock` ثبت می‌کند و در پایان
+  نسخهٔ قبلی را پاک می‌کند. اگر هر مرحله شکست بخورد، نسخهٔ قبلی برگردانده
+  می‌شود. پرچم enabled در آپدیت حفظ می‌شود.
 
 ## ۱۰. رویدادها
 
@@ -382,6 +443,11 @@ extism، با host functionهای `log`، `kv` و `http` محدود)، `runtime-
 
 فاز ۰ در این مخزن به این معنا پیاده شده است: workspace، `kernel` با registry و
 تست‌های یکپارچه، `host` که مانیفست‌ها را کشف و built-inها را نصب می‌کند، و CLI.
-مرزهای بعدی (از نقشه راه): `host` کامل‌تر (نصب/حذف/enable/rollback)، runtime
-WASM، runtime native، `config` و storage واقعی، Secrets از Keystore، مدل و ایجنت
-و JNI، ابزارها، MCP، ووکامرس واقعی، zenproxy، aether، تلگرام و سرور VPS.
+
+از فاز ۲، این مخزن enable/disable بدون حذف و آپدیت درجا را دارد: عملیات kernel
+با پرچم `enabled` و `replace_manifest` (بخش ۴)، و سمت دیسک آن در `host::ops`
+با `plugin.toml` + `plugins.lock` (بخش ۹.۱) و دستورهای CLI.
+
+مرزهای بعدی (از نقشه راه): نصب/حذف و rollback کامل در `host`، runtime WASM،
+runtime native، `config` و storage واقعی، Secrets از Keystore، مدل و ایجنت و
+JNI، ابزارها، MCP، ووکامرس واقعی، zenproxy، aether، تلگرام و سرور VPS.
