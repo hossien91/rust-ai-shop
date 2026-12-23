@@ -82,8 +82,10 @@ rust-ai-shop/
     host/               # باینری/کتابخانهٔ بوت: بارگذاری manifest، اجرای پلاگین‌ها، CLI/JSON-RPC
     host-android/       # JNI (cdylib) برای پوستهٔ Kotlin
   plugins/
-    runtime-wasm/       # سندباکس WASM (extism) به‌عنوان پلاگین سیستمی
+    runtime-wasm/       # سندباکس WASM (extism) - پیاده‌سازی PluginRuntime
     runtime-native/     # مدیریت sidecarهای native (Node، aether)
+    # همهٔ runtimeها قرارداد PluginRuntime را در plugin-sdk/src/runtime.rs پیاده می‌کنند
+    # (Module، Sandbox، RuntimeServices، PluginInstance)؛ موتور جدید = پیاده‌سازی جدید، نه تغییر هسته
     config/             # خواندن تنظیمات
     storage-sqlite/     # پایگاه داده و لاگ
     model-openai/       # کلاینت مدل سازگار با OpenAI
