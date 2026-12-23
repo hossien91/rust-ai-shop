@@ -1,7 +1,10 @@
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
-use host::{boot, builtin, discover, events_json, register_all, services, status_lines};
-use kernel::Registry;
+use host::{boot, builtin, discover, events_json, installer, register_all, services, status_lines};
+use kernel::{PluginId, Registry};
 
 const USAGE: &str = "\
 rust-ai-shop - registry-only kernel host
@@ -15,8 +18,21 @@ commands:
   list     print only the discovered manifests
   log      print the built-in JSONL log
   kv       read/write the built-in storage: kv get KEY | kv set KEY VALUE | kv del KEY
+  install  put a plugin into the plugin directory:
+             install --from DIR | --archive FILE | --url URL
+                     [--overwrite] [--sha256 HEX]
+  uninstall ID
+           remove the plugin directory of ID
 
-defaults: --plugins ./plugins  --data ./data
+options:
+  --plugins DIR   plugin directory (default ./plugins)
+  --data DIR      data directory for the built-ins (default ./data)
+  --from DIR      install from a directory containing plugin.toml
+  --archive FILE  install from a .zip or .tar.gz
+  --url URL       install from a URL serving a .zip or .tar.gz
+  --overwrite     replace an already installed plugin with the same id
+  --sha256 HEX    refuse unless the content hashes to HEX (archive bytes, or
+                  the directory digest for --from)
 ";
 
 fn main() -> ExitCode {
@@ -29,16 +45,33 @@ fn main() -> ExitCode {
     }
 }
 
+#[derive(Debug, Default)]
+struct InstallArgs {
+    from: Option<PathBuf>,
+    archive: Option<PathBuf>,
+    url: Option<String>,
+    overwrite: bool,
+    sha256: Option<String>,
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut plugins = PathBuf::from("plugins");
     let mut data = PathBuf::from("data");
     let mut command = String::new();
     let mut rest: Vec<String> = Vec::new();
+    let mut install = InstallArgs::default();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--plugins" => plugins = args.next().ok_or("--plugins needs a directory")?.into(),
             "--data" => data = args.next().ok_or("--data needs a directory")?.into(),
+            "--from" => install.from = Some(args.next().ok_or("--from needs a directory")?.into()),
+            "--archive" => {
+                install.archive = Some(args.next().ok_or("--archive needs a file")?.into());
+            }
+            "--url" => install.url = Some(args.next().ok_or("--url needs a URL")?),
+            "--overwrite" => install.overwrite = true,
+            "--sha256" => install.sha256 = Some(args.next().ok_or("--sha256 needs a digest")?),
             "-h" | "--help" | "help" => {
                 print!("{USAGE}");
                 return Ok(());
@@ -52,6 +85,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         command
     };
+
+    // `install` and `uninstall` only move files; they need neither the
+    // built-ins nor a booted registry.
+    match command.as_str() {
+        "install" => return install_command(&plugins, &install),
+        "uninstall" => return uninstall_command(&plugins, &rest),
+        _ => {}
+    }
 
     let registry = Registry::new();
     let builtins = builtin::install(&registry, &data)?;
@@ -129,5 +170,49 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(2);
         }
     }
+    Ok(())
+}
+
+fn install_command(plugins: &Path, args: &InstallArgs) -> Result<(), Box<dyn std::error::Error>> {
+    let sources = [
+        args.from.is_some(),
+        args.archive.is_some(),
+        args.url.is_some(),
+    ]
+    .iter()
+    .filter(|chosen| **chosen)
+    .count();
+    if sources != 1 {
+        return Err("install needs exactly one of --from DIR, --archive FILE or --url URL".into());
+    }
+    let mut options = installer::InstallOptions::new().overwrite(args.overwrite);
+    if let Some(hex) = &args.sha256 {
+        options = options.verify(host::installer::Sha256::parse_hex(hex)?);
+    }
+    let installed = if let Some(from) = &args.from {
+        installer::install_from_dir_with(from, plugins, &options)?
+    } else if let Some(archive) = &args.archive {
+        installer::install_from_archive(archive, plugins, &options)?
+    } else if let Some(url) = &args.url {
+        installer::install_from_url(url, plugins, &options)?
+    } else {
+        unreachable!("exactly one source was checked above");
+    };
+    println!(
+        "installed {} v{}  -> {}",
+        installed.id,
+        installed.version,
+        installed.path.display()
+    );
+    Ok(())
+}
+
+fn uninstall_command(plugins: &Path, rest: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [id] = rest else {
+        return Err("usage: uninstall ID".into());
+    };
+    let id = PluginId::new(id.clone())?;
+    let removed = installer::uninstall(plugins, &id)?;
+    println!("removed {}  <- {}", id, removed.display());
     Ok(())
 }
