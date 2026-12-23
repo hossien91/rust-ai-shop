@@ -306,6 +306,50 @@ fn require_http_checks_the_host_list() {
 }
 
 #[test]
+fn reading_is_free_inside_the_project_root() {
+    // No fs capability at all: reading the project, including the kernel,
+    // is still allowed because the root bounds it.
+    let context = FakeContext::with(vec![]);
+    let root = "/project";
+    assert!(
+        context
+            .require_read("/project/crates/kernel/src/lib.rs", root)
+            .is_ok()
+    );
+    assert!(context.require_read("/project/ROADMAP-fa.md", root).is_ok());
+    assert!(context.require_read("/project", root).is_ok());
+    // Outside the root (or climbing out of it) is refused.
+    assert!(context.require_read("/etc/passwd", root).is_err());
+    assert!(
+        context
+            .require_read("/project/../etc/passwd", root)
+            .is_err()
+    );
+    // Reading is free, writing is not.
+    assert!(
+        context
+            .require_fs("/project/crates/kernel/src/lib.rs")
+            .is_err()
+    );
+}
+
+#[test]
+fn writing_needs_fs_over_the_path() {
+    let context = FakeContext::with(vec![Capability::Fs(vec!["/project/workspace".to_string()])]);
+    assert!(context.require_fs("/project/workspace/out.txt").is_ok());
+    // Reading the kernel is allowed even though writing it is not.
+    assert!(
+        context
+            .require_read("/project/crates/kernel/src/lib.rs", "/project")
+            .is_ok()
+    );
+    let error = context
+        .require_fs("/project/crates/kernel/src/lib.rs")
+        .unwrap_err();
+    assert!(error.is_permission_denied());
+}
+
+#[test]
 fn require_fs_checks_the_root_list() {
     let context = FakeContext::with(vec![Capability::Fs(vec!["/data/workspace".to_string()])]);
     assert!(context.require_fs("/data/workspace/file.txt").is_ok());

@@ -26,6 +26,11 @@ pub fn allows(granted: &Capability, requested: &Capability) -> bool {
     }
 }
 
+/// Whether `path` is inside `root` (the project directory).
+pub fn is_under(path: &str, root: &str) -> bool {
+    under(path, root)
+}
+
 /// Whether `granted` is an `http` capability that lists `host` exactly.
 ///
 /// Hosts are compared verbatim (lowercase, no scheme, no port), because the
@@ -47,9 +52,11 @@ pub fn allows_fs(granted: &Capability, path: &str) -> bool {
 
 /// Whether `path` is `root` itself or below it, lexically.
 ///
+/// Public inside the crate so the read guard can share the same rule.
+///
 /// A path with a `..` component is never accepted: it could climb out of the
 /// root, and only the host can resolve it safely (after canonicalization).
-fn under(path: &str, root: &str) -> bool {
+pub(crate) fn under(path: &str, root: &str) -> bool {
     if path.split('/').any(|component| component == "..") {
         return false;
     }

@@ -14,7 +14,7 @@ use kernel::Capability;
 
 use crate::{
     PluginError,
-    capability::{allows, allows_fs, allows_http},
+    capability::{allows, allows_fs, allows_http, is_under},
 };
 
 /// Severity of a log line, matching the usual syslog ladder.
@@ -234,10 +234,12 @@ impl SpawnResult {
 ///
 /// Implementations live in the host (native) and in the `runtime-wasm` plugin
 /// (WASM host functions). Every operation must call
-/// [`require`](Context::require) - or [`require_http`](Context::require_http) /
-/// [`require_fs`](Context::require_fs) - before it touches the outside world;
-/// the SDK's test double and the WASM runtime both do. A call that was not
-/// granted returns [`PluginError::PermissionDenied`] and has no side effect.
+/// [`require`](Context::require), [`require_http`](Context::require_http),
+/// [`require_fs`](Context::require_fs) or
+/// [`require_read`](Context::require_read) before it touches the outside
+/// world; the SDK's test double and the WASM runtime both do. A call that was
+/// not granted returns [`PluginError::PermissionDenied`] and has no side
+/// effect.
 pub trait Context {
     /// The capabilities granted to this plugin instance. This is the only
     /// source of truth for [`require`](Context::require).
@@ -277,14 +279,27 @@ pub trait Context {
         }
     }
 
-    /// Like [`require`](Context::require), for one path, without allocating a
-    /// `Capability::Fs`.
+    /// The write guard: `fs` must cover `path` before a plugin may create,
+    /// modify or delete it.
     fn require_fs(&self, path: &str) -> Result<(), PluginError> {
         if self.capabilities().iter().any(|held| allows_fs(held, path)) {
             Ok(())
         } else {
             Err(PluginError::PermissionDenied {
                 capability: format!("fs:{path}"),
+            })
+        }
+    }
+
+    /// The read guard: reading is always allowed inside the project root, so
+    /// this only enforces the root (which the host sets), not a capability.
+    /// `root` is the project/workspace directory, never the whole device.
+    fn require_read(&self, path: &str, root: &str) -> Result<(), PluginError> {
+        if is_under(path, root) {
+            Ok(())
+        } else {
+            Err(PluginError::PermissionDenied {
+                capability: format!("read:{path}"),
             })
         }
     }
