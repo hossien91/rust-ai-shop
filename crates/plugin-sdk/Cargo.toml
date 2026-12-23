@@ -1,0 +1,16 @@
+[package]
+name = "plugin-sdk"
+description = "Small SDK that a plugin author implements once and the host drives in WASM or natively."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+# Enables the `wasm` module with the extism-compatible entry points. It only
+# adds plain `extern "C"` code; no WASM runtime or extism crate is pulled in.
+wasm = []
+
+[dependencies]
+kernel = { workspace = true }

@@ -1,0 +1,188 @@
+//! Extism-compatible entry points for the WASM world (feature `wasm`).
+//!
+//! # What the host will call
+//!
+//! The module is compiled to `wasm32` with `crate-type = ["cdylib"]` and loaded
+//! by the `runtime-wasm` plugin through extism/wasmtime. Extism's PDK
+//! convention is small, and this module keeps exactly that shape without
+//! depending on the extism crate:
+//!
+//! ```text
+//! exports the host calls
+//!   plugin_manifest() -> i32        writes UTF-8 JSON of the Manifest to memory
+//!   plugin_load()     -> i32        0 = ok, 1 = error
+//!   plugin_start()    -> i32
+//!   plugin_stop()     -> i32
+//!   plugin_call()     -> i32        reads the tool name and input, writes output
+//!
+//! imports the plugin calls (host functions, provided by the host)
+//!   host_log(level: u32, ptr: u32, len: u32) -> u32
+//!   host_kv_get(key_ptr: u32, key_len: u32, out: u32) -> u32
+//!   host_kv_set(key_ptr: u32, key_len: u32, val_ptr: u32, val_len: u32) -> u32
+//!   host_http(req_ptr: u32, req_len: u32, out: u32) -> u32
+//!   host_secret(name_ptr: u32, name_len: u32, out: u32) -> u32
+//!   host_spawn(req_ptr: u32, req_len: u32, out: u32) -> u32
+//!   host_require(cap_ptr: u32, cap_len: u32) -> u32
+//! ```
+//!
+//! Pointers are offsets in the module's linear memory. Every `out` parameter
+//! is a pair of `u32`s (pointer, capacity) that the host fills and returns the
+//! written length in, or a negative error code. The host function set is the
+//! [`Context`](crate::Context) trait, one import per method, so a WASM plugin
+//! and a native plugin observe the same capabilities.
+//!
+//! # What this module provides today
+//!
+//! The `wasm` feature is a *skeleton*: it defines the ABI constants and the
+//! `Host` trait a generated entry point talks to, and documents the layout,
+//! but it does not yet emit exported symbols. Exported `#[unsafe(no_mangle)]`
+//! functions cannot live in a crate that is `#![forbid(unsafe_code)]`, and
+//! importing host functions needs `unsafe extern` blocks, so the actual
+//! `extern "C"` shims will be generated per plugin by a future
+//! `plugin-sdk-macros` crate (or written by the plugin author in a crate that
+//! allows `unsafe`). Everything the author writes stays in [`Plugin`].
+
+use alloc::vec::Vec;
+
+use crate::{Plugin, PluginError};
+
+/// ABI version the host checks before calling a WASM plugin.
+pub const ABI_VERSION: u32 = 1;
+
+/// Export names the host calls, in lifecycle order.
+pub const EXPORTS: &[&str] = &[
+    "plugin_manifest",
+    "plugin_load",
+    "plugin_start",
+    "plugin_stop",
+    "plugin_call",
+];
+
+/// Import names the plugin may call; each maps to one [`Context`] method.
+///
+/// [`Context`]: crate::Context
+pub const IMPORTS: &[&str] = &[
+    "host_log",
+    "host_kv_get",
+    "host_kv_set",
+    "host_http",
+    "host_secret",
+    "host_spawn",
+    "host_require",
+];
+
+/// Status codes shared by exports and imports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Status {
+    /// The call succeeded.
+    Ok = 0,
+    /// Any other [`PluginError`](crate::PluginError).
+    Error = 1,
+    /// A capability was not granted.
+    PermissionDenied = 2,
+    /// The tool is unknown to the plugin.
+    UnsupportedTool = 3,
+    /// The tool input was rejected.
+    InvalidInput = 4,
+    /// The user refused an approval.
+    ApprovalDenied = 5,
+}
+
+impl Status {
+    /// Map a plugin result to the ABI status.
+    pub fn from_result(result: &Result<Vec<u8>, PluginError>) -> Self {
+        match result {
+            Ok(_) => Self::Ok,
+            Err(PluginError::PermissionDenied { .. }) => Self::PermissionDenied,
+            Err(PluginError::UnsupportedTool { .. }) => Self::UnsupportedTool,
+            Err(PluginError::InvalidInput { .. }) => Self::InvalidInput,
+            Err(PluginError::ApprovalDenied { .. }) => Self::ApprovalDenied,
+            Err(_) => Self::Error,
+        }
+    }
+}
+
+/// One instantiated WASM plugin behind the exported entry points.
+///
+/// The generated shims keep a thread-local `Host<P>` and call these methods;
+/// natively the host drives `P` directly through [`Plugin`].
+pub struct Host<P: Plugin> {
+    plugin: P,
+}
+
+impl<P: Plugin> Host<P> {
+    /// Wrap a plugin instance.
+    pub fn new(plugin: P) -> Self {
+        Self { plugin }
+    }
+
+    /// The wrapped plugin.
+    pub fn plugin(&self) -> &P {
+        &self.plugin
+    }
+
+    /// The wrapped plugin, mutably.
+    pub fn plugin_mut(&mut self) -> &mut P {
+        &mut self.plugin
+    }
+
+    /// Entry point of `plugin_load`.
+    pub fn load(&mut self, ctx: &mut dyn crate::Context) -> Status {
+        status(self.plugin.on_load(ctx))
+    }
+
+    /// Entry point of `plugin_start`.
+    pub fn start(&mut self, ctx: &mut dyn crate::Context) -> Status {
+        status(self.plugin.on_start(ctx))
+    }
+
+    /// Entry point of `plugin_stop`.
+    pub fn stop(&mut self, ctx: &mut dyn crate::Context) -> Status {
+        status(self.plugin.on_stop(ctx))
+    }
+
+    /// Entry point of `plugin_call`; the shim decodes the tool name and input
+    /// from linear memory and copies the output back.
+    pub fn call(&mut self, tool: &str, input: &[u8]) -> (Status, Vec<u8>) {
+        let result = self.plugin.call(tool, input);
+        let status = Status::from_result(&result);
+        (status, result.unwrap_or_default())
+    }
+}
+
+fn status(result: Result<(), PluginError>) -> Status {
+    Status::from_result(&result.map(|()| Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::{vec, vec::Vec};
+
+    use crate::{PluginError, wasm::Status};
+
+    #[test]
+    fn errors_map_to_stable_status_codes() {
+        let ok: Result<Vec<u8>, PluginError> = Ok(vec![1]);
+        assert_eq!(Status::from_result(&ok), Status::Ok);
+        let denied: Result<Vec<u8>, PluginError> = Err(PluginError::PermissionDenied {
+            capability: "kv".into(),
+        });
+        assert_eq!(Status::from_result(&denied), Status::PermissionDenied);
+        let tool: Result<Vec<u8>, PluginError> =
+            Err(PluginError::UnsupportedTool { tool: "x".into() });
+        assert_eq!(Status::from_result(&tool), Status::UnsupportedTool);
+        let internal: Result<Vec<u8>, PluginError> = Err(PluginError::Internal {
+            message: "boom".into(),
+        });
+        assert_eq!(Status::from_result(&internal), Status::Error);
+    }
+
+    #[test]
+    fn abi_names_are_stable() {
+        assert_eq!(super::ABI_VERSION, 1);
+        assert_eq!(super::EXPORTS.len(), 5);
+        assert_eq!(super::IMPORTS.len(), 7);
+        assert_eq!(Status::PermissionDenied as i32, 2);
+    }
+}

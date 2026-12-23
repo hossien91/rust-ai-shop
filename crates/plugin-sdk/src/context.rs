@@ -1,0 +1,310 @@
+//! The host surface a plugin is allowed to touch.
+//!
+//! [`Context`] mirrors the [`Capability`] enum exactly: a plugin gets a log
+//! sink only with `Log`, a key-value store only with `Kv`, HTTP only with
+//! `Http(hosts)`, secrets only with `Secrets` and process spawning only with
+//! `Process` (and even then behind a user approval). The trait is the whole
+//! world of a plugin; it never sees the [`kernel::Registry`], the filesystem
+//! or the network directly.
+
+use alloc::{format, string::String, vec::Vec};
+use core::fmt;
+
+use kernel::Capability;
+
+use crate::{
+    PluginError,
+    capability::{allows, allows_fs, allows_http},
+};
+
+/// Severity of a log line, matching the usual syslog ladder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LogLevel {
+    /// Fine-grained tracing, off in normal runs.
+    Trace,
+    /// Developer detail.
+    Debug,
+    /// Normal lifecycle and business events.
+    Info,
+    /// Something suspicious but not fatal.
+    Warn,
+    /// A failed operation.
+    Error,
+}
+
+impl LogLevel {
+    /// Lowercase name used on the wire and in logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Trace => "trace",
+            Self::Debug => "debug",
+            Self::Info => "info",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl fmt::Display for LogLevel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// HTTP verb of an [`HttpRequest`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HttpMethod {
+    /// Read.
+    Get,
+    /// Create.
+    Post,
+    /// Replace.
+    Put,
+    /// Partially update.
+    Patch,
+    /// Remove.
+    Delete,
+}
+
+impl HttpMethod {
+    /// Uppercase name used on the wire.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Put => "PUT",
+            Self::Patch => "PATCH",
+            Self::Delete => "DELETE",
+        }
+    }
+}
+
+impl fmt::Display for HttpMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// A borrowed HTTP request. Headers and body live in the caller's buffer, so
+/// building a request allocates nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HttpRequest<'a> {
+    /// Verb.
+    pub method: HttpMethod,
+    /// Absolute URL; its host is checked against the `http` grant.
+    pub url: &'a str,
+    /// Additional headers, already lowercased by the caller if it cares.
+    pub headers: &'a [(&'a str, &'a str)],
+    /// Request body, empty for `GET`.
+    pub body: &'a [u8],
+}
+
+impl<'a> HttpRequest<'a> {
+    /// A `GET` request without headers or body.
+    pub const fn get(url: &'a str) -> Self {
+        Self {
+            method: HttpMethod::Get,
+            url,
+            headers: &[],
+            body: &[],
+        }
+    }
+
+    /// A `POST` request with a body and no headers.
+    pub const fn post(url: &'a str, body: &'a [u8]) -> Self {
+        Self {
+            method: HttpMethod::Post,
+            url,
+            headers: &[],
+            body,
+        }
+    }
+}
+
+/// An owned HTTP response. The body is the only large allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpResponse {
+    /// HTTP status code.
+    pub status: u16,
+    /// Response headers.
+    pub headers: Vec<(String, String)>,
+    /// Response body.
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Whether the status is in the `2xx` range.
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+
+    /// The body as UTF-8, or an [`PluginError::Host`] when it is not text.
+    pub fn text(&self) -> Result<&str, PluginError> {
+        core::str::from_utf8(&self.body).map_err(|error| PluginError::Host {
+            operation: "http",
+            message: format!("response body is not UTF-8: {error}"),
+        })
+    }
+}
+
+/// A secret read from the host secret store.
+///
+/// It deliberately implements neither `Display` nor `Serialize`, redacts
+/// itself in `Debug`, and zeroes its bytes on drop, so a key cannot leak into
+/// a log line by accident. The host store (Keystore on Android) remains the
+/// only durable copy.
+pub struct Secret(Vec<u8>);
+
+impl Secret {
+    /// Wrap bytes returned by the host.
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrow the secret. Use it immediately and do not copy it elsewhere.
+    pub fn expose(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// Length in bytes, for validation without exposing the value.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Whether the secret is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(<redacted>)")
+    }
+}
+
+impl Drop for Secret {
+    fn drop(&mut self) {
+        self.0.fill(0);
+    }
+}
+
+/// A process spawn request. It is always shown to the user for approval
+/// before anything runs, and the approval is bound to a hash of these fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpawnRequest<'a> {
+    /// Executable to run, resolved by the host against its allow-list.
+    pub program: &'a str,
+    /// Arguments, passed verbatim.
+    pub args: &'a [&'a str],
+    /// Working directory, if the plugin needs a specific one.
+    pub cwd: Option<&'a str>,
+}
+
+impl<'a> SpawnRequest<'a> {
+    /// A request with no arguments and no working directory.
+    pub const fn new(program: &'a str) -> Self {
+        Self {
+            program,
+            args: &[],
+            cwd: None,
+        }
+    }
+}
+
+/// What a finished process produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpawnResult {
+    /// Exit status, or `-1` when the process was killed by a signal.
+    pub status: i32,
+    /// Captured standard output.
+    pub stdout: Vec<u8>,
+    /// Captured standard error.
+    pub stderr: Vec<u8>,
+}
+
+impl SpawnResult {
+    /// Whether the process exited with status `0`.
+    pub fn is_success(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Everything a plugin may ask the host to do.
+///
+/// Implementations live in the host (native) and in the `runtime-wasm` plugin
+/// (WASM host functions). Every operation must call
+/// [`require`](Context::require) - or [`require_http`](Context::require_http) /
+/// [`require_fs`](Context::require_fs) - before it touches the outside world;
+/// the SDK's test double and the WASM runtime both do. A call that was not
+/// granted returns [`PluginError::PermissionDenied`] and has no side effect.
+pub trait Context {
+    /// The capabilities granted to this plugin instance. This is the only
+    /// source of truth for [`require`](Context::require).
+    fn capabilities(&self) -> &[Capability];
+
+    /// Whether `capability` is covered by the grants. Unlike
+    /// [`require`](Context::require) this does not build an error.
+    fn granted(&self, capability: &Capability) -> bool {
+        self.capabilities()
+            .iter()
+            .any(|held| allows(held, capability))
+    }
+
+    /// The capability guard: `Ok(())` when granted, otherwise
+    /// [`PluginError::PermissionDenied`].
+    fn require(&self, capability: &Capability) -> Result<(), PluginError> {
+        if self.granted(capability) {
+            Ok(())
+        } else {
+            Err(PluginError::permission_denied(capability))
+        }
+    }
+
+    /// Like [`require`](Context::require), for one HTTP host, without
+    /// allocating a `Capability::Http`.
+    fn require_http(&self, host: &str) -> Result<(), PluginError> {
+        if self
+            .capabilities()
+            .iter()
+            .any(|held| allows_http(held, host))
+        {
+            Ok(())
+        } else {
+            Err(PluginError::PermissionDenied {
+                capability: format!("http:{host}"),
+            })
+        }
+    }
+
+    /// Like [`require`](Context::require), for one path, without allocating a
+    /// `Capability::Fs`.
+    fn require_fs(&self, path: &str) -> Result<(), PluginError> {
+        if self.capabilities().iter().any(|held| allows_fs(held, path)) {
+            Ok(())
+        } else {
+            Err(PluginError::PermissionDenied {
+                capability: format!("fs:{path}"),
+            })
+        }
+    }
+
+    /// Append one line to the structured log. Needs `Log`.
+    fn log(&mut self, level: LogLevel, message: &str) -> Result<(), PluginError>;
+
+    /// Read a value. Needs `Kv`; `None` means the key is absent.
+    fn kv_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, PluginError>;
+
+    /// Write a value. Needs `Kv`.
+    fn kv_set(&mut self, key: &str, value: &[u8]) -> Result<(), PluginError>;
+
+    /// Perform an HTTP request. Needs `Http` for the URL's host.
+    fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError>;
+
+    /// Read a named secret. Needs `Secrets`.
+    fn secret(&mut self, name: &str) -> Result<Secret, PluginError>;
+
+    /// Spawn a process. Needs `Process` and a user approval; a refused
+    /// approval returns [`PluginError::ApprovalDenied`].
+    fn spawn(&mut self, request: SpawnRequest<'_>) -> Result<SpawnResult, PluginError>;
+}

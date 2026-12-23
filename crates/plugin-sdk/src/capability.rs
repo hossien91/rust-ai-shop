@@ -1,0 +1,124 @@
+//! Capability matching shared by every [`Context`](crate::Context)
+//! implementation.
+
+use kernel::Capability;
+
+/// Whether holding `granted` is enough to satisfy `requested`.
+///
+/// Exact variants match themselves. A granted `http` capability matches a
+/// request for a subset of its hosts, and a granted `fs` capability matches a
+/// path under one of its roots. The host still performs the authoritative
+/// check (canonical paths, redirects, DNS); this is the guest-side guard that
+/// fails early and with a clear error.
+pub fn allows(granted: &Capability, requested: &Capability) -> bool {
+    match (granted, requested) {
+        (Capability::Http(_), Capability::Http(hosts)) => {
+            hosts.iter().all(|host| allows_http(granted, host))
+        }
+        (Capability::Fs(_), Capability::Fs(paths)) => {
+            paths.iter().all(|path| allows_fs(granted, path))
+        }
+        (Capability::Log, Capability::Log)
+        | (Capability::Kv, Capability::Kv)
+        | (Capability::Secrets, Capability::Secrets)
+        | (Capability::Process, Capability::Process) => true,
+        _ => false,
+    }
+}
+
+/// Whether `granted` is an `http` capability that lists `host` exactly.
+///
+/// Hosts are compared verbatim (lowercase, no scheme, no port), because the
+/// manifest is written by the host operator and the runtime resolves the URL
+/// before it compares. Subdomains are *not* implied: `api.example.com` does
+/// not grant `example.com`.
+pub fn allows_http(granted: &Capability, host: &str) -> bool {
+    matches!(granted, Capability::Http(hosts) if hosts.iter().any(|allowed| allowed == host))
+}
+
+/// Whether `granted` is an `fs` capability whose roots contain `path`.
+///
+/// This is a plain string check: the host resolves `.`, `..`, symlinks and
+/// platform separators before it trusts a path, and the SDK repeats the check
+/// only to fail fast.
+pub fn allows_fs(granted: &Capability, path: &str) -> bool {
+    matches!(granted, Capability::Fs(roots) if roots.iter().any(|root| under(path, root)))
+}
+
+/// Whether `path` is `root` itself or below it, lexically.
+///
+/// A path with a `..` component is never accepted: it could climb out of the
+/// root, and only the host can resolve it safely (after canonicalization).
+fn under(path: &str, root: &str) -> bool {
+    if path.split('/').any(|component| component == "..") {
+        return false;
+    }
+    path == root
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use kernel::Capability;
+
+    use super::{allows, allows_fs, allows_http};
+
+    #[test]
+    fn exact_variants_match_themselves_only() {
+        assert!(allows(&Capability::Log, &Capability::Log));
+        assert!(allows(&Capability::Kv, &Capability::Kv));
+        assert!(allows(&Capability::Secrets, &Capability::Secrets));
+        assert!(allows(&Capability::Process, &Capability::Process));
+        assert!(!allows(&Capability::Log, &Capability::Kv));
+        assert!(!allows(&Capability::Kv, &Capability::Log));
+    }
+
+    #[test]
+    fn http_grants_a_subset_of_hosts() {
+        let granted = Capability::Http(vec!["api.example.com".into(), "cdn.example.com".into()]);
+        assert!(allows_http(&granted, "api.example.com"));
+        assert!(allows_http(&granted, "cdn.example.com"));
+        assert!(!allows_http(&granted, "other.example.com"));
+        assert!(!allows_http(&granted, "example.com"));
+        assert!(!allows_http(&Capability::Log, "api.example.com"));
+
+        assert!(allows(
+            &granted,
+            &Capability::Http(vec!["api.example.com".into()])
+        ));
+        assert!(!allows(
+            &granted,
+            &Capability::Http(vec!["evil.example.com".into()])
+        ));
+    }
+
+    #[test]
+    fn fs_grants_paths_under_a_root() {
+        let granted = Capability::Fs(vec!["/data/workspace".into()]);
+        assert!(allows_fs(&granted, "/data/workspace"));
+        assert!(allows_fs(&granted, "/data/workspace/notes/today.md"));
+        assert!(!allows_fs(&granted, "/data/workspace-other/file"));
+        assert!(!allows_fs(&granted, "/data"));
+        assert!(!allows_fs(&granted, "/data/workspace/../secret"));
+        assert!(!allows_fs(&granted, "/data/workspace/notes/../../secret"));
+        assert!(allows_fs(&granted, "/data/workspace/notes/./today.md"));
+        assert!(!allows_fs(&Capability::Kv, "/data/workspace"));
+    }
+
+    #[test]
+    fn a_requested_set_must_be_covered_entirely() {
+        let granted = Capability::Http(vec!["a.example.com".into()]);
+        assert!(allows(
+            &granted,
+            &Capability::Http(vec!["a.example.com".into()])
+        ));
+        assert!(!allows(
+            &granted,
+            &Capability::Http(vec!["a.example.com".into(), "b.example.com".into()])
+        ));
+    }
+}

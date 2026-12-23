@@ -1,0 +1,387 @@
+# معماری Rust AI Shop
+
+این سند جزئیات داخلی هسته و میزبان را توضیح می‌دهد. تصویر کلی محصول در
+[README-fa.md](../README-fa.md) و طراحی بلندمدت در
+[ROADMAP-fa.md](../ROADMAP-fa.md) آمده است. هرچه اینجا می‌خوانید از سورس فعلی
+`crates/kernel/src/*.rs` و `crates/host/src/*.rs` و از نقشه راه گرفته شده است.
+
+## ۱. تصویر کلی
+
+```text
+                    ┌──────────────────────────────────────────┐
+                    │            host  (crates/host)           │
+                    │  I/O، کشف plugin.toml، CLI، built-ins     │
+                    │  ┌────────────────────────────────────┐  │
+                    │  │      kernel  (crates/kernel)       │  │
+                    │  │  Registry                          │  │
+                    │  │   ├─ plugins  (Manifest، وضعیت)    │  │
+                    │  │   ├─ services (provide / require)  │  │
+                    │  │   ├─ grants   (Capability)         │  │
+                    │  │   └─ events   (LifecycleEvent)     │  │
+                    │  └────────────────────────────────────┘  │
+                    └───────┬───────────────────────┬──────────┘
+                            │                       │
+        ┌───────────────────┴──────┐      ┌─────────┴───────────────┐
+        │ built-in plugins         │      │ external plugins        │
+        │ (in-process, فعلاً)      │      │ (پوشه + plugin.toml)     │
+        │  log-jsonl    -> log     │      │  agent                  │
+        │  storage-jsonl-> storage │      │  store-woo -> store     │
+        └──────────────────────────┘      └─────────────────────────┘
+                            │
+                 ┌──────────┴───────────┐
+                 │ data/                │
+                 │  host.log.jsonl      │
+                 │  storage.json        │
+                 └──────────────────────┘
+```
+
+`host` تنها جایی است که I/O انجام می‌دهد. `kernel` هیچ فایل، شبکه یا runtime
+ندارد.
+
+## ۲. قواعد وابستگی
+
+این قواعد در نقشه راه صریحاً آمده‌اند:
+
+- `kernel` به هیچ crate داخلی وابسته نیست. وابستگی‌های آن فقط کتابخانه‌های خالص
+  است: `semver`، `serde` و `thiserror` (و `toml` فقط به‌عنوان dev-dependency برای
+  تست parse مانیفست).
+- پلاگین‌ها فقط به `kernel` (و کتابخانه‌های خودشان) وابسته‌اند.
+- `host` به `kernel` وابسته است.
+- هیچ پلاگینی به `host` وابسته نیست.
+- `host-android` (در آینده) فقط نقاط ورود JNI را صادر می‌کند.
+
+قاعدهٔ بوت‌استرپ: `host` برای بالا آوردن اولین پلاگین به یک runtime پایه نیاز
+دارد؛ این runtime در `host` تعبیه می‌شود و بعد از بالا آمدن، خودِ runtime هم
+می‌تواند به‌صورت پلاگین جایگزین شود.
+
+تست معماری پیشنهادی نقشه راه (هنوز در CI پیاده نشده): `cargo tree -p kernel` فقط
+وابستگی‌های خالص را نشان دهد و هیچ‌کدام از کلمات `agent`، `openai`، `woo`،
+`reqwest` یا `tokio` در سورس `kernel` نباشد. امروز `cargo tree -p kernel` دقیقاً
+همین وضع را نشان می‌دهد.
+
+در workspace: `resolver = "3"`، `edition = "2024"`، `rust-version = "1.85"` و
+مجوز `Apache-2.0`. هر دو crate با `#![forbid(unsafe_code)]` شروع می‌شوند.
+
+## ۳. چهار مسئولیت kernel
+
+طبق مستند `kernel/src/lib.rs` (و بخش ۰ نقشه راه):
+
+1. **سرویس‌ها** (`service.rs`، `registry.rs`) — ثبت و یافتن سرویس با نام و نسخه:
+   `provide` / `require`.
+2. **پلاگین‌ها** (`manifest.rs`، `registry.rs`) — مانیفست، شناسه، نسخه،
+   وابستگی‌ها و حالت چرخهٔ عمر.
+3. **grantها** (`capability.rs`، `registry.rs`) — هر پلاگین فقط capabilityهایی
+   را می‌گیرد که در مانیفست خواسته است.
+4. **رویدادها** (`event.rs`) — `loaded` / `started` / `stopped` / `failed`.
+
+هیچ‌کدام از این‌ها I/O یا منطق دامنه نیست.
+
+## ۴. ماشین حالت چرخهٔ عمر
+
+`PluginState` در `kernel/src/registry.rs`:
+
+```rust
+pub enum PluginState {
+    Registered,
+    Loaded,
+    Started,
+    Stopped,
+    Failed(String),
+}
+```
+
+نمودار حالت (از مستند خود سورس):
+
+```text
+registered -> loaded -> started -> stopped -> started
+      \           \         \
+       `-----------+---------+--> failed
+```
+
+جدول انتقال‌های مجاز (تابع `Inner::transition`):
+
+| از | به | چه زمانی |
+|---|---|---|
+| `Registered` | `Loaded` | `load` پس از بررسی اینکه همهٔ وابستگی‌ها ارائه‌دهنده دارند |
+| `Loaded` | `Started` | `start` پس از بررسی وابستگی‌های started و سرویس‌های provideشده |
+| `Stopped` | `Started` | `start` مجدد |
+| `Started` | `Stopped` | `stop` |
+| `Registered` / `Loaded` / `Started` / `Stopped` | `Failed(_)` | `fail` |
+
+هر انتقال دیگر `KernelError::InvalidTransition { plugin, from, to }` می‌دهد.
+`Failed` هیچ‌گاه به حالت دیگری برنمی‌گردد؛ در تست
+`lifecycle_transitions_are_enforced` هم همین رفتار بررسی می‌شود.
+
+برخی قواعد اضافه در همان‌جا اعمال می‌شوند:
+
+- `unregister` روی پلاگین `Started` مجاز نیست (همان `InvalidTransition` با مقصد
+  `unregistered`) و اگر پلاگین دیگری به آن وابسته باشد `PluginInUse` می‌دهد.
+- `stop` اگر پلاگینی که started است به آن وابسته باشد `PluginInUse` می‌دهد.
+- `provide` فقط در حالت `Loaded` یا `Started` مجاز است.
+
+## ۵. سرویس‌ها: provide/require با نام + نسخه + نوع
+
+`Service` هر تایپ `Any + Send + Sync` است؛ خود تایپ نقش interface را دارد، پس
+پلاگین‌ها روی تایپ مشترک توافق می‌کنند:
+
+```rust
+pub trait Service: Any + Send + Sync {}
+impl<T: Any + Send + Sync> Service for T {}
+```
+
+- `Registry::provide<T: Service>(&self, plugin: &PluginId, name: &str, version: Version, service: Arc<T>)`
+  سرویس را ثبت می‌کند. پیش از آن باید:
+  - پلاگین در حالت `Loaded` یا `Started` باشد؛
+  - مانیفست همان سرویس را با **دقیقاً** همان نسخه اعلام کرده باشد
+    (`KernelError::ServiceNotDeclared`)؛
+  - سرویس قبلاً ثبت نشده باشد (`ServiceAlreadyProvided`).
+  موفقیت یک `LifecycleEvent::ServiceProvided { plugin, service, version }` ثبت
+  می‌کند.
+- `Registry::require<T: Service>(&self, name: &str, required: &VersionReq) -> Result<Arc<T>, KernelError>`
+  سرویس را با نام پیدا می‌کند، بازهٔ نسخه را بررسی می‌کند و در نهایت `downcast` به
+  تایپ `T`:
+  - نبود نام: `ServiceMissing`
+  - نسخهٔ نامنطبق: `ServiceVersionMismatch { name, found, required }`
+  - تایپ اشتباه: `ServiceTypeMismatch { name }`
+- `Registry::service(name)` یک `ServiceInfo { name, version, provider }` برمی‌گرداند.
+
+نکته: `T` باید تایپ مشخص و `Sized` باشد؛ آروین `Arc<dyn Trait>` بدون `unsafe`
+قابل downcast مجدد نیست. به همین دلیل registry تایپ‌های مشترک را به‌عنوان سرویس
+می‌شناسد.
+
+سرویس‌های یک پلاگین با `unregister` او حذف می‌شوند.
+
+## ۶. capabilityها و رشته‌های مانیفست
+
+`Capability` در `kernel/src/capability.rs`:
+
+```rust
+pub enum Capability {
+    Log,
+    Kv,
+    Http(Vec<String>),
+    Fs(Vec<String>),
+    Secrets,
+    Process,
+}
+```
+
+مانیفست‌ها آن‌ها را به‌صورت رشته می‌نویسند و `Capability::parse` آن‌ها را می‌خواند:
+
+| رشته | معنا |
+|---|---|
+| `log` | نوشتن در لاگ ساختاریافته |
+| `kv` | نگهداری مقدارهای کوچک در key-value store میزبان |
+| `secrets` | خواندن secretهای نام‌دار (کلید API، توکن) از secret store |
+| `process` | spawn فرآیند (همیشه پشت تأیید کاربر) |
+| `http:host1,host2` | HTTP فقط به دامنه‌های فهرست‌شده (فهرست با `,` جدا می‌شود) |
+| `fs:root` | خواندن/نوشتن فایل فقط زیر ریشه‌های فهرست‌شده |
+
+`http:` یا `fs:` بدون مقدار خطای `InvalidCapability` است؛ همین‌طور هر رشتهٔ
+ناشناخته مثل `network`. `Display` هم همان رشته را برمی‌گرداند (مثلاً
+`http:a.test`). در `Manifest` این‌ها `BTreeSet<Capability>` هستند، پس تکراری‌ها
+حذف و ترتیب قطعی می‌شوند.
+
+اعطا با `Registry::grant(plugin, capability)` انجام می‌شود:
+- اگر capability در مانیفست نباشد: `CapabilityNotRequested { plugin, capability }`؛
+- در غیر این صورت در `granted` پلاگین ثبت و `LifecycleEvent::Granted` صادر
+  می‌شود.
+
+kernel فقط grantها را نگه می‌دارد؛ اجرای واقعی مجوزها (host functionها) در runtime
+پلاگین است. در `host::builtin` هر built-in دقیقاً همان capabilityهایی را می‌گیرد
+که در مانیفستش خواسته است.
+
+## ۷. مانیفست و بسته‌بندی پلاگین
+
+`Manifest`:
+
+```rust
+pub struct Manifest {
+    pub id: PluginId,
+    pub name: String,
+    pub version: Version,
+    pub provides: BTreeMap<String, Version>,
+    pub requires: BTreeMap<String, VersionReq>,
+    pub capabilities: BTreeSet<Capability>,
+}
+```
+
+- `provides`: نام سرویس → نسخهٔ دقیقی که پلاگین ثبت خواهد کرد.
+- `requires`: نام سرویس → بازهٔ نسخهٔ پذیرفتنی (مثلاً `^1`).
+- kernel هیچ فایل نمی‌خواند؛ `host` مانیفست را از TOML می‌خواند.
+
+`PluginId` (در `id.rs`) باید حداکثر ۶۴ نویسه، فقط حروف کوچک ASCII، رقم، `-`،
+`_` و `.` باشد و با حرف یا رقم شروع شود. مثلاً `agent` و `store-woo` مجازند و
+`Agent`، `-agent`، `a b` و رشتهٔ ۶۵ نویسه‌ای نه.
+
+بسته‌بندی: هر پلاگین **یک پوشه** است که فایل `plugin.toml` دارد. در `host`:
+
+```rust
+pub const MANIFEST_FILE: &str = "plugin.toml";
+```
+
+`host::discover(root)` همهٔ پوشه‌های زیر `root` را می‌خواند، پوشه‌های بدون
+`plugin.toml` را رد می‌کند، هر مانیفست را با `toml::from_str` به `Manifest` تبدیل
+می‌کند و نتیجه را بر اساس `PluginId` مرتب می‌کند تا کشف قطعی باشد. اگر خود `root`
+وجود نداشته باشد، لیست خالی برمی‌گردد. خطای خواندن فایل `HostError::Io` و خطای
+parse `HostError::Manifest` است.
+
+نمونه‌های فعلی:
+
+```toml
+# plugins/agent/plugin.toml
+id = "agent"
+name = "Agent loop"
+version = "0.1.0"
+capabilities = ["log", "kv", "http:api.openai.com"]
+
+[requires]
+storage = "^1"
+```
+
+```toml
+# plugins/store-woo/plugin.toml
+id = "store-woo"
+name = "WooCommerce store"
+version = "0.1.0"
+capabilities = ["log", "kv", "http:shop.example.com", "secrets"]
+
+[provides]
+store = "1.0.0"
+
+[requires]
+storage = "^1"
+```
+
+## ۸. حل وابستگی و ترتیب راه‌اندازی
+
+`Registry::startup_order()` یک DFS تکراری (بدون بازگشت، با stack صریح) روی گراف
+وابستگی مانیفست‌ها انجام می‌دهد:
+
+1. برای هر پلاگین (به ترتیب `BTreeMap`، یعنی الفبایی) اگر هنوز علامت نخورده،
+   شروع می‌کنیم.
+2. `Inner::dependencies(plugin)` از `requires` هر سرویس، ارائه‌دهندهٔ منطبق را با
+   `provider_for` پیدا می‌کند؛ اگر نباشد `UnresolvedDependency { plugin, service, required }`.
+3. هر ارائه‌دهنده **پیش از** وابسته‌اش در ترتیب نهایی می‌آید (post-order).
+4. اگر به گره‌ای برخوردیم که علامت `Visiting` دارد، چرخه است:
+   `DependencyCycle { plugins }` با فهرست پلاگین‌های مسیر؛ سپس جلوی تکرار بی‌پایان
+   گرفته می‌شود.
+5. نتیجه `Vec<PluginId>` قطعی است.
+
+`provider_for` وقتی چند پلاگین یک سرویس را در بازهٔ سازگار اعلام کنند، بالاترین
+نسخه را انتخاب می‌کند و در تساوی نسخه، بزرگ‌ترین `PluginId` را (چون فهرست صعودی
+مرتب و آخرین عضو برداشته می‌شود)؛ پس نتیجه قطعی است.
+
+`host::boot(registry)`:
+- `startup_order()` را می‌گیرد؛
+- پلاگین‌های already-started (built-inها) را رد می‌کند؛
+- برای هر پلاگین `load` و سپس `start` را زنجیره می‌کند؛
+- اگر خطا داد، `registry.fail(&plugin, error.to_string())` می‌گذارد و **بقیه را
+  ادامه می‌دهد**؛
+- فهرست پلاگین‌هایی که واقعاً start شدند را برمی‌گرداند.
+
+مثال واقعی از همین مخزن: `agent` و `store-woo` هر دو به `storage` نیاز دارند؛
+`storage-jsonl` به `log` نیاز دارد. ترتیب شروع بنابراین `log-jsonl`،
+`storage-jsonl` و بعد `agent` است. `store-woo` پس از `load` در `start` با
+`ServiceMissing { name: "store" }` شکست می‌خورد چون مانیفستش `store` را اعلام
+می‌کند ولی هنوز چیزی آن را provide نکرده است؛ در CLI به‌صورت
+`failed` دیده می‌شود.
+
+## ۹. آنچه host دارد
+
+`crates/host` هم کتابخانه است و هم باینری `rust-ai-shop` (`src/main.rs`).
+
+- `discover`، `register_all`، `boot`، `status_lines`، `services` و `events_json`
+  در `lib.rs`.
+- `builtin` در `builtin.rs`: دو پلاگین native درون‌ساز که تا آمدن runtime WASM
+  (فاز ۳) استفاده می‌شوند و **پیاده‌سازی واقعی‌اند، نه stub**:
+
+| پلاگین | نام | نسخه | provides | requires | capabilityهای گرفته‌شده | تایپ سرویس |
+|---|---|---|---|---|---|---|
+| `log-jsonl` | JSONL log | `0.1.0` | `log = 1.0.0` | — | `Log` | `Log` |
+| `storage-jsonl` | JSON storage | `0.1.0` | `storage = 1.0.0` | `log = ^1` | `Kv`، `Fs(data_dir)` | `Storage` |
+
+`Log::write(level, message)` یک شیء JSON مثل `{"level":"info","message":"..."}`
+را در `host.log.jsonl` اضافه می‌کند. `Storage` یک `BTreeMap<String, String>`
+را در `storage.json` نگه می‌دارد و با نوشتن در `storage.json.tmp` و سپس rename،
+فایل را اتمیک جایگزین می‌کند؛ متدهایش `get`، `set` و `remove` هستند.
+
+`Builtins { log: Arc<Log>, storage: Arc<Storage> }` دسترسی خود host به همین
+سرویس‌هاست. هر دو پلاگین تنها اگر قبلاً ثبت نشده باشند نصب می‌شوند
+(`registry.plugin(&id).is_none()`)، و مسیر ویژه‌ای نسبت به پلاگین‌های بیرونی
+ندارند.
+
+CLI در `main.rs` گزینه‌های `--plugins` و `--data` (پیش‌فرض `./plugins` و
+`./data`) و دستورهای `status`، `events`، `list`، `log` و `kv` را دارد. `status`
+و `events` پس از boot، وضعیت پلاگین‌ها و سرویس‌ها را چاپ می‌کنند؛ `events` در
+پایان `registry.drain_events()` را به JSON line تبدیل می‌کند. `log` و `kv` مستقیماً
+از built-inها می‌خوانند/می‌نویسند و موتور پلاگین را boot نمی‌کنند.
+
+## ۱۰. رویدادها
+
+`LifecycleEvent` با `#[serde(rename_all = "kebab-case", tag = "event")]`:
+
+```text
+registered
+granted            (plugin, capability)
+loaded
+started
+stopped
+failed             (plugin, reason)
+service-provided   (plugin, service, version)
+```
+
+kernel رویدادها را در یک صف نگه می‌دارد و `drain_events()` همه را یک‌جا برمی‌دارد
+(صف خالی می‌شود). host آن‌ها را به لاگ و UI تحویل می‌دهد.
+
+## ۱۱. مدل امنیت
+
+طبق بخش ۵ نقشه راه:
+
+- پلاگین‌ها WASM سندباکس‌شده با capability صریح: `log`، `kv`، `http(hosts)`،
+  `fs(scope)`، `secrets`، `process(spawn با تأیید)`.
+- پلاگین native (Node/aether) فقط با مانیفست امضاشده و تأیید کاربر نصب می‌شود، نه
+  هر فایل دلخواه.
+- هسته هیچ کد پلاگینی را خودش اجرا نمی‌کند؛ تنها درِ ورود، host functionها هستند.
+- مدل هرگز تأیید نمی‌دهد؛ تأیید به **hash آرگومان‌ها** گره خورده است (همان اصل
+  اپ فعلی): کاربر دقیقاً همان عملیاتی را تأیید می‌کند که اجرا می‌شود.
+- کلیدها فقط در Keystore اندروید (پوستهٔ Kotlin) هستند؛ هیچ کلیدی در Rust یا
+  فایل‌های dep نمی‌ماند. این شامل consumer key/secret ووکامرس هم می‌شود. در Rust
+  فقط trait `Secrets` دیده می‌شود.
+- هر پلاگین مانیفست نسخه/هش/امضا دارد؛ به‌روزرسانی فقط با تطبیق امضا.
+
+وضعیت فعلی: در این مخزن هنوز WASM runtime، امضای مانیفست و پوستهٔ Keystore
+وجود ندارند؛ kernel فقط ساختار grantها و capabilityها را مدل می‌کند. هیچ کدی از
+پلاگین‌ها اجرا نمی‌شود و پلاگین‌های بیرونی فعلاً فقط مانیفست‌اند.
+
+## ۱۲. نقشهٔ پلاگین‌های آینده
+
+فقط ردیف‌هایی که منبع (مانیفست فعلی یا متن نقشه راه) دارند قطعی‌اند؛ بقیه
+پیشنهادی است و در فاز خودش تعیین می‌شود. نام سرویس‌ها هنوز برای همه قطعی نیست.
+
+| پلاگین | نقش | capabilityها | provides |
+|---|---|---|---|
+| `agent` | حلقهٔ نوبت، registry ابزار، تأیید، نشست | `log`، `kv`، `http:api.openai.com` (فعلی: `plugins/agent/plugin.toml`) | سرویس اعلام‌نشده؛ ابزارها در registry خودش دیده می‌شوند |
+| `model-openai` | کلاینت مدل سازگار با OpenAI | `log`، `http` به دامنهٔ مدل، `secrets` | `model` (پیشنهادی؛ در کد تعریف نشده) |
+| `tool-fs` | ابزار فایل محدود به workspace | `fs:workspace`، `log` | ابزار در registry ایجنت |
+| `tool-shell` | اجرای shell با تأیید | `process`، `log`، `fs` | ابزار در registry ایجنت |
+| `tool-logs` | خواندن لاگ ساختاریافته | `log`، `fs` محدود | ابزار در registry ایجنت |
+| `tool-system` | وضعیت سیستم/منابع | `process` یا `fs` (پیشنهادی)، `log` | ابزار در registry ایجنت |
+| `mcp` | کلاینت MCP | `http` به سرورهای MCP، `log` | ابزارهای MCP برای ایجنت |
+| `store-woo` | ووکامرس: REST `wc/v3` | `log`، `kv`، `http:<دامنهٔ فروشگاه>`، `secrets` (فعلی: `plugins/store-woo/plugin.toml` و نقشه راه) | `store = 1.0.0` (مانیفست فعلی)؛ نقشه راه `store-tools` را هم برای ابزارهای ایجنت نام می‌برد |
+| `zenproxy` | اجرای zenproxy روی Node (native، arm64) | `process`، `log` (پیشنهادی) | سرویس proxy (پیشنهادی) |
+| `aether` | باینری arm64 (SOCKS5 محلی) | `process`، `fs` (پیشنهادی) | سرویس proxy (پیشنهادی) |
+| `gateway-telegram` | درگاه پیام‌رسان (نمونه) | `http:api.telegram.org`، `secrets`، `log` (پیشنهادی) | درگاه برای ایجنت (پیشنهادی) |
+
+همچنین در نقشه راه این پلاگین‌های سیستمی آمده‌اند: `runtime-wasm` (سندباکس
+extism، با host functionهای `log`، `kv` و `http` محدود)، `runtime-native`
+(sidecarهای native)، `config` و `storage-sqlite`. نقشه راه می‌گوید runtime هم
+می‌تواند به‌صورت پلاگین جایگزین شود؛ نام سرویس آن هنوز در کد وجود ندارد.
+
+## ۱۳. وضعیت فازها
+
+فاز ۰ در این مخزن به این معنا پیاده شده است: workspace، `kernel` با registry و
+تست‌های یکپارچه، `host` که مانیفست‌ها را کشف و built-inها را نصب می‌کند، و CLI.
+مرزهای بعدی (از نقشه راه): `host` کامل‌تر (نصب/حذف/enable/rollback)، runtime
+WASM، runtime native، `config` و storage واقعی، Secrets از Keystore، مدل و ایجنت
+و JNI، ابزارها، MCP، ووکامرس واقعی، zenproxy، aether، تلگرام و سرور VPS.

@@ -72,18 +72,27 @@ impl Storage {
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
-        let values = self.values.lock().unwrap_or_else(|error| error.into_inner());
+        let values = self
+            .values
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         values.get(key).cloned()
     }
 
     pub fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
-        let mut values = self.values.lock().unwrap_or_else(|error| error.into_inner());
+        let mut values = self
+            .values
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         values.insert(key.to_owned(), value.to_owned());
         self.persist(&values)
     }
 
     pub fn remove(&self, key: &str) -> std::io::Result<()> {
-        let mut values = self.values.lock().unwrap_or_else(|error| error.into_inner());
+        let mut values = self
+            .values
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         values.remove(key);
         self.persist(&values)
     }

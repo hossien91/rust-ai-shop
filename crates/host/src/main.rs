@@ -74,7 +74,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         },
-        "kv" => match rest.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
+        "kv" => match rest
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .as_slice()
+        {
             ["get", key] => match builtins.storage.get(key) {
                 Some(value) => println!("{value}"),
                 None => {
@@ -84,16 +89,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             },
             ["set", key, value] => {
                 builtins.storage.set(key, value)?;
-                builtins
-                    .log
-                    .write("info", &format!("kv set {key}"))?;
+                builtins.log.write("info", &format!("kv set {key}"))?;
                 println!("{key} = {value}");
             }
             ["del", key] => {
                 builtins.storage.remove(key)?;
-                builtins
-                    .log
-                    .write("info", &format!("kv del {key}"))?;
+                builtins.log.write("info", &format!("kv del {key}"))?;
                 println!("deleted {key}");
             }
             _ => {
