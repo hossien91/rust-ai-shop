@@ -12,6 +12,7 @@ pub mod history;
 pub mod installer;
 pub mod ops;
 pub mod signing;
+pub mod tool_fs;
 pub mod trust;
 
 use std::{
