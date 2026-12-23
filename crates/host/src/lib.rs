@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod builtin;
+pub mod ops;
 
 use std::{
     fs,
@@ -33,6 +34,18 @@ pub enum HostError {
         #[source]
         source: toml::de::Error,
     },
+    #[error("reading or writing state {path}: {source}")]
+    State {
+        path: PathBuf,
+        #[source]
+        source: serde_json::Error,
+    },
+    #[error("plugin `{plugin}` is not installed in {path}")]
+    PluginNotInstalled { plugin: String, path: PathBuf },
+    #[error("update source {path} is invalid: {reason}")]
+    InvalidUpdateSource { path: PathBuf, reason: String },
+    #[error("update of plugin `{plugin}` rejected: {reason}")]
+    UpdateRejected { plugin: String, reason: String },
     #[error(transparent)]
     Kernel(#[from] KernelError),
 }
@@ -101,6 +114,23 @@ pub fn register_all(
     Ok(ids)
 }
 
+/// Register every discovered plugin and apply the persisted enabled flag, so
+/// disabled plugins are registered (their manifests are kept) but never
+/// started.
+pub fn register_all_with_state(
+    registry: &Registry,
+    plugins: &[DiscoveredPlugin],
+    state: &ops::PluginStateFile,
+) -> Result<Vec<PluginId>, HostError> {
+    let ids = register_all(registry, plugins)?;
+    for id in &ids {
+        if !state.enabled(id) {
+            registry.disable(id)?;
+        }
+    }
+    Ok(ids)
+}
+
 /// Load and start every registered plugin in dependency order, skipping the
 /// ones already started (such as the built-ins). A plugin that fails is
 /// marked failed and does not stop the others.
@@ -108,10 +138,15 @@ pub fn boot(registry: &Registry) -> Result<Vec<PluginId>, HostError> {
     let order = registry.startup_order()?;
     let mut started = Vec::new();
     for plugin in order {
-        if registry
-            .plugin(&plugin)
-            .is_some_and(|summary| summary.state == kernel::PluginState::Started)
-        {
+        let Some(summary) = registry.plugin(&plugin) else {
+            continue;
+        };
+        if summary.state == kernel::PluginState::Started {
+            continue;
+        }
+        // Disabled plugins are skipped entirely: not loaded, not started and
+        // not marked failed. Their dependents fail below with a clear reason.
+        if !summary.enabled {
             continue;
         }
         if let Err(error) = registry
@@ -126,16 +161,23 @@ pub fn boot(registry: &Registry) -> Result<Vec<PluginId>, HostError> {
     Ok(started)
 }
 
-/// Human-readable one-line status per plugin.
+/// Human-readable one-line status per plugin. A disabled plugin shows
+/// `disabled` instead of its lifecycle state, so an operator can tell a
+/// switched-off plugin from a stopped or failed one.
 pub fn status_lines(registry: &Registry) -> Vec<String> {
     registry
         .plugins()
         .into_iter()
         .map(|plugin| {
+            let state = if plugin.enabled {
+                plugin.state.label()
+            } else {
+                "disabled"
+            };
             format!(
                 "{:<20} {:<10} v{} provides=[{}] requires=[{}]",
-                plugin.id,
-                plugin.state.label(),
+                plugin.id.as_str(),
+                state,
                 plugin.version,
                 plugin.provides.join(","),
                 plugin.requires.join(","),

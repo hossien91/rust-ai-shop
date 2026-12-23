@@ -383,3 +383,238 @@ version = "0.1.0"
 "#;
     assert!(toml::from_str::<Manifest>(bad).is_err());
 }
+
+#[test]
+fn disable_stops_the_plugin_and_withdraws_its_services() {
+    let registry = Registry::new();
+    let provider = loaded_provider(&registry);
+    registry.start(&provider).unwrap();
+
+    registry.disable(&provider).unwrap();
+    let summary = registry.plugin(&provider).unwrap();
+    assert!(!summary.enabled);
+    assert_eq!(summary.state, PluginState::Stopped);
+    // The record and the manifest are still there, the service is not.
+    assert_eq!(summary.provides, vec!["greeter".to_owned()]);
+    assert!(registry.service("greeter").is_none());
+    assert!(matches!(
+        registry.require::<Greeter>("greeter", &req("^1")),
+        Err(KernelError::ServiceMissing { .. })
+    ));
+
+    // A disabled plugin cannot be started, and disabling twice is a no-op.
+    assert!(matches!(
+        registry.start(&provider),
+        Err(KernelError::PluginDisabled { .. })
+    ));
+    registry.disable(&provider).unwrap();
+
+    // Enabling brings the service back; the caller starts it again.
+    registry.enable(&provider).unwrap();
+    assert!(registry.plugin(&provider).unwrap().enabled);
+    assert_eq!(registry.service("greeter").unwrap().provider, provider);
+    registry.start(&provider).unwrap();
+    assert_eq!(
+        registry.plugin(&provider).unwrap().state,
+        PluginState::Started
+    );
+}
+
+#[test]
+fn disable_is_refused_while_a_dependent_is_started() {
+    let registry = Registry::new();
+    let provider = loaded_provider(&registry);
+    registry
+        .register(manifest("consumer", &[], &[("greeter", "^1")]))
+        .unwrap();
+    let consumer = id("consumer");
+
+    registry.start(&provider).unwrap();
+    registry.load(&consumer).unwrap();
+    registry.start(&consumer).unwrap();
+
+    let error = registry.disable(&provider).unwrap_err();
+    assert_eq!(
+        error,
+        KernelError::PluginInUse {
+            plugin: "greeter".into(),
+            by: "consumer".into(),
+        }
+    );
+    // Nothing changed: the provider is still enabled and running.
+    let summary = registry.plugin(&provider).unwrap();
+    assert!(summary.enabled);
+    assert_eq!(summary.state, PluginState::Started);
+
+    // Once the dependent is stopped the disable goes through, and the
+    // dependent can no longer start.
+    registry.stop(&consumer).unwrap();
+    registry.disable(&provider).unwrap();
+    assert!(matches!(
+        registry.start(&consumer),
+        Err(KernelError::UnresolvedDependency { .. })
+    ));
+}
+
+#[test]
+fn disabled_dependency_is_skipped_when_booting() {
+    let registry = Registry::new();
+    let provider = id("greeter");
+    registry
+        .register(manifest("greeter", &[("greeter", "1.2.0")], &[]))
+        .unwrap();
+    registry
+        .register(manifest("consumer", &[], &[("greeter", "^1")]))
+        .unwrap();
+    registry.disable(&provider).unwrap();
+
+    // The static graph still resolves, so startup_order does not fail.
+    let order = registry.startup_order().unwrap();
+    assert_eq!(order, vec![provider.clone(), id("consumer")]);
+
+    // Loading the disabled provider is refused, its dependent then has no
+    // enabled provider and fails with a clear error too.
+    assert!(matches!(
+        registry.load(&provider),
+        Err(KernelError::PluginDisabled { .. })
+    ));
+    assert!(matches!(
+        registry.load(&id("consumer")),
+        Err(KernelError::UnresolvedDependency { .. })
+    ));
+}
+
+#[test]
+fn replace_manifest_updates_in_place_and_keeps_the_enabled_flag() {
+    let registry = Registry::new();
+    let plugin = loaded_provider(&registry);
+    registry.grant(&plugin, Capability::Log).unwrap();
+    registry.disable(&plugin).unwrap();
+
+    let mut updated = manifest("greeter", &[("greeter", "1.3.0")], &[]);
+    updated.version = version("2.0.0");
+    // The new manifest no longer asks for `http:shop.test`.
+    updated.capabilities = [Capability::Log].into_iter().collect();
+    registry.replace_manifest(updated).unwrap();
+
+    let summary = registry.plugin(&plugin).unwrap();
+    assert_eq!(summary.version, version("2.0.0"));
+    assert!(!summary.enabled, "the enabled flag survives an update");
+    assert_eq!(summary.capabilities, vec![Capability::Log]);
+    assert_eq!(summary.granted, vec![Capability::Log]);
+}
+
+#[test]
+fn replace_manifest_drops_grants_for_removed_capabilities() {
+    let registry = Registry::new();
+    let plugin = id("agent");
+    registry.register(manifest("agent", &[], &[])).unwrap();
+    registry.grant(&plugin, Capability::Log).unwrap();
+    registry
+        .grant(&plugin, Capability::Http(vec!["shop.test".into()]))
+        .unwrap();
+
+    let mut updated = manifest("agent", &[], &[]);
+    updated.capabilities = [Capability::Log].into_iter().collect();
+    registry.replace_manifest(updated).unwrap();
+
+    let summary = registry.plugin(&plugin).unwrap();
+    assert_eq!(summary.capabilities, vec![Capability::Log]);
+    assert_eq!(summary.granted, vec![Capability::Log]);
+}
+
+#[test]
+fn replace_manifest_is_rejected_for_running_or_incompatible_plugins() {
+    let registry = Registry::new();
+    let provider = loaded_provider(&registry);
+    registry
+        .register(manifest("consumer", &[], &[("greeter", "^1")]))
+        .unwrap();
+    registry.start(&provider).unwrap();
+
+    // A started plugin cannot be updated.
+    let error = registry
+        .replace_manifest(manifest("greeter", &[("greeter", "1.2.0")], &[]))
+        .unwrap_err();
+    match error {
+        KernelError::UpdateRejected { plugin, reason } => {
+            assert_eq!(plugin, provider.to_string());
+            assert!(reason.contains("started"), "reason: {reason}");
+        }
+        other => panic!("expected UpdateRejected, got {other:?}"),
+    }
+    registry.stop(&provider).unwrap();
+
+    // A version outside the dependent's `^1` is rejected ...
+    let error = registry
+        .replace_manifest(manifest("greeter", &[("greeter", "2.0.0")], &[]))
+        .unwrap_err();
+    match error {
+        KernelError::UpdateRejected { plugin, reason } => {
+            assert_eq!(plugin, provider.to_string());
+            assert!(reason.contains("consumer"), "reason: {reason}");
+            assert!(reason.contains("greeter"), "reason: {reason}");
+        }
+        other => panic!("expected UpdateRejected, got {other:?}"),
+    }
+    // ... and the old manifest is untouched.
+    assert_eq!(
+        registry.plugin(&provider).unwrap().version,
+        version("1.0.0")
+    );
+
+    // Dropping a provided service is rejected too.
+    let error = registry
+        .replace_manifest(manifest("greeter", &[], &[]))
+        .unwrap_err();
+    assert!(matches!(error, KernelError::UpdateRejected { .. }));
+
+    // A compatible update is accepted even though the old service value is
+    // still published; the update withdraws it and resets the lifecycle so
+    // the plugin can be loaded and provided again like a fresh install.
+    let mut compatible = manifest("greeter", &[("greeter", "1.3.0")], &[]);
+    compatible.version = version("1.1.0");
+    registry.replace_manifest(compatible).unwrap();
+    assert!(registry.service("greeter").is_none());
+    assert_eq!(
+        registry.plugin(&provider).unwrap().state,
+        PluginState::Registered
+    );
+    registry.load(&provider).unwrap();
+    registry
+        .provide(
+            &provider,
+            "greeter",
+            version("1.3.0"),
+            Arc::new(Greeter {
+                greeting: "updated".into(),
+            }),
+        )
+        .unwrap();
+    registry.start(&provider).unwrap();
+    registry.load(&id("consumer")).unwrap();
+    registry.start(&id("consumer")).unwrap();
+    assert_eq!(
+        registry
+            .require::<Greeter>("greeter", &req("^1"))
+            .unwrap()
+            .greet(),
+        "updated"
+    );
+
+    // A failed plugin cannot be updated: its failure is final.
+    registry.fail(&provider, "boom").unwrap();
+    let error = registry
+        .replace_manifest(manifest("greeter", &[("greeter", "1.3.0")], &[]))
+        .unwrap_err();
+    assert!(matches!(error, KernelError::UpdateRejected { .. }));
+}
+
+#[test]
+fn replace_manifest_requires_a_registered_plugin() {
+    let registry = Registry::new();
+    let error = registry
+        .replace_manifest(manifest("ghost", &[], &[]))
+        .unwrap_err();
+    assert_eq!(error, KernelError::PluginNotRegistered("ghost".into()));
+}

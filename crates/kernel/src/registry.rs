@@ -38,12 +38,18 @@ impl PluginState {
 }
 
 /// Read-only view of a registered plugin.
+///
+/// `enabled` is an operator switch that is independent of `state`: disabling a
+/// plugin stops it (when possible) but keeps its manifest, its record and its
+/// published service entries registered, so enabling it again restores
+/// everything without a reinstall. A disabled plugin is never startable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginSummary {
     pub id: PluginId,
     pub name: String,
     pub version: Version,
     pub state: PluginState,
+    pub enabled: bool,
     pub provides: Vec<String>,
     pub requires: Vec<String>,
     pub capabilities: Vec<Capability>,
@@ -62,6 +68,15 @@ pub struct ServiceInfo {
 struct PluginRecord {
     manifest: Manifest,
     state: PluginState,
+    /// Operator switch, independent of `state`. A disabled plugin keeps its
+    /// record and its published service entries, but cannot load, start or
+    /// provide, and its services disappear from `require`/`service` lookups.
+    ///
+    /// We deliberately model this as a flag instead of a `PluginState::Disabled`
+    /// variant: the lifecycle state machine stays exactly as it was (a disabled
+    /// plugin is `Stopped` or earlier), while enable/disable is a separate axis
+    /// that never loses the lifecycle history or a `Failed(reason)`.
+    enabled: bool,
     granted: BTreeSet<Capability>,
 }
 
@@ -102,11 +117,36 @@ impl Inner {
 
     /// The registered plugin that claims `service` at a version matching
     /// `required`. When several plugins claim it, the highest version wins and
-    /// ties are broken by plugin id, so resolution is deterministic.
+    /// ties are broken by plugin id, so resolution is deterministic. Disabled
+    /// plugins are skipped: their services are withdrawn from lookup while the
+    /// record itself stays registered.
     fn provider_for(&self, service: &str, required: &VersionReq) -> Option<(&PluginId, &Version)> {
+        self.provider_matching(service, required, true)
+    }
+
+    /// Same as [`Self::provider_for`] but over every registered plugin, even
+    /// disabled ones. `startup_order` needs the static dependency graph so a
+    /// disabled provider does not make the whole order fail: boot skips
+    /// disabled plugins and lets their dependents fail one by one with a clear
+    /// error instead.
+    fn provider_for_any(
+        &self,
+        service: &str,
+        required: &VersionReq,
+    ) -> Option<(&PluginId, &Version)> {
+        self.provider_matching(service, required, false)
+    }
+
+    fn provider_matching(
+        &self,
+        service: &str,
+        required: &VersionReq,
+        enabled_only: bool,
+    ) -> Option<(&PluginId, &Version)> {
         let mut candidates: Vec<(&PluginId, &Version)> = self
             .plugins
             .values()
+            .filter(|plugin| !enabled_only || plugin.enabled)
             .filter_map(|plugin| {
                 let version = plugin.manifest.provides.get(service)?;
                 required
@@ -168,7 +208,7 @@ impl Inner {
         let record = self.plugin(plugin)?;
         let mut dependencies = Vec::new();
         for (service, required) in &record.manifest.requires {
-            match self.provider_for(service, required) {
+            match self.provider_for_any(service, required) {
                 Some((provider, _)) => dependencies.push(provider.clone()),
                 None => {
                     return Err(KernelError::UnresolvedDependency {
@@ -188,10 +228,22 @@ impl Inner {
             name: record.manifest.name.clone(),
             version: record.manifest.version.clone(),
             state: record.state.clone(),
+            enabled: record.enabled,
             provides: record.manifest.provides.keys().cloned().collect(),
             requires: record.manifest.requires.keys().cloned().collect(),
             capabilities: record.manifest.capabilities.iter().cloned().collect(),
             granted: record.granted.iter().cloned().collect(),
+        }
+    }
+
+    /// Refuse an operation on a plugin the operator disabled.
+    fn ensure_enabled(&self, id: &PluginId) -> Result<(), KernelError> {
+        if self.plugin(id)?.enabled {
+            Ok(())
+        } else {
+            Err(KernelError::PluginDisabled {
+                plugin: id.to_string(),
+            })
         }
     }
 }
@@ -235,6 +287,7 @@ impl Registry {
             PluginRecord {
                 manifest,
                 state: PluginState::Registered,
+                enabled: true,
                 granted: BTreeSet::new(),
             },
         );
@@ -291,6 +344,7 @@ impl Registry {
     /// plugin to `loaded`.
     pub fn load(&self, plugin: &PluginId) -> Result<(), KernelError> {
         let mut inner = self.lock();
+        inner.ensure_enabled(plugin)?;
         {
             let record = inner.plugin(plugin)?;
             for (service, required) in &record.manifest.requires {
@@ -317,6 +371,7 @@ impl Registry {
     /// service the manifest promises must already be provided.
     pub fn start(&self, plugin: &PluginId) -> Result<(), KernelError> {
         let mut inner = self.lock();
+        inner.ensure_enabled(plugin)?;
         {
             let record = inner.plugin(plugin)?;
             for (service, required) in &record.manifest.requires {
@@ -405,6 +460,163 @@ impl Registry {
         Ok(())
     }
 
+    /// Disable a plugin without uninstalling it.
+    ///
+    /// The record, the manifest and any published service entry stay
+    /// registered, but from now on the plugin cannot load, start or provide,
+    /// its services are withdrawn from `require`/`service` lookups and
+    /// dependents can no longer start.
+    ///
+    /// A started plugin is stopped first. If a *started* dependent would block
+    /// that stop, the whole operation is refused with `PluginInUse` and nothing
+    /// changes (same rule as [`Registry::stop`]). Disabling an already disabled
+    /// plugin is a no-op.
+    pub fn disable(&self, plugin: &PluginId) -> Result<(), KernelError> {
+        let mut inner = self.lock();
+        let record = inner.plugin(plugin)?;
+        if !record.enabled {
+            return Ok(());
+        }
+        if let Some(by) = inner.dependent_of(plugin, true) {
+            return Err(KernelError::PluginInUse {
+                plugin: plugin.to_string(),
+                by: by.to_string(),
+            });
+        }
+        if record.state == PluginState::Started {
+            let record = inner.plugin_mut(plugin)?;
+            Inner::transition(record, PluginState::Stopped)?;
+            inner.events.push(LifecycleEvent::Stopped {
+                plugin: plugin.clone(),
+            });
+        }
+        inner.plugin_mut(plugin)?.enabled = false;
+        Ok(())
+    }
+
+    /// Re-enable a plugin disabled with [`Registry::disable`]. This only flips
+    /// the switch: the caller still has to `load`/`start` it again, in the usual
+    /// dependency order. Enabling an already enabled plugin is a no-op.
+    pub fn enable(&self, plugin: &PluginId) -> Result<(), KernelError> {
+        let mut inner = self.lock();
+        inner.plugin_mut(plugin)?.enabled = true;
+        Ok(())
+    }
+
+    /// Replace a plugin's manifest in place, for an update that does not need
+    /// the host to be rebuilt.
+    ///
+    /// The exact rules, checked before anything changes:
+    /// - the plugin must be registered (the id in `manifest` selects it);
+    /// - it must not be running (`Started`); stop it first;
+    /// - every service it provided before must still be provided by the new
+    ///   manifest, at a version satisfying every registered dependent's
+    ///   requirement (a dependent's `requires` range is checked against both
+    ///   the old and the new manifest, so an update can never break one);
+    /// - a newly provided service name must be free (no service entry and no
+    ///   other plugin claiming it).
+    ///
+    /// On success the plugin's published service entries are withdrawn, since
+    /// the values they hold belong to the old manifest, and its lifecycle state
+    /// is reset to `Registered`: the caller then runs the normal
+    /// `load`/`provide`/`start` sequence with the new manifest, exactly like a
+    /// fresh install. (Keeping `Stopped` would dead-end it: `start` needs its
+    /// services already provided and `provide` needs `Loaded`/`Started`.) A
+    /// non-started plugin has no started dependents, so nobody is using the
+    /// withdrawn values.
+    ///
+    /// The `Failed` state is never left (its reason stays for diagnostics): a
+    /// failed plugin must be unregistered and registered again.
+    ///
+    /// Capabilities: the new manifest may add or remove them. Nothing is
+    /// granted automatically - a newly requested capability stays ungranted
+    /// until the operator grants it - and grants for capabilities the new
+    /// manifest no longer requests are dropped.
+    ///
+    /// Any violation returns `UpdateRejected { plugin, reason }` and leaves the
+    /// registry untouched. The enabled flag is preserved.
+    pub fn replace_manifest(&self, manifest: Manifest) -> Result<(), KernelError> {
+        let mut inner = self.lock();
+        let plugin = manifest.id.clone();
+        let old = inner.plugin(&plugin)?.manifest.clone();
+        let state = inner.plugin(&plugin)?.state.clone();
+        let reject = |reason: String| KernelError::UpdateRejected {
+            plugin: plugin.to_string(),
+            reason,
+        };
+
+        if state == PluginState::Started {
+            return Err(reject("plugin is started; stop it first".into()));
+        }
+        if matches!(state, PluginState::Failed(_)) {
+            return Err(reject(
+                "plugin is failed; unregister and register it again".into(),
+            ));
+        }
+
+        for service in old.provides.keys() {
+            if !manifest.provides.contains_key(service) {
+                return Err(reject(format!(
+                    "service `{service}` was provided before and cannot disappear"
+                )));
+            }
+        }
+
+        for other in inner
+            .plugins
+            .values()
+            .filter(|other| other.manifest.id != plugin)
+        {
+            for (service, required) in &other.manifest.requires {
+                let old_ok = old
+                    .provides
+                    .get(service)
+                    .is_some_and(|version| required.matches(version));
+                let new_ok = manifest
+                    .provides
+                    .get(service)
+                    .is_some_and(|version| required.matches(version));
+                if (old_ok || new_ok) && !new_ok {
+                    let offered = manifest
+                        .provides
+                        .get(service)
+                        .map_or("nothing".to_string(), |version| version.to_string());
+                    return Err(reject(format!(
+                        "dependent `{}` requires `{service}` {required} but the new manifest provides {offered}",
+                        other.manifest.id
+                    )));
+                }
+            }
+        }
+
+        for service in manifest.provides.keys() {
+            if old.provides.contains_key(service) {
+                continue;
+            }
+            if inner.services.contains_key(service) {
+                return Err(reject(format!("service `{service}` is already provided")));
+            }
+            if let Some(other) = inner.plugins.values().find(|other| {
+                other.manifest.id != plugin && other.manifest.provides.contains_key(service)
+            }) {
+                return Err(reject(format!(
+                    "service `{service}` is already claimed by `{}`",
+                    other.manifest.id
+                )));
+            }
+        }
+
+        inner.services.retain(|_, entry| entry.provider != plugin);
+        let record = inner.plugin_mut(&plugin)?;
+        record.manifest = manifest;
+        record.state = PluginState::Registered;
+        let capabilities = record.manifest.capabilities.clone();
+        record
+            .granted
+            .retain(|granted| capabilities.contains(granted));
+        Ok(())
+    }
+
     /// Publish a service. `T` must be a concrete `Sized` type shared between
     /// plugins (a trait object cannot be looked up again without `unsafe`).
     /// The plugin must be loaded, and the manifest must declare the service at
@@ -417,6 +629,7 @@ impl Registry {
         service: Arc<T>,
     ) -> Result<(), KernelError> {
         let mut inner = self.lock();
+        inner.ensure_enabled(plugin)?;
         {
             let record = inner.plugin(plugin)?;
             if !matches!(record.state, PluginState::Loaded | PluginState::Started) {
@@ -459,6 +672,8 @@ impl Registry {
     }
 
     /// Look a service up by name and check the version range and the type.
+    /// Services published by a disabled plugin are withdrawn: the lookup
+    /// treats them as missing until the plugin is enabled again.
     pub fn require<T: Service>(
         &self,
         name: &str,
@@ -468,6 +683,12 @@ impl Registry {
         let entry = inner
             .services
             .get(name)
+            .filter(|entry| {
+                inner
+                    .plugins
+                    .get(&entry.provider)
+                    .is_some_and(|record| record.enabled)
+            })
             .ok_or_else(|| KernelError::ServiceMissing {
                 name: name.to_string(),
             })?;
@@ -489,11 +710,20 @@ impl Registry {
 
     pub fn service(&self, name: &str) -> Option<ServiceInfo> {
         let inner = self.lock();
-        inner.services.get(name).map(|entry| ServiceInfo {
-            name: name.to_string(),
-            version: entry.version.clone(),
-            provider: entry.provider.clone(),
-        })
+        inner
+            .services
+            .get(name)
+            .filter(|entry| {
+                inner
+                    .plugins
+                    .get(&entry.provider)
+                    .is_some_and(|record| record.enabled)
+            })
+            .map(|entry| ServiceInfo {
+                name: name.to_string(),
+                version: entry.version.clone(),
+                provider: entry.provider.clone(),
+            })
     }
 
     pub fn plugin(&self, plugin: &PluginId) -> Option<PluginSummary> {

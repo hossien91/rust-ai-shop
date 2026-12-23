@@ -55,6 +55,12 @@ pub enum KernelError {
     #[error("plugin `{plugin}` is still required by `{by}`")]
     PluginInUse { plugin: String, by: String },
 
+    #[error("plugin `{plugin}` is disabled")]
+    PluginDisabled { plugin: String },
+
+    #[error("update of plugin `{plugin}` rejected: {reason}")]
+    UpdateRejected { plugin: String, reason: String },
+
     #[error("plugin `{plugin}` needs `{service}` but its provider is not started")]
     DependencyNotStarted { plugin: String, service: String },
 

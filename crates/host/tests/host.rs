@@ -6,7 +6,10 @@
 
 use std::{fs, path::Path, sync::Arc};
 
-use host::{boot, builtin, discover, events_json, register_all, services, status_lines};
+use host::{
+    boot, builtin, discover, events_json, ops, register_all, register_all_with_state, services,
+    status_lines,
+};
 use kernel::{Capability, LifecycleEvent, PluginId, PluginState, Registry};
 use semver::{Version, VersionReq};
 use tempfile::tempdir;
@@ -397,4 +400,365 @@ fn events_json_is_one_json_object_per_event() {
 
     // Draining took them: the queue is empty now.
     assert!(registry.drain_events().is_empty());
+}
+
+// 8. Disabling a plugin on disk keeps its directory and manifest, records the
+//    flag in plugins.lock, and a boot with that state does not start it.
+#[test]
+fn disabled_plugin_is_not_started_on_boot() {
+    let plugins = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    write_plugin(
+        plugins.path(),
+        "agent",
+        r#"
+id = "agent"
+name = "Agent loop"
+version = "0.1.0"
+
+[requires]
+storage = "^1"
+"#,
+    );
+
+    let directory = plugins.path().join("agent");
+    assert!(ops::set_enabled(plugins.path(), &id("agent"), false).unwrap());
+    assert!(!ops::set_enabled(plugins.path(), &id("agent"), false).unwrap());
+    // Disabling does not uninstall: the manifest stays.
+    assert!(directory.join("plugin.toml").is_file());
+
+    // The state file records it as JSON.
+    let state: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(plugins.path().join(ops::STATE_FILE)).unwrap())
+            .unwrap();
+    assert_eq!(state["plugins"]["agent"]["enabled"], false);
+    assert_eq!(state["plugins"]["agent"]["version"], "0.1.0");
+
+    let registry = Registry::new();
+    builtin::install(&registry, data.path()).unwrap();
+    let discovered = discover(plugins.path()).unwrap();
+    let state = ops::PluginStateFile::load(plugins.path()).unwrap();
+    register_all_with_state(&registry, &discovered, &state).unwrap();
+
+    let started = boot(&registry).unwrap();
+    assert!(started.is_empty(), "started: {started:?}");
+    let summary = registry.plugin(&id("agent")).unwrap();
+    assert!(!summary.enabled);
+    assert_ne!(summary.state, PluginState::Started);
+
+    // status shows it as disabled, not as stopped or failed.
+    let lines = status_lines(&registry);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.starts_with("agent")
+                && line.split_whitespace().nth(1) == Some("disabled")),
+        "status lines: {lines:?}"
+    );
+
+    // Enabling it again and booting starts it.
+    ops::set_enabled(plugins.path(), &id("agent"), true).unwrap();
+    let registry = Registry::new();
+    builtin::install(&registry, data.path()).unwrap();
+    let state = ops::PluginStateFile::load(plugins.path()).unwrap();
+    register_all_with_state(&registry, &discover(plugins.path()).unwrap(), &state).unwrap();
+    assert_eq!(boot(&registry).unwrap(), vec![id("agent")]);
+    assert_eq!(
+        registry.plugin(&id("agent")).unwrap().state,
+        PluginState::Started
+    );
+}
+
+// 9. Updating a plugin swaps the directory contents, bumps the recorded
+//    version and keeps the enabled flag; the previous copy is removed only
+//    after the new one is recorded.
+#[test]
+fn update_swaps_version_and_keeps_enabled_flag() {
+    let plugins = tempdir().unwrap();
+    let source = tempdir().unwrap();
+
+    write_plugin(
+        plugins.path(),
+        "store-woo",
+        r#"
+id = "store-woo"
+name = "Store"
+version = "0.1.0"
+"#,
+    );
+    ops::set_enabled(plugins.path(), &id("store-woo"), false).unwrap();
+    assert_eq!(
+        ops::current_version(plugins.path(), &id("store-woo")).unwrap(),
+        Some(Version::new(0, 1, 0))
+    );
+
+    // The update source carries a newer manifest and an extra file.
+    write_plugin(
+        source.path(),
+        "store-woo",
+        r#"
+id = "store-woo"
+name = "Store"
+version = "0.2.0"
+"#,
+    );
+    fs::write(source.path().join("store-woo").join("extra.txt"), "payload").unwrap();
+
+    let updated = ops::update_from_dir(&source.path().join("store-woo"), plugins.path()).unwrap();
+    assert_eq!(updated.id, id("store-woo"));
+    assert_eq!(updated.version, Version::new(0, 2, 0));
+    assert!(!updated.enabled, "the enabled flag survives an update");
+
+    // The installed directory is the new one, with the extra file.
+    let directory = plugins.path().join("store-woo");
+    let manifest: kernel::Manifest =
+        toml::from_str(&fs::read_to_string(directory.join("plugin.toml")).unwrap()).unwrap();
+    assert_eq!(manifest.version, Version::new(0, 2, 0));
+    assert_eq!(
+        fs::read_to_string(directory.join("extra.txt")).unwrap(),
+        "payload"
+    );
+
+    // The state file has the new version and a manifest hash.
+    let state = ops::PluginStateFile::load(plugins.path()).unwrap();
+    let entry = state.entry(&id("store-woo")).unwrap();
+    assert_eq!(entry.version, Version::new(0, 2, 0));
+    assert_eq!(entry.manifest_hash.len(), 64);
+    assert!(!entry.enabled);
+
+    // The temporary and the previous copy are gone.
+    assert!(!plugins.path().join("store-woo.new").exists());
+    assert!(!plugins.path().join("store-woo.previous-0.1.0").exists());
+
+    let installed = ops::list_installed(plugins.path()).unwrap();
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].version, Version::new(0, 2, 0));
+    assert!(!installed[0].enabled);
+}
+
+// 10. Updating a plugin whose dependent requires an incompatible version is
+//     rejected by the kernel and the registry keeps the old manifest.
+#[test]
+fn update_incompatible_with_a_dependent_is_rejected() {
+    let registry = Registry::new();
+    registry
+        .register(
+            toml::from_str::<kernel::Manifest>(
+                r#"
+id = "store-woo"
+name = "Store"
+version = "1.0.0"
+[provides]
+store = "1.2.0"
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    registry
+        .register(
+            toml::from_str::<kernel::Manifest>(
+                r#"
+id = "checkout"
+name = "Checkout"
+version = "0.1.0"
+[requires]
+store = "^1"
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // In-range: accepted.
+    registry
+        .replace_manifest(
+            toml::from_str(
+                r#"
+id = "store-woo"
+name = "Store"
+version = "1.1.0"
+[provides]
+store = "1.5.0"
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    // Major bump: checkout requires ^1, so this is refused.
+    let error = registry
+        .replace_manifest(
+            toml::from_str(
+                r#"
+id = "store-woo"
+name = "Store"
+version = "2.0.0"
+[provides]
+store = "2.0.0"
+"#,
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+    match error {
+        kernel::KernelError::UpdateRejected { plugin, reason } => {
+            assert_eq!(plugin, "store-woo");
+            assert!(reason.contains("checkout"), "reason: {reason}");
+        }
+        other => panic!("expected UpdateRejected, got {other:?}"),
+    }
+    assert_eq!(
+        registry.plugin(&id("store-woo")).unwrap().version,
+        Version::new(1, 1, 0)
+    );
+}
+
+// 11. An update source without a manifest is refused and nothing changes.
+#[test]
+fn update_without_a_manifest_is_refused() {
+    let plugins = tempdir().unwrap();
+    let source = tempdir().unwrap();
+    let error = ops::update_from_dir(source.path(), plugins.path()).unwrap_err();
+    assert!(matches!(error, host::HostError::Io { .. }));
+    assert!(ops::list_installed(plugins.path()).unwrap().is_empty());
+}
+
+// 12. The installed table reads the manifest as the source of truth and the
+//     lock file for the enabled flag.
+#[test]
+fn list_installed_reports_id_version_and_enabled() {
+    let plugins = tempdir().unwrap();
+    write_plugin(
+        plugins.path(),
+        "b-plugin",
+        r#"
+id = "b-plugin"
+name = "B"
+version = "2.0.0"
+"#,
+    );
+    write_plugin(
+        plugins.path(),
+        "a-plugin",
+        r#"
+id = "a-plugin"
+name = "A"
+version = "1.0.0"
+"#,
+    );
+    ops::set_enabled(plugins.path(), &id("b-plugin"), false).unwrap();
+
+    let installed = ops::list_installed(plugins.path()).unwrap();
+    assert_eq!(installed.len(), 2);
+    assert_eq!(installed[0].id, id("a-plugin"));
+    assert!(installed[0].enabled);
+    assert_eq!(installed[1].id, id("b-plugin"));
+    assert_eq!(installed[1].version, Version::new(2, 0, 0));
+    assert!(!installed[1].enabled);
+}
+
+// 13. A filesystem update that would break an installed dependent is refused
+//     before anything is touched, and the old directory stays as it was.
+#[test]
+fn update_incompatible_with_an_installed_dependent_is_refused_on_disk() {
+    let plugins = tempdir().unwrap();
+    let source = tempdir().unwrap();
+
+    write_plugin(
+        plugins.path(),
+        "store-woo",
+        r#"
+id = "store-woo"
+name = "Store"
+version = "1.0.0"
+
+[provides]
+store = "1.2.0"
+"#,
+    );
+    write_plugin(
+        plugins.path(),
+        "checkout",
+        r#"
+id = "checkout"
+name = "Checkout"
+version = "0.1.0"
+
+[requires]
+store = "^1"
+"#,
+    );
+    write_plugin(
+        source.path(),
+        "store-woo",
+        r#"
+id = "store-woo"
+name = "Store"
+version = "2.0.0"
+
+[provides]
+store = "2.0.0"
+"#,
+    );
+
+    let error = ops::update_from_dir(&source.path().join("store-woo"), plugins.path()).unwrap_err();
+    match error {
+        host::HostError::UpdateRejected { plugin, reason } => {
+            assert_eq!(plugin, "store-woo");
+            assert!(reason.contains("checkout"), "reason: {reason}");
+        }
+        other => panic!("expected UpdateRejected, got {other:?}"),
+    }
+
+    // Nothing changed on disk: same manifest, no staging leftovers.
+    let manifest: kernel::Manifest =
+        toml::from_str(&fs::read_to_string(plugins.path().join("store-woo/plugin.toml")).unwrap())
+            .unwrap();
+    assert_eq!(manifest.version, Version::new(1, 0, 0));
+    assert!(!plugins.path().join("store-woo.new").exists());
+    assert!(!plugins.path().read_dir().unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".previous-")
+    }));
+}
+
+// 14. An interrupted update (plugin directory gone, `.previous-<version>`
+//     left behind) is recovered on the next update instead of losing the
+//     install.
+#[test]
+fn update_recovers_an_interrupted_previous_copy() {
+    let plugins = tempdir().unwrap();
+    let source = tempdir().unwrap();
+
+    // Simulate the crash window: only the previous copy survives.
+    write_plugin(
+        plugins.path(),
+        "store-woo.previous-0.1.0",
+        r#"
+id = "store-woo"
+name = "Store"
+version = "0.1.0"
+"#,
+    );
+    write_plugin(
+        source.path(),
+        "store-woo",
+        r#"
+id = "store-woo"
+name = "Store"
+version = "0.2.0"
+"#,
+    );
+
+    let updated = ops::update_from_dir(&source.path().join("store-woo"), plugins.path()).unwrap();
+    assert_eq!(updated.version, Version::new(0, 2, 0));
+    assert_eq!(
+        ops::current_version(plugins.path(), &id("store-woo")).unwrap(),
+        Some(Version::new(0, 2, 0))
+    );
+    assert!(!plugins.path().join("store-woo.previous-0.1.0").exists());
 }
