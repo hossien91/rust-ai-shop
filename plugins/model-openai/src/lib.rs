@@ -53,7 +53,7 @@ pub const API_KEY_SECRET: &str = "openai_api_key";
 pub const TOOLS: &[Tool] = &[Tool::with_schema(
     "model.chat",
     "Send a chat completion request to the OpenAI API and return the assistant's reply.",
-    r#"{"type":"object","properties":{"model":{"type":"string","description":"Model id; defaults to gpt-4o-mini."},"messages":{"type":"array","description":"The conversation so far.","items":{"type":"object","properties":{"role":{"type":"string","enum":["system","user","assistant","tool"]},"content":{"type":"string"}},"required":["role","content"]}},"temperature":{"type":"number","description":"Sampling temperature, 0..=2."},"max_tokens":{"type":"integer","description":"Upper bound on reply tokens."}},"required":["messages"]}"#,
+    r#"{"type":"object","properties":{"model":{"type":"string","description":"Model id; defaults to gpt-4o-mini."},"messages":{"type":"array","description":"The conversation so far.","items":{"type":"object","properties":{"role":{"type":"string","enum":["system","user","assistant","tool"]},"content":{"type":"string"}},"required":["role","content"]}},"temperature":{"type":"number","description":"Sampling temperature, 0..=2."},"max_tokens":{"type":"integer","description":"Upper bound on reply tokens."},"tools":{"type":"array","description":"Tools the model may call, in OpenAI's function-tool shape; replies come back as tool_calls."}},"required":["messages"]}"#,
 )];
 
 /// One message of the conversation, modelled on `async-openai`'s types.
@@ -68,8 +68,8 @@ pub struct ChatMessage {
 /// The `model.chat` input and the body sent to the OpenAI API.
 ///
 /// `model` is optional in the input: a missing value becomes
-/// [`DEFAULT_MODEL`]. `messages` is required; `temperature` and `max_tokens`
-/// are optional and are omitted from the wire body when absent.
+/// [`DEFAULT_MODEL`]. `messages` is required; `temperature`, `max_tokens`
+/// and `tools` are optional and are omitted from the wire body when absent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChatCompletionRequest {
     /// Model id; defaults to [`DEFAULT_MODEL`] when omitted.
@@ -78,11 +78,16 @@ pub struct ChatCompletionRequest {
     /// The conversation so far.
     pub messages: Vec<ChatMessage>,
     /// Sampling temperature, `0..=2`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub temperature: Option<f64>,
     /// Upper bound on reply tokens.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
+    /// Tools the model may call, in OpenAI's function-tool shape
+    /// (`{"type":"function","function":{...}}`), passed through verbatim;
+    /// the replies come back as `tool_calls` on the assistant message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<serde_json::Value>>,
 }
 
 /// The default model for an input that omits `model`.
@@ -543,6 +548,21 @@ mod tests {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["model"], json!("gpt-4o-mini"));
         assert_eq!(body["messages"][0]["role"], json!("user"));
+        assert_eq!(body["messages"][0]["content"], json!("hi"));
+    }
+
+    #[test]
+    fn tools_reach_the_wire_body_verbatim_and_are_omitted_when_absent() {
+        let mut bare_plugin = plugin();
+        bare_plugin.call("model.chat", input()).unwrap();
+        let bare: Value = serde_json::from_slice(&bare_plugin.context.requests[0].body).unwrap();
+        assert!(bare.get("tools").is_none(), "absent tools: {bare}");
+
+        let with_tools = br#"{"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"memory.get","parameters":{"type":"object"}}}]}"#;
+        let mut tool_plugin = plugin();
+        tool_plugin.call("model.chat", with_tools).unwrap();
+        let body: Value = serde_json::from_slice(&tool_plugin.context.requests[0].body).unwrap();
+        assert_eq!(body["tools"][0]["function"]["name"], json!("memory.get"));
         assert_eq!(body["messages"][0]["content"], json!("hi"));
     }
 
