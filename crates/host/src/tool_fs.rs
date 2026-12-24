@@ -625,6 +625,7 @@ fn manifest_for(writable_roots: &[PathBuf]) -> Manifest {
         capabilities,
         signature: None,
         host_min: None,
+        sidecar: None,
     }
 }
 

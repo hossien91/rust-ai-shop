@@ -48,6 +48,29 @@ pub enum Module {
     },
     /// A native Rust plugin value, already constructed by the host.
     Native(Box<dyn crate::Plugin>),
+    /// A sidecar: an external process started from a plugin directory.
+    ///
+    /// The signed manifest carries the run spec (`command`, `args`); the
+    /// runtime only spawns the process and speaks the JSON-line protocol
+    /// documented in the host's `sidecar` module. The working directory is
+    /// the plugin directory so relative files resolve inside it.
+    ///
+    /// Boxed because a [`Manifest`] is far larger than the other variants
+    /// and [`Module`] is passed by value everywhere.
+    Sidecar(Box<SidecarModule>),
+}
+
+/// What a [`Module::Sidecar`] carries: the signed manifest of the plugin
+/// directory and the process to spawn from it.
+pub struct SidecarModule {
+    /// The signed manifest of the plugin directory it came from.
+    pub manifest: Manifest,
+    /// Executable: an absolute path or a name found on `PATH`.
+    pub command: String,
+    /// Arguments appended after `command`.
+    pub args: Vec<String>,
+    /// Working directory of the process (the plugin directory).
+    pub directory: String,
 }
 
 impl core::fmt::Debug for Module {
@@ -60,6 +83,10 @@ impl core::fmt::Debug for Module {
                 .field("bytes", &source.len())
                 .finish(),
             Self::Native(_) => f.write_str("Native(..)"),
+            Self::Sidecar(sidecar) => f
+                .debug_struct("Sidecar")
+                .field("command", &sidecar.command)
+                .finish(),
         }
     }
 }

@@ -49,6 +49,7 @@
 //!             capabilities: Default::default(),
 //!             signature: None,
 //!             host_min: None,
+//!             sidecar: None,
 //!         }
 //!     }
 //!
@@ -92,7 +93,7 @@ pub use context::{
 };
 pub use error::PluginError;
 pub use plugin::{Plugin, Tool, unsupported};
-pub use runtime::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox};
+pub use runtime::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox, SidecarModule};
 
 #[cfg(test)]
 mod tests;

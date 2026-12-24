@@ -109,6 +109,7 @@ impl<C: Context> Plugin for HelloPlugin<C> {
             capabilities: BTreeSet::from([Capability::Log]),
             signature: None,
             host_min: None,
+            sidecar: None,
         }
     }
 

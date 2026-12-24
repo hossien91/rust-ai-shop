@@ -42,6 +42,7 @@ impl Plugin for GreeterPlugin {
             capabilities,
             signature: None,
             host_min: None,
+            sidecar: None,
         }
     }
 

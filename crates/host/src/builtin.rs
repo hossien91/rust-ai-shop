@@ -141,6 +141,7 @@ pub fn install(registry: &Registry, data_dir: &Path) -> std::io::Result<Builtins
                 capabilities: [Capability::Log].into(),
                 signature: None,
                 host_min: None,
+                sidecar: None,
             })
             .map_err(kernel_error)?;
         registry
@@ -173,6 +174,7 @@ pub fn install(registry: &Registry, data_dir: &Path) -> std::io::Result<Builtins
                 .into(),
                 signature: None,
                 host_min: None,
+                sidecar: None,
             })
             .map_err(kernel_error)?;
         registry

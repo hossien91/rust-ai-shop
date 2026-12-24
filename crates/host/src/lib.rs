@@ -12,6 +12,7 @@ pub mod history;
 pub mod installer;
 pub mod ops;
 pub mod runtime;
+pub mod sidecar;
 pub mod signing;
 pub mod tool_fs;
 pub mod trust;

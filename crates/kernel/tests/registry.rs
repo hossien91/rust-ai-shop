@@ -46,6 +46,7 @@ fn manifest(plugin: &str, provides: &[(&str, &str)], requires: &[(&str, &str)]) 
             .collect(),
         signature: None,
         host_min: None,
+        sidecar: None,
     }
 }
 
@@ -510,7 +511,7 @@ store = "1.0.0"
     let canonical = String::from_utf8(manifest.canonical_bytes()).unwrap();
     assert_eq!(
         canonical,
-        r#"{"capabilities":["log","http:shop.test"],"host_min":null,"id":"store-woo","name":"store-woo","provides":{"store":"1.0.0"},"requires":{"storage":"^1"},"version":"1.0.0"}"#
+        r#"{"capabilities":["log","http:shop.test"],"host_min":null,"id":"store-woo","name":"store-woo","provides":{"store":"1.0.0"},"requires":{"storage":"^1"},"sidecar":null,"version":"1.0.0"}"#,
     );
 
     // The signature is not covered: changing it leaves the bytes untouched.
@@ -529,6 +530,19 @@ store = "1.0.0"
     let mut tampered = manifest.clone();
     tampered.capabilities.insert(Capability::Kv);
     assert_ne!(tampered.canonical_bytes(), manifest.canonical_bytes());
+    let mut tampered = manifest.clone();
+    tampered.sidecar = Some(kernel::Sidecar {
+        command: "node".into(),
+        args: vec!["server.js".into()],
+        timeout_secs: None,
+    });
+    assert_ne!(tampered.canonical_bytes(), manifest.canonical_bytes());
+    assert!(
+        String::from_utf8(tampered.canonical_bytes())
+            .unwrap()
+            .contains(r#""sidecar":{"args":["server.js"],"command":"node"}"#),
+        "the sidecar spec must be part of the signed bytes"
+    );
     let mut tampered = manifest;
     tampered.host_min = Some(version("0.2.0"));
     assert_ne!(tampered.canonical_bytes(), signed.canonical_bytes());

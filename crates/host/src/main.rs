@@ -1,16 +1,22 @@
 use std::{
     path::{Path, PathBuf},
     process::ExitCode,
+    sync::Arc,
+    time::Duration,
 };
 
 use host::{
     HostError, MANIFEST_FILE, boot, builtin, diagnostics, discover, events_json, history,
-    installer, ops, register_all_with_state, services,
+    installer, ops, register_all_with_state,
+    runtime::BuiltinsServices,
+    services,
+    sidecar::SidecarRuntime,
     signing::{parse_verifying_key, verify_manifest},
     status_lines,
     trust::TrustStore,
 };
-use kernel::{Manifest, PluginId, Registry};
+use kernel::{Capability, Manifest, PluginId, Registry};
+use plugin_sdk::{Module, PluginInstance, RuntimeServices, Sandbox, SidecarModule};
 use semver::Version;
 
 const USAGE: &str = "\
@@ -39,6 +45,11 @@ commands:
                       install --from DIR | --archive FILE | --url URL
                               [--overwrite] [--sha256 HEX]
   uninstall ID      remove the plugin directory of ID
+  sidecar run ID    run a sidecar plugin end to end: verify its signed
+                    manifest, spawn the process, health-check it, optionally
+                    call one tool, then stop it:
+                      sidecar run ID [--tool NAME] [--input JSON]
+                              [--grant CAP]... [--timeout SECONDS]
 
 options:
   --plugins DIR   plugin directory (default ./plugins)
@@ -232,6 +243,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // built-ins nor a booted registry.
         ("install", _) => return install_command(&plugins, &install),
         ("uninstall", _) => return uninstall_command(&plugins, &rest),
+        // `sidecar run` boots no registry: it verifies one manifest, runs
+        // one process and stops it, like the other file-level commands.
+        ("sidecar", _) => return sidecar_command(&plugins, &data, &rest, trusted_keys.as_deref()),
         _ => {}
     }
 
@@ -578,5 +592,154 @@ fn uninstall_command(plugins: &Path, rest: &[String]) -> Result<(), Box<dyn std:
     entry.backup = backup;
     history.record(entry)?;
     println!("removed {}  <- {}", id, removed.display());
+    Ok(())
+}
+
+/// Run one sidecar plugin end to end: verify its (signed) manifest, spawn
+/// the process, health-check it, optionally call one tool, then stop it.
+///
+/// Grants are fail-closed: only capabilities the user passes with
+/// `--grant`, and only ones the manifest declares, reach the process. With
+/// `--trusted-keys` the signature must verify against the store, exactly
+/// like `verify`; the `[sidecar]` table is part of the signed bytes, so a
+/// edited command or argument list is refused.
+fn sidecar_command(
+    plugins: &Path,
+    data: &Path,
+    rest: &[String],
+    trusted_keys: Option<&Path>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let usage =
+        "usage: sidecar run ID [--tool NAME] [--input JSON] [--grant CAP]... [--timeout SECONDS]";
+    let mut args = rest.iter();
+    let Some(subcommand) = args.next() else {
+        return Err(usage.into());
+    };
+    if subcommand != "run" {
+        return Err(format!("unknown sidecar subcommand `{subcommand}`; {usage}").into());
+    }
+    let Some(id_text) = args.next() else {
+        return Err(usage.into());
+    };
+    let mut tool: Option<String> = None;
+    let mut input = "{}".to_owned();
+    let mut grants: Vec<String> = Vec::new();
+    let mut timeout: Option<u64> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--tool" => tool = Some(args.next().ok_or("--tool needs a name")?.clone()),
+            "--input" => input = args.next().ok_or("--input needs JSON")?.clone(),
+            "--grant" => grants.push(args.next().ok_or("--grant needs a capability")?.clone()),
+            "--timeout" => {
+                let value = args.next().ok_or("--timeout needs seconds")?;
+                timeout = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("--timeout needs a number, got `{value}`"))?,
+                );
+            }
+            other => return Err(format!("unexpected argument `{other}`; {usage}").into()),
+        }
+    }
+
+    let id = PluginId::new(id_text)?;
+    let directory = plugins.join(id.as_str());
+    let manifest_path = directory.join(MANIFEST_FILE);
+    let text = std::fs::read_to_string(&manifest_path).map_err(|source| HostError::Io {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    let manifest: Manifest = toml::from_str(&text).map_err(|source| HostError::Manifest {
+        path: manifest_path.clone(),
+        source,
+    })?;
+    let spec = manifest.sidecar.clone().ok_or_else(|| {
+        format!(
+            "plugin `{id}` is not a sidecar: no [sidecar] table in {}",
+            manifest_path.display()
+        )
+    })?;
+
+    // Signature: fail closed with a trust store, exactly like `verify`.
+    let host_version = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    manifest.check_host(&host_version)?;
+    match trusted_keys {
+        Some(file) => {
+            let store = TrustStore::load(file)?;
+            verify_manifest(&manifest, store.keys())?;
+            println!("{id}: signature ok ({} trusted key(s))", store.keys().len());
+        }
+        None => {
+            if let Some(signature) = &manifest.signature {
+                let key = parse_verifying_key(&signature.public_key)?;
+                verify_manifest(&manifest, std::slice::from_ref(&key))?;
+                println!(
+                    "{id}: signature ok for the embedded key (not trusted; pass --trusted-keys to check trust)"
+                );
+            } else {
+                println!("{id}: unsigned (pass --trusted-keys to require a signature)");
+            }
+        }
+    }
+
+    // Grants: fail closed, only what the user passes and the manifest asks.
+    let mut sandbox = Sandbox::new(directory.display().to_string());
+    if let Some(seconds) = timeout {
+        sandbox = sandbox.with_timeout(Duration::from_secs(seconds));
+    }
+    for text in &grants {
+        let capability: Capability = serde_json::from_str(&format!("\"{text}\""))
+            .map_err(|error| format!("invalid capability `{text}`: {error}"))?;
+        if !manifest.capabilities.contains(&capability) {
+            return Err(format!(
+                "capability `{capability}` is not declared in the manifest of `{id}`"
+            )
+            .into());
+        }
+        sandbox = sandbox.with_capability(capability);
+    }
+    let granted: Vec<String> = sandbox
+        .capabilities
+        .iter()
+        .map(|capability| capability.to_string())
+        .collect();
+
+    let registry = Registry::new();
+    let builtins = builtin::install(&registry, data)?;
+    let services: Arc<dyn RuntimeServices> = Arc::new(BuiltinsServices::new(builtins));
+
+    let runtime = SidecarRuntime::new(data.join("sidecar"));
+    let module = Module::Sidecar(Box::new(SidecarModule {
+        manifest: manifest.clone(),
+        command: spec.command.clone(),
+        args: spec.args.clone(),
+        directory: directory.display().to_string(),
+    }));
+    let mut instance = runtime.spawn(module, sandbox, services)?;
+    println!(
+        "{id}: ready (pid {}, caps=[{}], log: {})",
+        instance.pid(),
+        granted.join(","),
+        instance.log_path().display()
+    );
+
+    instance.load()?;
+    instance.start()?;
+    instance.health()?;
+    println!("{id}: health ok");
+
+    if let Some(tool) = &tool {
+        let output = instance.call(tool, input.as_bytes())?;
+        println!("{id}: {tool} -> {}", String::from_utf8_lossy(&output));
+    }
+
+    instance.stop()?;
+    println!("{id}: stopped");
+    if let Ok(text) = std::fs::read_to_string(instance.log_path()) {
+        if !text.trim().is_empty() {
+            println!("--- {id} log ---");
+            print!("{text}");
+        }
+    }
     Ok(())
 }

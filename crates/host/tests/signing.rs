@@ -40,6 +40,7 @@ fn manifest() -> Manifest {
             .collect(),
         signature: None,
         host_min: None,
+        sidecar: None,
     }
 }
 
@@ -282,9 +283,10 @@ fn canonical_form_is_the_documented_json() {
         capabilities: BTreeSet::new(),
         signature: None,
         host_min: Some(Version::parse("0.2.0").unwrap()),
+        sidecar: None,
     };
     assert_eq!(
         String::from_utf8(manifest.canonical_bytes()).unwrap(),
-        r#"{"capabilities":[],"host_min":"0.2.0","id":"agent","name":"Agent loop","provides":{},"requires":{},"version":"0.1.0"}"#
+        r#"{"capabilities":[],"host_min":"0.2.0","id":"agent","name":"Agent loop","provides":{},"requires":{},"sidecar":null,"version":"0.1.0"}"#,
     );
 }
