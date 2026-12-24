@@ -204,3 +204,103 @@ fn existing_commands_still_work() {
     assert!(get.status.success());
     assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "v");
 }
+
+// 7. --config NAMES a file: a broken one fails loudly and quotes the value.
+#[test]
+fn broken_named_config_is_reported() {
+    let plugins = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let config = tempdir().unwrap();
+    fs::write(
+        config.path().join("config.toml"),
+        "[storage]\nbackend = \"postgres\"\n",
+    )
+    .unwrap();
+
+    let output = binary()
+        .args([
+            "--plugins",
+            plugins.path().to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "--config",
+            config.path().join("config.toml").to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("postgres"), "stderr: {stderr}");
+}
+
+// 8. --config selects the secrets source and status reports the config,
+//    proving the CLI reads the file instead of hardcoding defaults.
+#[test]
+fn config_file_reaches_the_status_report() {
+    let plugins = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let config = tempdir().unwrap();
+    fs::write(
+        config.path().join("config.toml"),
+        "[storage]\nbackend = \"sqlite\"\n\n[secrets]\nsource = \"env\"\n",
+    )
+    .unwrap();
+
+    let output = binary()
+        .args([
+            "--plugins",
+            plugins.path().to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "--config",
+            config.path().join("config.toml").to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("config: storage=sqlite secrets=env"),
+        "stderr: {stderr}"
+    );
+}
+
+// 9. Without --config the default ./config.toml may be absent: defaults.
+#[test]
+fn missing_default_config_uses_defaults() {
+    let plugins = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    // Run in a temporary working directory that has no config.toml.
+    let cwd = tempdir().unwrap();
+
+    let output = binary()
+        .current_dir(cwd.path())
+        .args([
+            "--plugins",
+            plugins.path().to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("config: storage=jsonl secrets=unavailable"),
+        "stderr: {stderr}"
+    );
+}

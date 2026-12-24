@@ -6,9 +6,10 @@ use std::{
 };
 
 use host::{
-    HostError, MANIFEST_FILE, boot, builtin, diagnostics, discover, events_json, history,
+    HostError, MANIFEST_FILE, boot, builtin, config, diagnostics, discover, events_json, history,
     installer, ops, register_all_with_state,
     runtime::BuiltinsServices,
+    secrets::{EnvSecrets, Secrets, UnavailableSecrets},
     services,
     sidecar::SidecarRuntime,
     signing::{parse_verifying_key, verify_manifest},
@@ -23,7 +24,7 @@ const USAGE: &str = "\
 rust-ai-shop - registry-only kernel host
 
 usage:
-  rust-ai-shop [--plugins DIR] [--data DIR] [command]
+  rust-ai-shop [--plugins DIR] [--data DIR] [--config FILE] [command]
   rust-ai-shop verify --plugin DIR [--trusted-keys FILE]
 
 commands:
@@ -54,6 +55,9 @@ commands:
 options:
   --plugins DIR   plugin directory (default ./plugins)
   --data DIR      data directory for the built-ins (default ./data)
+  --config FILE   configuration file (default ./config.toml; a missing
+                  default file means built-in defaults, a missing named
+                  file is an error)
   --from DIR      install from a directory containing plugin.toml
   --archive FILE  install from a .zip or .tar.gz
   --url URL       install from a URL serving a .zip or .tar.gz
@@ -85,10 +89,24 @@ struct InstallArgs {
     sha256: Option<String>,
 }
 
+/// Map the typed [`config::Config`] onto the built-in install options:
+/// the `[secrets] source` decides which secret source the builtins hand to
+/// plugins. The `[storage] backend` selection lands with the storage
+/// sidecar (agent-5); until then the built-in JSONL store serves every
+/// backend request.
+fn install_options(config: &config::Config) -> builtin::InstallOptions {
+    let secrets: Arc<dyn Secrets> = match config.secrets.source {
+        config::SecretsSource::Env => Arc::new(EnvSecrets::with_default_prefix()),
+        config::SecretsSource::Unavailable => Arc::new(UnavailableSecrets),
+    };
+    builtin::InstallOptions { secrets }
+}
+
 fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args().skip(1);
     let mut plugins = PathBuf::from("plugins");
     let mut data = PathBuf::from("data");
+    let mut config_file: Option<PathBuf> = None;
     let mut plugin: Option<PathBuf> = None;
     let mut trusted_keys: Option<PathBuf> = None;
     let mut command = String::new();
@@ -98,6 +116,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         match arg.as_str() {
             "--plugins" => plugins = args.next().ok_or("--plugins needs a directory")?.into(),
             "--data" => data = args.next().ok_or("--data needs a directory")?.into(),
+            "--config" => {
+                config_file = Some(args.next().ok_or("--config needs a file")?.into());
+            }
             "--plugin" => plugin = Some(args.next().ok_or("--plugin needs a directory")?.into()),
             "--trusted-keys" => {
                 trusted_keys = Some(args.next().ok_or("--trusted-keys needs a file")?.into())
@@ -121,6 +142,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "status".to_owned()
     } else {
         command
+    };
+
+    // Configuration: an explicitly named file must exist and parse; the
+    // default file may be absent (built-in defaults). Malformed content
+    // always fails, so a typo never falls back to defaults silently.
+    let config = match &config_file {
+        Some(path) => config::load(path)?,
+        None => config::load_or_default(Path::new(config::DEFAULT_CONFIG_FILE))?,
     };
 
     // `verify` only reads one manifest; it needs no registry, data dir or boot.
@@ -245,12 +274,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ("uninstall", _) => return uninstall_command(&plugins, &rest),
         // `sidecar run` boots no registry: it verifies one manifest, runs
         // one process and stops it, like the other file-level commands.
-        ("sidecar", _) => return sidecar_command(&plugins, &data, &rest, trusted_keys.as_deref()),
+        ("sidecar", _) => {
+            return sidecar_command(&plugins, &data, &config, &rest, trusted_keys.as_deref());
+        }
         _ => {}
     }
 
     let registry = Registry::new();
-    let builtins = builtin::install(&registry, &data)?;
+    let builtins = builtin::install_with(&registry, &data, install_options(&config))?;
     let discovered = discover(&plugins)?;
     let state = ops::PluginStateFile::load(&plugins)?;
     register_all_with_state(&registry, &discovered, &state)?;
@@ -313,9 +344,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 );
             }
             eprintln!(
-                "started {} plugin(s); data in {}",
+                "started {} plugin(s); data in {}; config: {}",
                 started.len(),
-                data.display()
+                data.display(),
+                config.summary()
             );
             if command == "events" {
                 for event in events_json(&registry.drain_events()) {
@@ -606,6 +638,7 @@ fn uninstall_command(plugins: &Path, rest: &[String]) -> Result<(), Box<dyn std:
 fn sidecar_command(
     plugins: &Path,
     data: &Path,
+    config: &config::Config,
     rest: &[String],
     trusted_keys: Option<&Path>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -705,7 +738,7 @@ fn sidecar_command(
         .collect();
 
     let registry = Registry::new();
-    let builtins = builtin::install(&registry, data)?;
+    let builtins = builtin::install_with(&registry, data, install_options(config))?;
     let services: Arc<dyn RuntimeServices> = Arc::new(BuiltinsServices::new(builtins));
 
     let runtime = SidecarRuntime::new(data.join("sidecar"));
