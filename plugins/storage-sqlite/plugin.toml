@@ -1,10 +1,7 @@
 id = "storage-sqlite"
-name = "SQLite storage sidecar"
+name = "SQLite storage"
 version = "0.1.0"
 capabilities = ["kv", "log"]
-
-[provides]
-storage = "1.0.0"
 
 [sidecar]
 command = "storage-sidecar"
