@@ -16,6 +16,8 @@ use std::{
 use kernel::{Capability, KernelError, Manifest, PluginId, Registry};
 use semver::{Version, VersionReq};
 
+use crate::secrets::{Secrets, UnavailableSecrets};
+
 /// A structured log that appends one JSON object per line.
 #[derive(Debug)]
 pub struct Log {
@@ -106,10 +108,42 @@ impl Storage {
 }
 
 /// Handles to the built-in services once they are installed.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Builtins {
     pub log: Arc<Log>,
     pub storage: Arc<Storage>,
+    /// Where secret values are read from; defaults to the fail-closed
+    /// [`UnavailableSecrets`] source.
+    pub secrets: Arc<dyn Secrets>,
+}
+
+// Manual on purpose: `Arc<dyn Secrets>` is not `Debug`, and even if it were,
+// the secret source must only be named, never rendered with its contents.
+impl std::fmt::Debug for Builtins {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Builtins")
+            .field("log", &self.log)
+            .field("storage", &self.storage)
+            .field("secrets", &self.secrets.source())
+            .finish()
+    }
+}
+
+/// How [`install_with`] should wire the built-in services.
+///
+/// Plain public fields on purpose: the host adds further options here (the
+/// storage backend lands next) without breaking existing construction.
+pub struct InstallOptions {
+    /// The secret source the builtins hand to [`crate::runtime::BuiltinsServices`].
+    pub secrets: Arc<dyn Secrets>,
+}
+
+impl Default for InstallOptions {
+    fn default() -> Self {
+        Self {
+            secrets: Arc::new(UnavailableSecrets),
+        }
+    }
 }
 
 fn id(text: &str) -> Result<PluginId, KernelError> {
@@ -122,10 +156,23 @@ fn version() -> Version {
 
 /// Register, grant, load, provide and start the built-in plugins under
 /// `data_dir`. Returns the service handles for the host itself.
+///
+/// Equivalent to [`install_with`] with [`InstallOptions::default`]: the
+/// secret source is the fail-closed [`UnavailableSecrets`].
 pub fn install(registry: &Registry, data_dir: &Path) -> std::io::Result<Builtins> {
+    install_with(registry, data_dir, InstallOptions::default())
+}
+
+/// [`install`] with explicit [`InstallOptions`].
+pub fn install_with(
+    registry: &Registry,
+    data_dir: &Path,
+    options: InstallOptions,
+) -> std::io::Result<Builtins> {
     fs::create_dir_all(data_dir)?;
     let log = Arc::new(Log::new(data_dir.join("host.log.jsonl")));
     let storage = Arc::new(Storage::open(data_dir.join("storage.json"))?);
+    let secrets = options.secrets;
 
     let kernel_error = |error: KernelError| std::io::Error::other(error.to_string());
 
@@ -193,5 +240,9 @@ pub fn install(registry: &Registry, data_dir: &Path) -> std::io::Result<Builtins
         registry.start(&storage_plugin).map_err(kernel_error)?;
     }
 
-    Ok(Builtins { log, storage })
+    Ok(Builtins {
+        log,
+        storage,
+        secrets,
+    })
 }

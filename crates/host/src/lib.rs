@@ -7,11 +7,13 @@
 #![forbid(unsafe_code)]
 
 pub mod builtin;
+pub mod config;
 pub mod diagnostics;
 pub mod history;
 pub mod installer;
 pub mod ops;
 pub mod runtime;
+pub mod secrets;
 pub mod sidecar;
 pub mod signing;
 pub mod tool_fs;

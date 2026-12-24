@@ -5,6 +5,7 @@ members = [
     "crates/host",
     "crates/plugin-sdk",
     "plugins/hello-tool",
+    "plugins/storage-sqlite",
 ]
 
 [workspace.package]

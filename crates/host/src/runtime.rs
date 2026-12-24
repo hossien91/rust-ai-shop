@@ -407,11 +407,18 @@ impl RuntimeServices for BuiltinsServices {
             })
     }
 
-    fn secret(&self, _name: &str) -> Result<Secret, PluginError> {
-        Err(PluginError::Host {
-            operation: "secret",
-            message: "secret store is not configured".to_string(),
-        })
+    fn secret(&self, name: &str) -> Result<Secret, PluginError> {
+        match self.builtins.secrets.get(name) {
+            Ok(Some(secret)) => Ok(secret),
+            Ok(None) => Err(PluginError::Host {
+                operation: "secret",
+                message: format!("secret `{name}` was not found"),
+            }),
+            Err(error) => Err(PluginError::Host {
+                operation: "secret",
+                message: error.to_string(),
+            }),
+        }
     }
 
     fn approve(&self, action: &str, _arguments_hash: &str) -> Result<(), PluginError> {

@@ -193,8 +193,6 @@ storage = "^1"
 
 ## چه چیزی هنوز نیست
 
-- پلاگین‌های `config` و `storage-sqlite`؛
-- trait `Secrets` متصل به Keystore و پوستهٔ Kotlin؛
 - کلاینت مدل (`model-openai`) و حلقهٔ واقعی ایجنت (`agent`)؛
 - ابزارهای `tool-shell`، `tool-logs` و `tool-system` (`tool-fs` آماده است)؛
 - کلاینت MCP؛
@@ -213,7 +211,7 @@ storage = "^1"
 | ۲ | ✅ `host`: loader، مانیفست TOML، نصب از پوشه/URL، enable/disable، rollback، لاگ |
 | ۳ | ✅ `runtime-wasm` (extism) + host functionهای لاگ/kv/http محدود + پلاگین نمونه |
 | ۴ | ✅ `runtime-native`: مدیریت sidecar با مانیفست امضاشده |
-| ۵ | `config` + `storage-sqlite` + trait `Secrets` متصل به Keystore |
+| ۵ | ✅ `config` + `storage-sqlite` + trait `Secrets` متصل به Keystore |
 | ۶ | `model-openai` + `agent` + `host-android` (JNI) |
 | ۷ | `tool-fs`، `tool-shell`، `tool-logs`، `tool-system` |
 | ۸ | `mcp` |
