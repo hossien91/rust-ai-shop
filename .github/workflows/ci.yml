@@ -28,6 +28,7 @@ jobs:
           rustup target add wasm32-wasip1
           (cd plugins/hello-tool && cargo build -p hello-tool --release --target wasm32-wasip1)
           (cd plugins/model-openai && cargo build -p model-openai --release --target wasm32-wasip1)
+          (cd plugins/agent && cargo build -p agent --release --target wasm32-wasip1)
       - name: Test
         run: cargo test --workspace
 
