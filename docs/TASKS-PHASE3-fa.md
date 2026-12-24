@@ -1,7 +1,14 @@
-# دستور کار فاز ۳ (WASM runtime) - ادامه در سشن جدید
+# دستور کار فاز ۳ (WASM runtime) — انجام شد ✅
 
 > **هدف:** پایان دادن به فاز ۳ نقشه راه: اجرای واقعی پلاگین WASM روی extism/wasmtime با
 > پیاده‌سازی قرارداد `PluginRuntime`، host functionهای capability-based و تست‌های واقعی.
+>
+> **وضعیت نهایی:** انجام شد. پیاده‌سازی در `main` کامیت `2ab3ef4` است
+> (`crates/host/src/runtime.rs`، حدود ۱۳۱۰ خط)؛ هر ۷ host function پیاده‌اند،
+> نگاشت fuel/timeout/project_root/http انجام شده، و `hello-tool` واقعی
+> end-to-end تست می‌شود. `cargo test --workspace`، `clippy -D warnings` و
+> `fmt --check` هر سه سبزند. شاخهٔ قدیمی `phase3/runtime-wasm` در worktree زیر
+> `/tmp/opencode/phase3/runtime-wasm` دیگر لازم نیست (حذفش در صورت تمایل امن است).
 
 ## وضعیت فعلی (قبل از شروع سشن جدید بررسی شود)
 
@@ -83,11 +90,11 @@
 
 ## معیار پذیرش فاز ۳
 
-- [ ] `WasmRuntime` پیاده‌سازی `PluginRuntime` است و `plugins/hello-tool` (یا WAT) داخل آن اجرا می‌شود.
-- [ ] `host_log`، `host_kv_get/set` و `host_require` در سندباکس کار می‌کنند؛ بدون گرنت خطای ۲.
-- [ ] fuel limit حلقهٔ بی‌نهایت را متوقف می‌کند.
-- [ ] `cargo test --workspace`، clippy `-D warnings` و fmt سبز.
-- [ ] روی `main` ادغام و push شده.
+- [x] `WasmRuntime` پیاده‌سازی `PluginRuntime` است و `plugins/hello-tool` (یا WAT) داخل آن اجرا می‌شود.
+- [x] `host_log`، `host_kv_get/set` و `host_require` در سندباکس کار می‌کنند؛ بدون گرنت خطای ۲.
+- [x] fuel limit حلقهٔ بی‌نهایت را متوقف می‌کند.
+- [x] `cargo test --workspace`، clippy `-D warnings` و fmt سبز.
+- [x] روی `main` ادغام و push شده.
 
 ## فاز بعدی (۴): runtime-native
 
