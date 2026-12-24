@@ -14,3 +14,6 @@ wasm = []
 
 [dependencies]
 kernel = { workspace = true }
+# Only the `secrets` module (host-side secret sources) needs it; the rest of
+# the crate is `no_std`.
+thiserror = { workspace = true }

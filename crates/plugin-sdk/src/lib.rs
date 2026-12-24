@@ -15,10 +15,11 @@
 //!
 //! ## Contract
 //!
-//! - **Allocation-light.** The SDK depends on `kernel` and `semver` only and
-//!   uses `alloc` (`String`, `Vec`) instead of `std`, so the same code builds
-//!   for a `wasm32` guest and for a native host. `Secret` redacts itself and
-//!   zeroes on drop; `HttpRequest` borrows its headers and body.
+//! - **Allocation-light.** The SDK uses `alloc` (`String`, `Vec`) instead of
+//!   `std`, so the same code builds for a `wasm32` guest and for a native
+//!   host. `Secret` redacts itself and zeroes on drop; `HttpRequest` borrows
+//!   its headers and body. The [`secrets`] module is the deliberate
+//!   exception: secret sources need `std` (environment variables, a mutex).
 //! - **No ambient authority.** A plugin reaches the outside world only
 //!   through [`Context`], whose methods mirror [`kernel::Capability`] one to
 //!   one. Nothing is granted implicitly: the host builds the context from the
@@ -84,6 +85,9 @@ mod error;
 mod plugin;
 mod runtime;
 
+/// Host-side secret sources (the `std` part of this crate).
+pub mod secrets;
+
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
@@ -94,6 +98,7 @@ pub use context::{
 pub use error::PluginError;
 pub use plugin::{Plugin, Tool, unsupported};
 pub use runtime::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox, SidecarModule};
+pub use secrets::{EnvSecrets, MemorySecrets, SecretError, Secrets, UnavailableSecrets};
 
 #[cfg(test)]
 mod tests;

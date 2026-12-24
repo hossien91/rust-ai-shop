@@ -206,6 +206,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "config"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "tempfile",
+ "thiserror 2.0.24",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -948,6 +958,7 @@ name = "host"
 version = "0.1.0"
 dependencies = [
  "base64 0.23.1",
+ "config",
  "ed25519-dalek",
  "extism",
  "flate2",
@@ -1399,6 +1410,7 @@ name = "plugin-sdk"
 version = "0.1.0"
 dependencies = [
  "kernel",
+ "thiserror 2.0.24",
 ]
 
 [[package]]

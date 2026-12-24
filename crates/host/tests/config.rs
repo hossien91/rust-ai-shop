@@ -10,9 +10,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use host::config::{
-    Config, ConfigError, DEFAULT_CONFIG_FILE, SecretsSection, SecretsSource, StorageBackend, load,
-    load_or_default,
+use config::{
+    Config, ConfigError, DEFAULT_CONFIG_FILE, SecretsSection, SecretsSource, StorageBackend,
+    StorageSection, load, load_or_default,
 };
 use tempfile::tempdir;
 
@@ -28,6 +28,7 @@ const FULL: &str = "
 [storage]
 backend = \"sqlite\"
 
+
 [secrets]
 source = \"env\"
 ";
@@ -41,7 +42,7 @@ fn missing_file_yields_defaults() {
 
     let config = load_or_default(&path).unwrap();
 
-    assert_eq!(config, Config::default());
+    assert_eq!(config.summary(), "storage=jsonl secrets=unavailable");
     assert_eq!(config.storage.backend, StorageBackend::Jsonl);
     assert_eq!(config.secrets.source, SecretsSource::Unavailable);
 }
@@ -67,12 +68,13 @@ fn full_file_parses_both_sections() {
 
     let config = load(&path).unwrap();
 
+    assert_eq!(config.summary(), "storage=sqlite secrets=env");
     assert_eq!(config.storage.backend, StorageBackend::Sqlite);
     assert_eq!(config.secrets.source, SecretsSource::Env);
     assert_eq!(
         config,
         Config {
-            storage: host::config::StorageSection {
+            storage: StorageSection {
                 backend: StorageBackend::Sqlite,
             },
             secrets: SecretsSection {
