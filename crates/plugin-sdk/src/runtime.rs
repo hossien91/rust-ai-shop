@@ -167,6 +167,36 @@ pub trait RuntimeServices: Send + Sync {
     /// Perform one HTTP request (`http`, host allowlist enforced by the
     /// caller's sandbox).
     fn http(&self, request: crate::HttpRequest<'_>) -> Result<crate::HttpResponse, PluginError>;
+    /// Run a tool on another plugin through the service bridge
+    /// (`service:<name>`, granted by the caller's sandbox).
+    ///
+    /// Deny-by-default: a host without a bridge answers with a typed error
+    /// instead of pretending success. The host's built-in services override
+    /// this to route to the installed providers.
+    fn call_service(
+        &self,
+        service: &str,
+        tool: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>, PluginError> {
+        let _ = (service, tool, input);
+        Err(PluginError::Host {
+            operation: "call_service",
+            message: String::from("no service bridge is wired into this host"),
+        })
+    }
+}
+
+/// A cross-plugin service: one started plugin's tools, callable by another
+/// plugin through the host's service bridge (`host_call_service`).
+///
+/// The host wraps every discovered provider (a plugin whose manifest has a
+/// non-empty `provides` map) in this trait and keys it by the service name,
+/// so a caller asks for a *role* (`model`), not a plugin id, and another
+/// provider can take the role over without touching the caller.
+pub trait ToolService: Send + Sync {
+    /// Run `tool` on the provider with `input` and return its output.
+    fn call(&self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError>;
 }
 
 /// Anything that can turn a [`Module`] into a [`PluginInstance`].

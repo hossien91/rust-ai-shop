@@ -25,6 +25,9 @@ pub enum Capability {
     Secrets,
     /// Spawn processes (always behind a user approval).
     Process,
+    /// Call tools on another plugin through the host's service bridge,
+    /// naming the provided service (`"service:model"`).
+    Service(String),
 }
 
 impl Capability {
@@ -46,6 +49,7 @@ impl Capability {
             ("process", _) => Ok(Self::Process),
             ("http", false) => Ok(Self::Http(list())),
             ("fs", false) => Ok(Self::Fs(list())),
+            ("service", false) => Ok(Self::Service(rest.trim().to_owned())),
             _ => Err(KernelError::InvalidCapability(text.to_owned())),
         }
     }
@@ -60,6 +64,7 @@ impl fmt::Display for Capability {
             Self::Fs(roots) => write!(f, "fs:{}", roots.join(",")),
             Self::Secrets => f.write_str("secrets"),
             Self::Process => f.write_str("process"),
+            Self::Service(name) => write!(f, "service:{name}"),
         }
     }
 }

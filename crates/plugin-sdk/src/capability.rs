@@ -18,6 +18,7 @@ pub fn allows(granted: &Capability, requested: &Capability) -> bool {
         (Capability::Fs(_), Capability::Fs(paths)) => {
             paths.iter().all(|path| allows_fs(granted, path))
         }
+        (Capability::Service(_), Capability::Service(name)) => allows_service(granted, name),
         (Capability::Log, Capability::Log)
         | (Capability::Kv, Capability::Kv)
         | (Capability::Secrets, Capability::Secrets)
@@ -50,6 +51,14 @@ pub fn allows_fs(granted: &Capability, path: &str) -> bool {
     matches!(granted, Capability::Fs(roots) if roots.iter().any(|root| under(path, root)))
 }
 
+/// Whether `granted` is a `service` capability that names `service`.
+///
+/// Services are matched exactly: `service:model` does not grant
+/// `service:embedding`, and no wildcard is implied.
+pub fn allows_service(granted: &Capability, service: &str) -> bool {
+    matches!(granted, Capability::Service(name) if name == service)
+}
+
 /// Whether `path` is `root` itself or below it, lexically.
 ///
 /// Public inside the crate so the read guard can share the same rule.
@@ -72,7 +81,7 @@ mod tests {
 
     use kernel::Capability;
 
-    use super::{allows, allows_fs, allows_http};
+    use super::{allows, allows_fs, allows_http, allows_service};
 
     #[test]
     fn exact_variants_match_themselves_only() {
@@ -114,6 +123,22 @@ mod tests {
         assert!(!allows_fs(&granted, "/data/workspace/notes/../../secret"));
         assert!(allows_fs(&granted, "/data/workspace/notes/./today.md"));
         assert!(!allows_fs(&Capability::Kv, "/data/workspace"));
+    }
+
+    #[test]
+    fn services_match_exactly_and_nothing_else_grants_them() {
+        let granted = Capability::Service("model".into());
+        assert!(allows_service(&granted, "model"));
+        assert!(!allows_service(&granted, "embedding"));
+        assert!(!allows_service(&Capability::Log, "model"));
+        assert!(!allows_service(
+            &Capability::Http(vec!["model".into()]),
+            "model"
+        ));
+
+        assert!(allows(&granted, &Capability::Service("model".into())));
+        assert!(!allows(&granted, &Capability::Service("other".into())));
+        assert!(!allows(&granted, &Capability::Log));
     }
 
     #[test]

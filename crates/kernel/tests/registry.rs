@@ -104,13 +104,22 @@ fn capabilities_round_trip_as_manifest_strings() {
         parse("fs:/data/workspace"),
         Ok(Capability::Fs(vec!["/data/workspace".into()]))
     );
+    assert_eq!(
+        parse("service:model"),
+        Ok(Capability::Service("model".to_owned()))
+    );
     assert!(parse("network").is_err());
     assert!(parse("http:").is_err());
+    assert!(parse("service:").is_err());
 
     assert_eq!(Capability::Log.to_string(), "log");
     assert_eq!(
         Capability::Http(vec!["a.test".into()]).to_string(),
         "http:a.test"
+    );
+    assert_eq!(
+        Capability::Service("model".to_owned()).to_string(),
+        "service:model"
     );
 }
 

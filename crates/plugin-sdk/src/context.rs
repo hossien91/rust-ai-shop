@@ -14,7 +14,7 @@ use kernel::Capability;
 
 use crate::{
     PluginError,
-    capability::{allows, allows_fs, allows_http, is_under},
+    capability::{allows, allows_fs, allows_http, allows_service, is_under},
 };
 
 /// Severity of a log line, matching the usual syslog ladder.
@@ -322,4 +322,42 @@ pub trait Context {
     /// Spawn a process. Needs `Process` and a user approval; a refused
     /// approval returns [`PluginError::ApprovalDenied`].
     fn spawn(&mut self, request: SpawnRequest<'_>) -> Result<SpawnResult, PluginError>;
+
+    /// The service guard: `service:<name>` must be granted before a plugin
+    /// may call another plugin's tools, mirroring
+    /// [`require_http`](Context::require_http) without allocating a
+    /// [`Capability`].
+    fn require_service(&self, service: &str) -> Result<(), PluginError> {
+        if self
+            .capabilities()
+            .iter()
+            .any(|held| allows_service(held, service))
+        {
+            Ok(())
+        } else {
+            Err(PluginError::PermissionDenied {
+                capability: format!("service:{service}"),
+            })
+        }
+    }
+
+    /// Run a tool on another plugin through the host's service bridge.
+    /// Needs `Service` for the service name.
+    ///
+    /// Deny-by-default: only a context wired to the bridge answers, so a
+    /// plugin running without one gets a typed error instead of silent
+    /// success. The WASM context overrides this with the
+    /// `host_call_service` import.
+    fn call_service(
+        &mut self,
+        service: &str,
+        tool: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>, PluginError> {
+        let _ = (service, tool, input);
+        Err(PluginError::Host {
+            operation: "call_service",
+            message: String::from("no service bridge is wired into this context"),
+        })
+    }
 }

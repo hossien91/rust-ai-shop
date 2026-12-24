@@ -1,7 +1,7 @@
 //! WASM plugin runtime backed by extism/wasmtime.
 //!
 //! This is the first implementation of [`PluginRuntime`] for [`Module::Wasm`].
-//! It builds the module with wasmtime through extism, always links the seven
+//! It builds the module with wasmtime through extism, always links the eight
 //! `host_*` imports from the plugin ABI ([`plugin_sdk::wasm`]) and exposes the
 //! five lifecycle exports as [`PluginInstance`] methods.
 //!
@@ -20,6 +20,9 @@
 //! - `http` grants → extism manifest `allowed_hosts` (defence in depth for
 //!   the PDK `http_request` function; our own `host_http` checks the same
 //!   grants and routes through [`RuntimeServices::http`])
+//! - `service:<name>` grants → `host_call_service` checks the caller's
+//!   sandbox before it touches the [`ServiceBridge`], which routes to the
+//!   installed provider through [`RuntimeServices::call_service`])
 //!
 //! Host-function return conventions (see `plugin_sdk::wasm`):
 //!
@@ -37,9 +40,12 @@
 //! against the extism kernel before reading, instead of trusting raw
 //! offsets into linear memory.
 
-#[cfg(test)]
 use std::collections::BTreeMap;
-use std::{path::PathBuf, sync::Arc, sync::OnceLock, time::Duration};
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, RwLock},
+    time::Duration,
+};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use extism::convert::MemoryHandle;
@@ -47,7 +53,7 @@ use extism::{CurrentPlugin, Plugin, PluginBuilder, UserData, Val, ValType};
 use kernel::{Capability, Manifest};
 use plugin_sdk::{
     HttpMethod, HttpRequest, HttpResponse, LogLevel, Module, PluginError, PluginInstance,
-    PluginRuntime, RuntimeServices, Sandbox, Secret, wasm::Status,
+    PluginRuntime, RuntimeServices, Sandbox, Secret, ToolService, wasm::Status,
 };
 use sha2::{Digest, Sha256};
 use ureq::RequestExt;
@@ -282,6 +288,31 @@ impl WasmInstance {
             );
         }
 
+        // host_call_service(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_call_service",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_call_service_impl(
+                        plugin,
+                        &services,
+                        &capabilities,
+                        args,
+                    ));
+                    Ok(())
+                },
+            );
+        }
+
         let plugin = builder.build().map_err(|error| PluginError::Host {
             operation: "instantiate",
             message: error.to_string(),
@@ -375,17 +406,84 @@ impl PluginInstance for WasmInstance {
 /// `log`, `kv_get` and `kv_set` come from the builtins, `secret` from the
 /// configured secrets source, and `http` from a shared ureq client that only
 /// ever runs after `host_http` has already checked the plugin's `http:`
-/// grants (see [`http_agent`]). The approver stays deny-by-default: the
-/// builtins cannot approve anything, so a plugin asking for approval gets a
-/// typed refusal instead of silent success.
+/// grants (see [`http_agent`]). `call_service` routes through the
+/// [`ServiceBridge`] these services were built with. The approver stays
+/// deny-by-default: the builtins cannot approve anything, so a plugin asking
+/// for approval gets a typed refusal instead of silent success.
 pub struct BuiltinsServices {
     builtins: Builtins,
+    bridge: ServiceBridge,
 }
 
 impl BuiltinsServices {
-    /// Wrap the installed builtins.
+    /// Wrap the installed builtins, with an empty service bridge.
     pub fn new(builtins: Builtins) -> Self {
-        Self { builtins }
+        Self {
+            builtins,
+            bridge: ServiceBridge::default(),
+        }
+    }
+
+    /// The bridge these services route `call_service` through; publish
+    /// providers into it as they start.
+    pub fn bridge(&self) -> ServiceBridge {
+        self.bridge.clone()
+    }
+}
+
+/// The host's service bridge: service name → the provider running it.
+///
+/// Every instance built from the same built-ins shares one bridge, so a
+/// provider instantiated after its dependents still answers: the map is
+/// filled at boot and read under a lock that is dropped before the provider
+/// call runs (a model request must not hold the bridge lock).
+#[derive(Clone, Default)]
+pub struct ServiceBridge(Arc<RwLock<BTreeMap<String, Arc<dyn ToolService>>>>);
+
+impl ServiceBridge {
+    /// Publish `provider` under `service`, replacing any previous one.
+    pub fn provide(&self, service: &str, provider: Arc<dyn ToolService>) {
+        self.0
+            .write()
+            .expect("service bridge lock")
+            .insert(service.to_owned(), provider);
+    }
+
+    /// The provider published under `service`, if one is running.
+    pub fn provider(&self, service: &str) -> Option<Arc<dyn ToolService>> {
+        self.0
+            .read()
+            .expect("service bridge lock")
+            .get(service)
+            .cloned()
+    }
+}
+
+/// A [`ToolService`] backed by one running WASM instance.
+///
+/// The instance sits behind a mutex because extism calls need `&mut self`
+/// while the bridge may be reached from any plugin at any time; a provider
+/// therefore serves one caller at a time, which matches the model endpoints
+/// it fronts.
+pub struct WasmToolService {
+    instance: Mutex<Box<dyn PluginInstance>>,
+}
+
+impl WasmToolService {
+    /// Wrap a loaded and started instance.
+    pub fn new(instance: Box<dyn PluginInstance>) -> Self {
+        Self {
+            instance: Mutex::new(instance),
+        }
+    }
+}
+
+impl ToolService for WasmToolService {
+    fn call(&self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        self.instance
+            .lock()
+            .expect("wasm tool service lock")
+            .call(tool, input)
     }
 }
 
@@ -500,6 +598,24 @@ impl RuntimeServices for BuiltinsServices {
             headers,
             body,
         })
+    }
+
+    fn call_service(
+        &self,
+        service: &str,
+        tool: &str,
+        input: &[u8],
+    ) -> Result<Vec<u8>, PluginError> {
+        // The lock is dropped before the provider runs: a model request can
+        // take a minute and must not block other bridge lookups.
+        let provider = self.bridge.provider(service);
+        match provider {
+            Some(provider) => provider.call(tool, input),
+            None => Err(PluginError::Host {
+                operation: "call_service",
+                message: format!("no installed plugin provides the service `{service}`"),
+            }),
+        }
     }
 }
 
@@ -1111,6 +1227,87 @@ fn host_require_impl(plugin: &mut CurrentPlugin, capabilities: &[Capability], ar
     }
 }
 
+/// `host_call_service`: route one tool call to another plugin.
+///
+/// The guest sends `{"service","tool","input" | "input_base64"}`; the
+/// `service:` capability gate runs before the bridge is touched, so a
+/// plugin can only reach roles its sandbox granted. The output comes back
+/// through the same out-pair convention as `host_kv_get`.
+fn host_call_service_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let req_ptr = val_i64(&args[0]) as u64;
+    let req_len = val_i64(&args[1]) as u64;
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
+        Ok(bytes) => bytes,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    let request: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                format!("expected a JSON service request: {error}"),
+            );
+        }
+    };
+    let Some(service) = request.get("service").and_then(serde_json::Value::as_str) else {
+        return fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            "service request needs a `service` string",
+        );
+    };
+    let Some(tool) = request.get("tool").and_then(serde_json::Value::as_str) else {
+        return fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            "service request needs a `tool` string",
+        );
+    };
+    if !granted(capabilities, &Capability::Service(service.to_owned())) {
+        return fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            format!("capability `service:{service}` was not granted"),
+        );
+    }
+    // `input_base64` wins over the JSON `input`, same as `host_http`.
+    let input: Vec<u8> = if let Some(encoded) = request
+        .get("input_base64")
+        .and_then(serde_json::Value::as_str)
+    {
+        match STANDARD.decode(encoded) {
+            Ok(input) => input,
+            Err(error) => {
+                return fail_neg(
+                    plugin,
+                    Status::InvalidInput as i32,
+                    format!("`input_base64` is not valid base64: {error}"),
+                );
+            }
+        }
+    } else {
+        match request.get("input") {
+            Some(value) if !value.is_null() => value.to_string().into_bytes(),
+            _ => Vec::new(),
+        }
+    };
+    match services.call_service(service, tool, &input) {
+        Ok(output) => match write_guest_result(plugin, out_ptr, cap, &output) {
+            Ok(written) => written,
+            Err(error) => fail_neg(plugin, Status::Error as i32, error),
+        },
+        Err(error) => fail_plugin_error(plugin, &error),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1309,6 +1506,56 @@ mod tests {
         .expect("valid WAT")
     }
 
+    /// Guest whose `plugin_call` copies a static service request into an
+    /// extism allocation — the host only reads allocations, never raw
+    /// offsets — and forwards it to `host_call_service`, returning the ABI
+    /// status (0 = ok, positive = `-Status`) as its exit code.
+    fn call_service_wat() -> Vec<u8> {
+        wat::parse_str(
+            r#"
+            (module
+                (import "extism:host/user" "host_call_service"
+                    (func $hcs (param i64 i64 i64 i64) (result i64)))
+                (import "extism:host/env" "alloc"
+                    (func $alloc (param i64) (result i64)))
+                (import "extism:host/env" "store_u8"
+                    (func $store_u8 (param i64 i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 100)
+                    "{\"service\":\"model\",\"tool\":\"model.chat\",\"input\":{\"messages\":[]}}")
+                (func (export "plugin_manifest") (result i32) (i32.const 0))
+                (func (export "plugin_load") (result i32) (i32.const 0))
+                (func (export "plugin_start") (result i32) (i32.const 0))
+                (func (export "plugin_stop") (result i32) (i32.const 0))
+                (func (export "plugin_call") (result i32)
+                    (local $req i64) (local $out i64) (local $i i64) (local $rc i64)
+                    (local.set $req (call $alloc (i64.const 63)))
+                    (local.set $i (i64.const 0))
+                    (block $done
+                        (loop $copy
+                            (br_if $done (i64.ge_u (local.get $i) (i64.const 63)))
+                            (call $store_u8
+                                (i64.add (local.get $req) (local.get $i))
+                                (i32.load8_u
+                                    (i32.add (i32.const 100)
+                                             (i32.wrap_i64 (local.get $i)))))
+                            (local.set $i (i64.add (local.get $i) (i64.const 1)))
+                            (br $copy)))
+                    (local.set $out (call $alloc (i64.const 16)))
+                    (local.set $rc
+                        (call $hcs (local.get $req) (i64.const 63)
+                                   (local.get $out) (i64.const 4096)))
+                    (if (i64.lt_s (local.get $rc) (i64.const 0))
+                        (then
+                            (return (i32.wrap_i64
+                                (i64.sub (i64.const 0) (local.get $rc))))))
+                    (i32.const 0))
+            )
+            "#,
+        )
+        .expect("valid WAT")
+    }
+
     fn noop_services() -> Arc<dyn RuntimeServices> {
         Arc::new(NoopServices)
     }
@@ -1372,6 +1619,91 @@ mod tests {
             matches!(error, PluginError::PermissionDenied { .. }),
             "expected PermissionDenied, got {error:?}"
         );
+    }
+
+    /// A bridge provider that records what it was asked and replies with a
+    /// fixed payload.
+    #[derive(Default)]
+    struct FakeModel {
+        calls: std::sync::Mutex<Vec<(String, Vec<u8>)>>,
+    }
+
+    impl ToolService for FakeModel {
+        fn call(&self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+            self.calls
+                .lock()
+                .expect("fake model lock")
+                .push((tool.to_owned(), input.to_vec()));
+            Ok(br#"{"content":"from the bridge"}"#.to_vec())
+        }
+    }
+
+    /// Real builtins with an (initially empty) bridge; the data directory
+    /// travels along so it outlives the services.
+    fn call_service_services() -> (BuiltinsServices, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = kernel::Registry::new();
+        let builtins = crate::builtin::install(&registry, dir.path()).expect("install builtins");
+        (BuiltinsServices::new(builtins), dir)
+    }
+
+    /// Instantiate the bridge-test guest with `sandbox` grants.
+    fn call_service_guest(sandbox: Sandbox, services: BuiltinsServices) -> Box<dyn PluginInstance> {
+        let runtime = WasmRuntime;
+        let mut instance = runtime
+            .instantiate(
+                Module::Wasm(call_service_wat()),
+                sandbox,
+                Arc::new(services),
+            )
+            .expect("instantiate bridge guest");
+        instance.load().expect("load");
+        instance.start().expect("start");
+        instance
+    }
+
+    #[test]
+    fn call_service_without_the_capability_is_denied() {
+        let (services, _data) = call_service_services();
+        let sandbox = Sandbox::new("/tmp").with_capability(Capability::Log);
+        let mut instance = call_service_guest(sandbox, services);
+
+        let error = instance.call("test", b"{}").expect_err("must be denied");
+        assert!(
+            matches!(error, PluginError::PermissionDenied { .. }),
+            "expected PermissionDenied, got {error:?}"
+        );
+        assert!(error.to_string().contains("service:model"), "{error}");
+    }
+
+    #[test]
+    fn call_service_without_a_provider_is_a_typed_error() {
+        let (services, _data) = call_service_services();
+        let sandbox = Sandbox::new("/tmp").with_capability(Capability::Service("model".into()));
+        let mut instance = call_service_guest(sandbox, services);
+
+        let error = instance.call("test", b"{}").expect_err("no provider");
+        assert!(
+            error
+                .to_string()
+                .contains("no installed plugin provides the service `model`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn call_service_routes_through_the_bridge() {
+        let (services, _data) = call_service_services();
+        let fake = Arc::new(FakeModel::default());
+        services.bridge().provide("model", fake.clone());
+        let sandbox = Sandbox::new("/tmp").with_capability(Capability::Service("model".into()));
+        let mut instance = call_service_guest(sandbox, services);
+
+        instance.call("test", b"{}").expect("routed");
+        let calls = fake.calls.lock().expect("fake model lock");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "model.chat");
+        assert_eq!(calls[0].1, br#"{"messages":[]}"#);
     }
 
     #[test]

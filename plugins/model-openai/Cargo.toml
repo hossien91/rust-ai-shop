@@ -15,6 +15,7 @@ crate-type = ["cdylib"]
 [dependencies]
 kernel = { workspace = true }
 plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm"] }
+semver = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

@@ -23,6 +23,7 @@
 //!   host_secret(name_ptr: u32, name_len: u32, out: u32) -> u32
 //!   host_spawn(req_ptr: u32, req_len: u32, out: u32) -> u32
 //!   host_require(cap_ptr: u32, cap_len: u32) -> u32
+//!   host_call_service(req_ptr: u32, req_len: u32, out: u32) -> u32
 //! ```
 //!
 //! Pointers are offsets in the module's linear memory. Every `out` parameter
@@ -30,6 +31,12 @@
 //! written length in, or a negative error code. The host function set is the
 //! [`Context`](crate::Context) trait, one import per method, so a WASM plugin
 //! and a native plugin observe the same capabilities.
+//!
+//! `host_call_service` carries a JSON envelope —
+//! `{"service":"model","tool":"model.chat","input":{...}}` (or
+//! `input_base64` for raw bytes) — and routes to another plugin through the
+//! host's service bridge; the `service` must be granted as `service:<name>`
+//! in the caller's sandbox.
 //!
 //! # What this module provides today
 //!
@@ -69,6 +76,7 @@ pub const IMPORTS: &[&str] = &[
     "host_secret",
     "host_spawn",
     "host_require",
+    "host_call_service",
 ];
 
 /// Status codes shared by exports and imports.
@@ -182,7 +190,7 @@ mod tests {
     fn abi_names_are_stable() {
         assert_eq!(super::ABI_VERSION, 1);
         assert_eq!(super::EXPORTS.len(), 5);
-        assert_eq!(super::IMPORTS.len(), 7);
+        assert_eq!(super::IMPORTS.len(), 8);
         assert_eq!(Status::PermissionDenied as i32, 2);
     }
 }

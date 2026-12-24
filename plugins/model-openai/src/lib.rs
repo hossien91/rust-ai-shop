@@ -1,8 +1,9 @@
 //! # model-openai
 //!
 //! WASM plugin for the Extism runtime that forwards chat completion requests
-//! to the OpenAI API. It is a *tool-only* plugin: it provides no service and
-//! asks for `log`, `secrets` (the `openai_api_key` bearer token) and
+//! to the OpenAI API. It provides the `model` service (version `1.0.0`) that
+//! other plugins reach through the host's service bridge, and asks for
+//! `log`, `secrets` (the `openai_api_key` bearer token) and
 //! `http:api.openai.com`. It exposes one tool, `model.chat`, which takes a
 //! [`ChatCompletionRequest`]-shaped JSON object and returns
 //! `{"content": ..., "tool_calls": [...], "usage": {...}}`.
@@ -33,6 +34,7 @@ use kernel::{Capability, Manifest, PluginId};
 use plugin_sdk::{
     Context, HttpMethod, HttpRequest, LogLevel, Plugin, PluginError, Tool, unsupported,
 };
+use semver::Version;
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_family = "wasm")]
@@ -260,7 +262,9 @@ impl<C: Context> Plugin for ModelPlugin<C> {
             id: PluginId::new("model-openai").expect("`model-openai` is a valid plugin id"),
             name: "Model OpenAI".to_string(),
             version: "0.1.0".parse().expect("`0.1.0` is a valid version"),
-            provides: BTreeMap::new(),
+            // The `model` role: callers bridge to the service, not to this
+            // plugin id, so another provider can take the role over.
+            provides: [("model".to_owned(), Version::new(1, 0, 0))].into(),
             requires: BTreeMap::new(),
             capabilities: BTreeSet::from([
                 Capability::Log,
@@ -611,10 +615,16 @@ mod tests {
         assert_eq!(manifest.id.as_str(), "model-openai");
         assert_eq!(manifest.name, "Model OpenAI");
         assert_eq!(manifest.version.to_string(), "0.1.0");
-        assert!(
-            manifest.provides.is_empty(),
-            "a tool-only plugin provides nothing"
+        assert_eq!(
+            manifest
+                .provides
+                .get("model")
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("1.0.0"),
+            "the model role is what other plugins bridge to"
         );
+        assert_eq!(manifest.provides.len(), 1);
         assert!(manifest.requires.is_empty());
         assert_eq!(
             manifest.capabilities,
@@ -650,6 +660,7 @@ mod tests {
             name: String,
             version: String,
             capabilities: Vec<String>,
+            provides: std::collections::BTreeMap<String, String>,
         }
 
         let text =
@@ -660,6 +671,12 @@ mod tests {
         assert_eq!(file.id, manifest.id.as_str());
         assert_eq!(file.name, manifest.name);
         assert_eq!(file.version, manifest.version.to_string());
+        let manifest_provides: std::collections::BTreeMap<String, String> = manifest
+            .provides
+            .iter()
+            .map(|(name, version)| (name.clone(), version.to_string()))
+            .collect();
+        assert_eq!(file.provides, manifest_provides);
         // Both sides sorted: `plugin.toml` lists the capabilities in the
         // order the spec writes them, the manifest in `Capability` order.
         let mut from_file = file.capabilities;

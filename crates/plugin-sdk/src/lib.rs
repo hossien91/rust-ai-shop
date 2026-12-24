@@ -91,13 +91,15 @@ pub mod secrets;
 #[cfg(feature = "wasm")]
 pub mod wasm;
 
-pub use capability::{allows, allows_fs, allows_http};
+pub use capability::{allows, allows_fs, allows_http, allows_service};
 pub use context::{
     Context, HttpMethod, HttpRequest, HttpResponse, LogLevel, Secret, SpawnRequest, SpawnResult,
 };
 pub use error::PluginError;
 pub use plugin::{Plugin, Tool, unsupported};
-pub use runtime::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox, SidecarModule};
+pub use runtime::{
+    Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox, SidecarModule, ToolService,
+};
 pub use secrets::{EnvSecrets, MemorySecrets, SecretError, Secrets, UnavailableSecrets};
 
 #[cfg(test)]

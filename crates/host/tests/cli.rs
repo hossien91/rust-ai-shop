@@ -18,6 +18,8 @@ fn write_plugin(root: &Path, dir: &str, manifest: &str) {
 }
 
 const VALID: &str = "id = \"agent\"\nname = \"Agent\"\nversion = \"0.1.0\"\n";
+const HELLO: &str =
+    "id = \"hello\"\nname = \"Hello tool\"\nversion = \"0.1.0\"\ncapabilities = [\"log\"]\n";
 
 // 1. doctor exits 0 for a healthy plugins directory.
 #[test]
@@ -482,5 +484,130 @@ fn jsonl_backend_skips_a_conflicting_storage_provider() {
     assert!(
         stderr.contains("note: `storage-test` provides `storage`"),
         "stderr: {stderr}"
+    );
+}
+
+// N. call runs a WASM plugin's tool and prints its output.
+#[test]
+fn call_runs_a_tool_and_prints_the_output() {
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/hello-tool/target/wasm32-wasip1/release/hello_tool.wasm");
+    let Some(wasm) = wasm.exists().then_some(wasm) else {
+        if std::env::var_os("CI").is_some() {
+            panic!("hello_tool.wasm is missing in CI; build plugins/hello-tool for wasm32-wasip1");
+        }
+        eprintln!("skipping call test: build plugins/hello-tool for wasm32-wasip1 first");
+        return;
+    };
+
+    let plugins = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let directory = plugins.path().join("hello");
+    fs::create_dir_all(&directory).unwrap();
+    fs::write(directory.join("plugin.toml"), HELLO).unwrap();
+    fs::copy(wasm, directory.join("plugin.wasm")).unwrap();
+
+    let output = binary()
+        .args([
+            "--plugins",
+            plugins.path().to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "call",
+            "hello",
+            "--tool",
+            "hello.greet",
+            "--input",
+            r#"{"name":"Ada"}"#,
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(r#""message":"hello, Ada""#),
+        "stdout: {stdout}"
+    );
+}
+
+// N+1. call fails with a clear message when the plugin ships no module.
+#[test]
+fn call_reports_a_plugin_without_a_wasm_module() {
+    let plugins = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    write_plugin(plugins.path(), "agent", VALID);
+
+    let output = binary()
+        .args([
+            "--plugins",
+            plugins.path().to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "call",
+            "agent",
+            "--tool",
+            "agent.run",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("ships no plugin.wasm"), "stderr: {stderr}");
+}
+
+// N+2. status starts a WASM service provider before boot, so its service
+// is published instead of failing with ServiceMissing.
+#[test]
+fn status_publishes_a_wasm_service_provider() {
+    let wasm = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../plugins/model-openai/target/wasm32-wasip1/release/model_openai.wasm");
+    let Some(wasm) = wasm.exists().then_some(wasm) else {
+        if std::env::var_os("CI").is_some() {
+            panic!(
+                "model_openai.wasm is missing in CI; build plugins/model-openai for wasm32-wasip1"
+            );
+        }
+        eprintln!("skipping provider test: build plugins/model-openai for wasm32-wasip1 first");
+        return;
+    };
+
+    let plugins = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let directory = plugins.path().join("model-openai");
+    fs::create_dir_all(&directory).unwrap();
+    fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../plugins/model-openai/plugin.toml"),
+        directory.join("plugin.toml"),
+    )
+    .unwrap();
+    fs::copy(wasm, directory.join("plugin.wasm")).unwrap();
+
+    let output = binary()
+        .args([
+            "--plugins",
+            plugins.path().to_str().unwrap(),
+            "--data",
+            data.path().to_str().unwrap(),
+            "status",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("service model") && stdout.contains("<- model-openai"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains("failed"),
+        "the provider must start cleanly: {stdout}"
     );
 }

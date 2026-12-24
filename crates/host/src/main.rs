@@ -8,7 +8,7 @@ use std::{
 use host::{
     DiscoveredPlugin, HostError, MANIFEST_FILE, apply_storage_backend, boot, builtin, config,
     diagnostics, discover, events_json, history, installer, ops, register_all_with_state,
-    runtime::BuiltinsServices,
+    runtime::{BuiltinsServices, ServiceBridge, WasmRuntime, WasmToolService},
     secrets::{EnvSecrets, Secrets, UnavailableSecrets},
     services,
     sidecar::{SidecarRuntime, SidecarStorage},
@@ -17,7 +17,7 @@ use host::{
     trust::TrustStore,
 };
 use kernel::{Capability, Manifest, PluginId, Registry};
-use plugin_sdk::{Module, PluginInstance, RuntimeServices, Sandbox, SidecarModule};
+use plugin_sdk::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox, SidecarModule};
 use semver::{Version, VersionReq};
 
 const USAGE: &str = "\
@@ -51,6 +51,9 @@ commands:
                     call one tool, then stop it:
                       sidecar run ID [--tool NAME] [--input JSON]
                               [--grant CAP]... [--timeout SECONDS]
+  call ID           run one tool of a WASM plugin, starting the services it
+                    needs first (sidecars, then service providers):
+                      call ID --tool NAME [--input JSON]
 
 options:
   --plugins DIR   plugin directory (default ./plugins)
@@ -408,14 +411,60 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         }
-        "status" | "events" => {
-            // Sidecar plugins are spawned before boot so their services
-            // exist when dependents start. The binding keeps the processes
-            // alive for the whole command; dropping it kills them.
+        "call" => {
+            let (id_text, tool, input) = parse_call_args(&rest)?;
+            let id = plugin_id(&id_text)?;
+            let target = discovered
+                .iter()
+                .find(|plugin| plugin.manifest.id == id)
+                .ok_or_else(|| format!("plugin `{id}` is not installed"))?;
+            if !state.enabled(&id) {
+                return Err(format!("plugin `{id}` is disabled; run `enable {id}` first").into());
+            }
+
+            // Services first, exactly like `status`: sidecars and WASM
+            // providers must be running before boot resolves the target's
+            // `requires`, and their bridge answers the target's calls.
             let runtime = SidecarRuntime::new(data.join("sidecar"));
-            let sidecar_services: Arc<dyn RuntimeServices> =
-                Arc::new(BuiltinsServices::new(builtins.clone()));
-            let _sidecars = runtime.spawn_all(&registry, &discovered, sidecar_services);
+            let builtins_services = BuiltinsServices::new(builtins.clone());
+            let bridge = builtins_services.bridge();
+            let services: Arc<dyn RuntimeServices> = Arc::new(builtins_services);
+            let _sidecars = runtime.spawn_all(&registry, &discovered, services.clone());
+            spawn_wasm_providers(&registry, &discovered, services.clone(), &bridge);
+            boot(&registry)?;
+            let summary = registry
+                .plugin(&id)
+                .ok_or_else(|| format!("plugin `{id}` is not registered"))?;
+            if summary.state != kernel::PluginState::Started {
+                return Err(format!(
+                    "plugin `{id}` did not start (state: {}); run `events` for the reason",
+                    summary.state.label()
+                )
+                .into());
+            }
+
+            // The target gets its own instance: the bridge's instance (if
+            // the target is also a provider) keeps serving other callers.
+            let mut instance = start_wasm_instance(target, &registry, services)?;
+            let output = instance
+                .call(&tool, input.as_bytes())
+                .map_err(|error| format!("`{id}` tool `{tool}` failed: {error}"))?;
+            instance
+                .stop()
+                .map_err(|error| format!("stopping `{id}`: {error}"))?;
+            println!("{}", String::from_utf8_lossy(&output));
+        }
+        "status" | "events" => {
+            // Sidecar plugins and WASM service providers are spawned before
+            // boot so their services exist when dependents start. The
+            // binding keeps the processes alive for the whole command;
+            // dropping it kills them.
+            let runtime = SidecarRuntime::new(data.join("sidecar"));
+            let builtins_services = BuiltinsServices::new(builtins.clone());
+            let bridge = builtins_services.bridge();
+            let sidecar_services: Arc<dyn RuntimeServices> = Arc::new(builtins_services);
+            let _sidecars = runtime.spawn_all(&registry, &discovered, sidecar_services.clone());
+            spawn_wasm_providers(&registry, &discovered, sidecar_services, &bridge);
             let started = boot(&registry)?;
             for line in status_lines(&registry) {
                 println!("{line}");
@@ -444,6 +493,126 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Parse `call`'s own arguments: `ID --tool NAME [--input JSON]`.
+fn parse_call_args(
+    rest: &[String],
+) -> Result<(String, String, String), Box<dyn std::error::Error>> {
+    let mut id: Option<String> = None;
+    let mut tool: Option<String> = None;
+    let mut input = String::new();
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--tool" => tool = Some(args.next().ok_or("--tool needs a name")?.clone()),
+            "--input" => input = args.next().ok_or("--input needs JSON")?.clone(),
+            other if id.is_none() => id = Some(other.to_owned()),
+            other => return Err(format!("unexpected argument `{other}`").into()),
+        }
+    }
+    let id = id.ok_or("call needs a plugin id: call ID --tool NAME")?;
+    let tool = tool.ok_or("call needs --tool NAME")?;
+    Ok((id, tool, input))
+}
+
+/// Where a discovered plugin's WASM module lives: `plugin.wasm` in the
+/// plugin directory (what an install ships), falling back to the cargo
+/// target directory so a freshly built plugin runs without a copy step.
+fn plugin_wasm_path(plugin: &DiscoveredPlugin) -> Option<PathBuf> {
+    let shipped = plugin.directory.join("plugin.wasm");
+    if shipped.exists() {
+        return Some(shipped);
+    }
+    let artifact = plugin
+        .directory
+        .join("target/wasm32-wasip1/release")
+        .join(format!(
+            "{}.wasm",
+            plugin.manifest.id.as_str().replace('-', "_")
+        ));
+    artifact.exists().then_some(artifact)
+}
+
+/// Load and start one discovered WASM plugin: read its module, grant what
+/// the manifest declares (the operator installed and verified it, so the
+/// manifest *is* the capability decision, same as sidecars) and run the
+/// lifecycle hooks. Registry state transitions belong to the caller:
+/// providers do them around the publish step in [`spawn_wasm_providers`],
+/// the `call` target gets them from `boot`.
+fn start_wasm_instance(
+    plugin: &DiscoveredPlugin,
+    registry: &Registry,
+    services: Arc<dyn RuntimeServices>,
+) -> Result<Box<dyn PluginInstance>, Box<dyn std::error::Error>> {
+    let path = plugin_wasm_path(plugin).ok_or_else(|| {
+        format!(
+            "plugin `{}` ships no plugin.wasm (looked in {})",
+            plugin.manifest.id,
+            plugin.directory.display()
+        )
+    })?;
+    let bytes =
+        std::fs::read(&path).map_err(|error| format!("reading {}: {error}", path.display()))?;
+    let mut sandbox = Sandbox::new(plugin.directory.display().to_string());
+    for capability in &plugin.manifest.capabilities {
+        sandbox = sandbox.with_capability(capability.clone());
+    }
+    let mut instance = WasmRuntime
+        .instantiate(Module::Wasm(bytes), sandbox, services)
+        .map_err(|error| error.to_string())?;
+    for capability in &plugin.manifest.capabilities {
+        registry
+            .grant(&plugin.manifest.id, capability.clone())
+            .map_err(|error| error.to_string())?;
+    }
+    instance.load().map_err(|error| error.to_string())?;
+    instance.start().map_err(|error| error.to_string())?;
+    Ok(instance)
+}
+
+/// Instantiate every discovered WASM plugin that provides a service and
+/// publish it: `boot` refuses to start a provider whose service was never
+/// published (`ServiceMissing`), and dependents can only start once it
+/// exists — the same reason sidecars spawn first. Disabled plugins and
+/// manifest-only providers are skipped; a failure marks the plugin failed
+/// and continues, mirroring `SidecarRuntime::spawn_all`.
+fn spawn_wasm_providers(
+    registry: &Registry,
+    discovered: &[DiscoveredPlugin],
+    services: Arc<dyn RuntimeServices>,
+    bridge: &ServiceBridge,
+) {
+    for plugin in discovered {
+        let id = plugin.manifest.id.clone();
+        if plugin.manifest.provides.is_empty() || plugin_wasm_path(plugin).is_none() {
+            continue;
+        }
+        let Some(summary) = registry.plugin(&id) else {
+            continue;
+        };
+        if !summary.enabled {
+            continue;
+        }
+        let outcome = start_wasm_instance(plugin, registry, services.clone()).and_then(
+            |instance| -> Result<(), Box<dyn std::error::Error>> {
+                let service = Arc::new(WasmToolService::new(instance));
+                registry.load(&id).map_err(|error| error.to_string())?;
+                for (name, version) in &plugin.manifest.provides {
+                    registry
+                        .provide(&id, name, version.clone(), service.clone())
+                        .map_err(|error| error.to_string())?;
+                    bridge.provide(name, service.clone());
+                }
+                registry.start(&id).map_err(|error| error.to_string())?;
+                Ok(())
+            },
+        );
+        if let Err(error) = outcome {
+            let _ = registry.fail(&id, error.to_string());
+            eprintln!("service provider `{id}` failed: {error}");
+        }
+    }
 }
 
 /// Check one plugin directory: parse the manifest, compare `host_min` with the
