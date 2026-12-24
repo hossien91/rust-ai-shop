@@ -1,0 +1,675 @@
+//! # model-openai
+//!
+//! WASM plugin for the Extism runtime that forwards chat completion requests
+//! to the OpenAI API. It is a *tool-only* plugin: it provides no service and
+//! asks for `log`, `secrets` (the `openai_api_key` bearer token) and
+//! `http:api.openai.com`. It exposes one tool, `model.chat`, which takes a
+//! [`ChatCompletionRequest`]-shaped JSON object and returns
+//! `{"content": ..., "tool_calls": [...], "usage": {...}}`.
+//!
+//! The plugin logic ([`ModelPlugin`]) is ordinary Rust, so it runs natively in
+//! unit tests with a recording [`Context`]; the HTTP call goes through
+//! [`Context::http`], never through a network crate. The Extism entry points
+//! (`plugin_manifest`, `plugin_load`, `plugin_start`, `plugin_stop`,
+//! `plugin_call`) live in the private `abi` module and are compiled only for
+//! wasm targets; the ABI they implement is documented in `plugin_sdk::wasm`.
+//!
+//! Build the artifact with:
+//!
+//! ```text
+//! cd plugins/model-openai
+//! cargo build --target wasm32-wasip1 --release
+//! ```
+//!
+//! which writes `plugins/model-openai/target/wasm32-wasip1/release/model_openai.wasm`
+//! (the plugin's `.cargo/config.toml` keeps the target directory local; from
+//! the workspace root the artifact lands in the workspace `target/`).
+
+#![deny(missing_docs)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kernel::{Capability, Manifest, PluginId};
+use plugin_sdk::{
+    Context, HttpMethod, HttpRequest, LogLevel, Plugin, PluginError, Tool, unsupported,
+};
+use serde::{Deserialize, Serialize};
+
+#[cfg(target_family = "wasm")]
+mod abi;
+
+/// Model used when the input omits `model`.
+pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
+
+/// The chat completions endpoint every call goes to.
+pub const CHAT_COMPLETIONS_URL: &str = "https://api.openai.com/v1/chat/completions";
+
+/// Name of the host secret holding the OpenAI API key.
+pub const API_KEY_SECRET: &str = "openai_api_key";
+
+/// Tools this plugin exposes.
+pub const TOOLS: &[Tool] = &[Tool::with_schema(
+    "model.chat",
+    "Send a chat completion request to the OpenAI API and return the assistant's reply.",
+    r#"{"type":"object","properties":{"model":{"type":"string","description":"Model id; defaults to gpt-4o-mini."},"messages":{"type":"array","description":"The conversation so far.","items":{"type":"object","properties":{"role":{"type":"string","enum":["system","user","assistant","tool"]},"content":{"type":"string"}},"required":["role","content"]}},"temperature":{"type":"number","description":"Sampling temperature, 0..=2."},"max_tokens":{"type":"integer","description":"Upper bound on reply tokens."}},"required":["messages"]}"#,
+)];
+
+/// One message of the conversation, modelled on `async-openai`'s types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    /// Who is speaking: `system`, `user`, `assistant` or `tool`.
+    pub role: String,
+    /// What they said.
+    pub content: String,
+}
+
+/// The `model.chat` input and the body sent to the OpenAI API.
+///
+/// `model` is optional in the input: a missing value becomes
+/// [`DEFAULT_MODEL`]. `messages` is required; `temperature` and `max_tokens`
+/// are optional and are omitted from the wire body when absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatCompletionRequest {
+    /// Model id; defaults to [`DEFAULT_MODEL`] when omitted.
+    #[serde(default = "default_model")]
+    pub model: String,
+    /// The conversation so far.
+    pub messages: Vec<ChatMessage>,
+    /// Sampling temperature, `0..=2`.
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    /// Upper bound on reply tokens.
+    #[serde(default)]
+    pub max_tokens: Option<u32>,
+}
+
+/// The default model for an input that omits `model`.
+fn default_model() -> String {
+    DEFAULT_MODEL.to_string()
+}
+
+/// An assistant turn inside [`Choice`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AssistantMessage {
+    /// The reply text, `null` when the model only called tools.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Tools the model asked the host to run.
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+/// One requested function call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Identifier the host echoes back in the tool result.
+    #[serde(default)]
+    pub id: String,
+    /// What to call.
+    pub function: FunctionCall,
+}
+
+/// The name and JSON-encoded arguments of a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FunctionCall {
+    /// Tool name.
+    pub name: String,
+    /// Arguments as a JSON string, as OpenAI sends them.
+    pub arguments: String,
+}
+
+/// One alternative the model produced.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Choice {
+    /// The assistant message of this alternative.
+    #[serde(default)]
+    pub message: AssistantMessage,
+    /// Why generation stopped (`stop`, `length`, `tool_calls`, ...).
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+/// Token accounting, passed through when the API reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Usage {
+    /// Tokens in the prompt.
+    #[serde(default)]
+    pub prompt_tokens: Option<u32>,
+    /// Tokens in the completion.
+    #[serde(default)]
+    pub completion_tokens: Option<u32>,
+    /// Tokens in prompt plus completion.
+    #[serde(default)]
+    pub total_tokens: Option<u32>,
+}
+
+/// What the OpenAI API answers with. Unknown fields are ignored, so a newer
+/// response shape still parses.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChatCompletionResponse {
+    /// The alternatives, in the API's order.
+    #[serde(default)]
+    pub choices: Vec<Choice>,
+    /// Token usage, when the API reports it.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+}
+
+/// The `model.chat` output: `content` and `tool_calls` always present (as
+/// `null` when absent), `usage` only when the API reported it.
+#[derive(Debug, Serialize)]
+struct ChatOutput {
+    /// The assistant reply text.
+    content: Option<String>,
+    /// Tools the model asked the host to run.
+    tool_calls: Option<Vec<ToolCall>>,
+    /// Token usage, skipped when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
+}
+
+/// The OpenAI model plugin.
+///
+/// `C` is the [`Context`] the plugin reads its secret and performs its HTTP
+/// call through. In WASM it is the Extism host adapter; in tests it is a
+/// recording double. The lifecycle hooks use the context the host passes in,
+/// while [`Plugin::call`] (which receives no context) uses the one the plugin
+/// owns.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ModelPlugin<C> {
+    context: C,
+}
+
+impl<C> ModelPlugin<C> {
+    /// Wrap a context.
+    pub fn new(context: C) -> Self {
+        Self { context }
+    }
+}
+
+impl<C: Context> ModelPlugin<C> {
+    /// Parse `input` as a [`ChatCompletionRequest`], read the
+    /// [`API_KEY_SECRET`], POST the request to [`CHAT_COMPLETIONS_URL`] and
+    /// serialise the assistant reply as [`ChatOutput`].
+    ///
+    /// Malformed input is [`PluginError::InvalidInput`]; a non-200 response is
+    /// [`PluginError::Host`] carrying the status and a snippet of the body.
+    /// Missing capabilities surface as [`PluginError::PermissionDenied`]
+    /// from the context's guards. This never panics.
+    pub fn chat(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request: ChatCompletionRequest = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(
+                "model.chat",
+                format!("expected a chat completion request: {error}"),
+            )
+        })?;
+        let body = serde_json::to_vec(&request).map_err(|error| PluginError::Internal {
+            message: format!("encoding the chat request: {error}"),
+        })?;
+
+        let secret = self.context.secret(API_KEY_SECRET)?;
+        let authorization = format!("Bearer {}", String::from_utf8_lossy(secret.expose()));
+        let headers = [
+            ("Authorization", authorization.as_str()),
+            ("Content-Type", "application/json"),
+        ];
+        let response = self.context.http(HttpRequest {
+            method: HttpMethod::Post,
+            url: CHAT_COMPLETIONS_URL,
+            headers: &headers,
+            body: &body,
+        })?;
+
+        if response.status != 200 {
+            let snippet: String = String::from_utf8_lossy(&response.body)
+                .chars()
+                .take(200)
+                .collect();
+            let status = response.status;
+            return Err(PluginError::Host {
+                operation: "http",
+                message: format!("chat completions failed with status {status}: {snippet}"),
+            });
+        }
+
+        let completion: ChatCompletionResponse =
+            serde_json::from_slice(&response.body).map_err(|error| PluginError::Host {
+                operation: "http",
+                message: format!("the response body is not a chat completion: {error}"),
+            })?;
+        let message = completion
+            .choices
+            .into_iter()
+            .next()
+            .map(|choice| choice.message)
+            .unwrap_or_default();
+        let output = ChatOutput {
+            content: message.content,
+            tool_calls: message.tool_calls,
+            usage: completion.usage,
+        };
+        serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
+            message: format!("encoding the chat output: {error}"),
+        })
+    }
+}
+
+impl<C: Context> Plugin for ModelPlugin<C> {
+    fn manifest() -> Manifest {
+        Manifest {
+            id: PluginId::new("model-openai").expect("`model-openai` is a valid plugin id"),
+            name: "Model OpenAI".to_string(),
+            version: "0.1.0".parse().expect("`0.1.0` is a valid version"),
+            provides: BTreeMap::new(),
+            requires: BTreeMap::new(),
+            capabilities: BTreeSet::from([
+                Capability::Log,
+                Capability::Secrets,
+                Capability::Http(vec!["api.openai.com".to_string()]),
+            ]),
+            signature: None,
+            host_min: None,
+            sidecar: None,
+        }
+    }
+
+    fn tools(&self) -> &'static [Tool] {
+        TOOLS
+    }
+
+    fn on_load(&mut self, ctx: &mut dyn Context) -> Result<(), PluginError> {
+        ctx.log(LogLevel::Info, "model-openai plugin loaded")
+    }
+
+    fn on_start(&mut self, ctx: &mut dyn Context) -> Result<(), PluginError> {
+        ctx.log(LogLevel::Info, "model-openai plugin started")
+    }
+
+    fn on_stop(&mut self, ctx: &mut dyn Context) -> Result<(), PluginError> {
+        ctx.log(LogLevel::Info, "model-openai plugin stopped")
+    }
+
+    fn call(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        match tool {
+            "model.chat" => {
+                let output = self.chat(input)?;
+                self.context
+                    .log(LogLevel::Info, "model.chat produced a completion")?;
+                Ok(output)
+            }
+            other => Err(unsupported(other)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use kernel::{Capability, Manifest};
+    use plugin_sdk::{
+        Context, HttpMethod, HttpRequest, HttpResponse, LogLevel, Plugin, PluginError, Secret,
+        SpawnRequest, SpawnResult,
+    };
+    use serde_json::{Value, json};
+
+    use super::{API_KEY_SECRET, ModelPlugin, TOOLS};
+
+    /// A request the context received, with owned fields so it outlives the
+    /// call that produced it.
+    #[derive(Debug)]
+    struct CapturedRequest {
+        method: HttpMethod,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    /// A context that records log lines and requests, enforces its capability
+    /// set and replays a canned HTTP response.
+    #[derive(Debug)]
+    struct RecordingContext {
+        capabilities: Vec<Capability>,
+        logs: Vec<(LogLevel, String)>,
+        requests: Vec<CapturedRequest>,
+        secret: Option<Vec<u8>>,
+        response: HttpResponse,
+    }
+
+    impl RecordingContext {
+        fn with(capabilities: Vec<Capability>) -> Self {
+            Self {
+                capabilities,
+                logs: Vec::new(),
+                requests: Vec::new(),
+                secret: None,
+                response: HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"choices":[]}"#.to_vec(),
+                },
+            }
+        }
+
+        fn with_secret(mut self, secret: impl Into<Vec<u8>>) -> Self {
+            self.secret = Some(secret.into());
+            self
+        }
+
+        fn with_response(mut self, status: u16, body: &[u8]) -> Self {
+            self.response = HttpResponse {
+                status,
+                headers: Vec::new(),
+                body: body.to_vec(),
+            };
+            self
+        }
+    }
+
+    impl Context for RecordingContext {
+        fn capabilities(&self) -> &[Capability] {
+            &self.capabilities
+        }
+
+        fn log(&mut self, level: LogLevel, message: &str) -> Result<(), PluginError> {
+            self.require(&Capability::Log)?;
+            self.logs.push((level, message.to_string()));
+            Ok(())
+        }
+
+        fn kv_get(&mut self, _key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+            self.require(&Capability::Kv)?;
+            Ok(None)
+        }
+
+        fn kv_set(&mut self, _key: &str, _value: &[u8]) -> Result<(), PluginError> {
+            self.require(&Capability::Kv)
+        }
+
+        fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+            let host = request
+                .url
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split('/').next())
+                .unwrap_or(request.url);
+            self.require_http(host)?;
+            self.requests.push(CapturedRequest {
+                method: request.method,
+                url: request.url.to_string(),
+                headers: request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                body: request.body.to_vec(),
+            });
+            Ok(self.response.clone())
+        }
+
+        fn secret(&mut self, name: &str) -> Result<Secret, PluginError> {
+            self.require(&Capability::Secrets)?;
+            match &self.secret {
+                Some(bytes) => Ok(Secret::new(bytes.clone())),
+                None => Err(PluginError::Host {
+                    operation: "secret",
+                    message: format!("no secret named `{name}`"),
+                }),
+            }
+        }
+
+        fn spawn(&mut self, request: SpawnRequest<'_>) -> Result<SpawnResult, PluginError> {
+            Err(PluginError::ApprovalDenied {
+                action: request.program.to_string(),
+            })
+        }
+    }
+
+    /// A context granted everything the manifest asks for, with a test key.
+    fn granted_context() -> RecordingContext {
+        RecordingContext::with(vec![
+            Capability::Log,
+            Capability::Secrets,
+            Capability::Http(vec!["api.openai.com".to_string()]),
+        ])
+        .with_secret("sk-test-key")
+    }
+
+    fn plugin() -> ModelPlugin<RecordingContext> {
+        ModelPlugin::new(granted_context())
+    }
+
+    fn input() -> &'static [u8] {
+        br#"{"messages":[{"role":"user","content":"hi"}]}"#
+    }
+
+    #[test]
+    fn a_200_response_with_content_is_passed_through() {
+        let mut plugin = ModelPlugin::new(granted_context().with_response(
+            200,
+            br#"{"choices":[{"message":{"role":"assistant","content":"Hello!"}}]}"#,
+        ));
+        let output = plugin.call("model.chat", input()).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], json!("Hello!"));
+        assert_eq!(value["tool_calls"], Value::Null);
+    }
+
+    #[test]
+    fn a_200_response_with_tool_calls_is_parsed() {
+        let body = br#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"call_1","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}}]}}]}"#;
+        let mut plugin = ModelPlugin::new(granted_context().with_response(200, body));
+        let output = plugin.call("model.chat", input()).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], Value::Null);
+        assert_eq!(value["tool_calls"][0]["id"], json!("call_1"));
+        assert_eq!(
+            value["tool_calls"][0]["function"]["name"],
+            json!("get_weather")
+        );
+        assert_eq!(
+            value["tool_calls"][0]["function"]["arguments"],
+            json!(r#"{"city":"Paris"}"#)
+        );
+    }
+
+    #[test]
+    fn a_200_response_with_usage_is_passed_through() {
+        let body = r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}"#;
+        let mut plugin = ModelPlugin::new(granted_context().with_response(200, body.as_bytes()));
+        let output = plugin.call("model.chat", input()).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["usage"]["total_tokens"], json!(8));
+    }
+
+    #[test]
+    fn a_401_surfaces_the_status_and_body() {
+        let mut plugin = ModelPlugin::new(
+            granted_context().with_response(401, br#"{"error":{"message":"invalid api key"}}"#),
+        );
+        let error = plugin.call("model.chat", input()).unwrap_err();
+        assert!(matches!(
+            &error,
+            PluginError::Host {
+                operation: "http",
+                ..
+            }
+        ));
+        assert!(error.to_string().contains("401"), "{error}");
+        assert!(error.to_string().contains("invalid api key"), "{error}");
+    }
+
+    #[test]
+    fn malformed_input_is_invalid_input() {
+        let error = plugin().call("model.chat", b"not json").unwrap_err();
+        assert!(matches!(
+            error,
+            PluginError::InvalidInput { ref tool, .. } if tool == "model.chat"
+        ));
+    }
+
+    #[test]
+    fn a_request_without_messages_is_invalid_input() {
+        let error = plugin()
+            .call("model.chat", br#"{"model":"gpt-4o"}"#)
+            .unwrap_err();
+        assert!(matches!(error, PluginError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn the_request_is_built_against_the_chat_completions_endpoint() {
+        let mut plugin = plugin();
+        plugin.call("model.chat", input()).unwrap();
+        assert_eq!(plugin.context.requests.len(), 1);
+        let request = &plugin.context.requests[0];
+        assert_eq!(request.method, HttpMethod::Post);
+        assert_eq!(request.url, "https://api.openai.com/v1/chat/completions");
+        let authorization = &request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Authorization")
+            .expect("an Authorization header")
+            .1;
+        assert!(authorization.starts_with("Bearer "), "{authorization}");
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Content-Type" && value == "application/json")
+        );
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], json!("gpt-4o-mini"));
+        assert_eq!(body["messages"][0]["role"], json!("user"));
+        assert_eq!(body["messages"][0]["content"], json!("hi"));
+    }
+
+    #[test]
+    fn a_missing_secret_surfaces_the_error() {
+        let mut plugin = ModelPlugin::new(RecordingContext::with(vec![
+            Capability::Log,
+            Capability::Secrets,
+            Capability::Http(vec!["api.openai.com".to_string()]),
+        ]));
+        let error = plugin.call("model.chat", input()).unwrap_err();
+        assert!(
+            matches!(
+                &error,
+                PluginError::Host {
+                    operation: "secret",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains(API_KEY_SECRET),
+            "the missing secret is named: {error}"
+        );
+        assert!(plugin.context.requests.is_empty());
+    }
+
+    #[test]
+    fn logging_without_the_log_capability_is_refused() {
+        let mut plugin = ModelPlugin::new(
+            RecordingContext::with(vec![
+                Capability::Secrets,
+                Capability::Http(vec!["api.openai.com".to_string()]),
+            ])
+            .with_secret("sk-test-key"),
+        );
+        let error = plugin.call("model.chat", input()).unwrap_err();
+        assert_eq!(
+            error,
+            PluginError::PermissionDenied {
+                capability: "log".to_string()
+            }
+        );
+        assert!(plugin.context.logs.is_empty());
+    }
+
+    #[test]
+    fn an_unknown_tool_is_refused() {
+        let error = plugin().call("model.nope", b"{}").unwrap_err();
+        assert_eq!(
+            error,
+            PluginError::UnsupportedTool {
+                tool: "model.nope".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn the_tool_logs_one_info_line_on_success() {
+        let mut plugin = plugin();
+        plugin.call("model.chat", input()).unwrap();
+        assert_eq!(plugin.context.logs.len(), 1);
+        assert_eq!(plugin.context.logs[0].0, LogLevel::Info);
+    }
+
+    #[test]
+    fn the_manifest_declares_the_openai_model_identity() {
+        let manifest = ModelPlugin::<RecordingContext>::manifest();
+        assert_eq!(manifest.id.as_str(), "model-openai");
+        assert_eq!(manifest.name, "Model OpenAI");
+        assert_eq!(manifest.version.to_string(), "0.1.0");
+        assert!(
+            manifest.provides.is_empty(),
+            "a tool-only plugin provides nothing"
+        );
+        assert!(manifest.requires.is_empty());
+        assert_eq!(
+            manifest.capabilities,
+            [
+                Capability::Log,
+                Capability::Secrets,
+                Capability::Http(vec!["api.openai.com".to_string()]),
+            ]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+        );
+        assert!(manifest.signature.is_none());
+        assert!(manifest.host_min.is_none());
+    }
+
+    #[test]
+    fn the_tools_are_namespaced_and_schema_typed() {
+        let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
+        assert_eq!(names, ["model.chat"]);
+        let schema: Value = serde_json::from_str(TOOLS[0].input_schema.unwrap()).unwrap();
+        assert_eq!(schema["required"], json!(["messages"]));
+        assert_eq!(
+            schema["properties"]["messages"]["items"]["properties"]["role"]["enum"],
+            json!(["system", "user", "assistant", "tool"])
+        );
+    }
+
+    #[test]
+    fn plugin_toml_matches_the_manifest() {
+        #[derive(serde::Deserialize)]
+        struct PluginToml {
+            id: String,
+            name: String,
+            version: String,
+            capabilities: Vec<String>,
+        }
+
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.toml")).unwrap();
+        let file: PluginToml = toml::from_str(&text).unwrap();
+        let manifest: Manifest = ModelPlugin::<RecordingContext>::manifest();
+
+        assert_eq!(file.id, manifest.id.as_str());
+        assert_eq!(file.name, manifest.name);
+        assert_eq!(file.version, manifest.version.to_string());
+        // Both sides sorted: `plugin.toml` lists the capabilities in the
+        // order the spec writes them, the manifest in `Capability` order.
+        let mut from_file = file.capabilities;
+        from_file.sort();
+        let mut from_manifest: Vec<String> = manifest
+            .capabilities
+            .iter()
+            .map(|capability| capability.to_string())
+            .collect();
+        from_manifest.sort();
+        assert_eq!(from_file, from_manifest);
+    }
+}

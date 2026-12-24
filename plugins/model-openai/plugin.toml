@@ -1,0 +1,7 @@
+# What the host registers before it loads model_openai.wasm. The module
+# reports the same manifest through its `plugin_manifest` export, and
+# `plugin_toml_matches_the_manifest` keeps the two in sync.
+id = "model-openai"
+name = "Model OpenAI"
+version = "0.1.0"
+capabilities = ["log", "secrets", "http:api.openai.com"]

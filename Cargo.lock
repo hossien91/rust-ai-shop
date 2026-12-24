@@ -1342,6 +1342,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "model-openai"
+version = "0.1.0"
+dependencies = [
+ "extism-pdk",
+ "kernel",
+ "plugin-sdk",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "nu-ansi-term"
 version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,26 @@
+[package]
+name = "model-openai"
+description = "WASM plugin that forwards chat completion requests to the OpenAI API."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# A WASM plugin is a dynamic library; on wasm32-wasip1 this produces
+# `model_openai.wasm`.
+crate-type = ["cdylib"]
+
+[dependencies]
+kernel = { workspace = true }
+plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Only the wasm ABI uses the Extism PDK; the native build runs the plain logic.
+[target.'cfg(target_family = "wasm")'.dependencies]
+extism-pdk = "1.4.1"
+
+[dev-dependencies]
+toml = { workspace = true }
