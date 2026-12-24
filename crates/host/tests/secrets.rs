@@ -72,6 +72,7 @@ fn install_with_wires_the_configured_source_into_the_services() {
         data.path(),
         InstallOptions {
             secrets: Arc::new(memory),
+            ..Default::default()
         },
     )
     .unwrap();

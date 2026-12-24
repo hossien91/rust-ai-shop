@@ -92,6 +92,15 @@ impl SqliteKv {
             .map_err(|e| SidecarError::Sqlite(e.to_string()))?;
         Ok(value)
     }
+
+    /// Delete the key; deleting a missing key is `Ok(())`, at parity with
+    /// the JSONL store.
+    fn remove(&mut self, key: &str) -> Result<(), SidecarError> {
+        self.connection
+            .execute("DELETE FROM kv WHERE key = ?1", [key])
+            .map_err(|e| SidecarError::Sqlite(e.to_string()))?;
+        Ok(())
+    }
 }
 
 impl State {
@@ -141,6 +150,21 @@ impl State {
                         json!({ "id": id, "ok": true, "output": STANDARD.encode(&value) })
                     }
                     Ok(None) => json!({ "id": id, "ok": true, "output": "" }),
+                    Err(e) => reply_error(id, 5, &e.to_string(), Some("kv")),
+                }
+            }
+            "kv.del" => {
+                if !self.has("kv") {
+                    return reply_error(id, 2, "capability `kv` was not granted", Some("kv"));
+                }
+                let Ok(arguments) = serde_json::from_slice::<Value>(&decoded) else {
+                    return reply_error(id, 4, "input is not a JSON object", None);
+                };
+                let Some(key) = arguments.get("key").and_then(Value::as_str) else {
+                    return reply_error(id, 4, "input needs a string `key`", None);
+                };
+                match self.kv.remove(key) {
+                    Ok(()) => reply_ok(id),
                     Err(e) => reply_error(id, 5, &e.to_string(), Some("kv")),
                 }
             }

@@ -4,6 +4,11 @@
 //! a file, `storage-jsonl` keeps a key-value map in a JSON file and replaces it
 //! atomically. Both are registered in the same kernel as any external plugin,
 //! with a manifest, capabilities and the usual lifecycle.
+//!
+//! `storage-jsonl` is the *bootstrap* storage: it is registered only when
+//! `config.storage.backend = "jsonl"`. With `sqlite` the storage sidecar
+//! (discovered from the plugins directory, spawned at boot) owns the
+//! `storage` service instead, and [`Builtins::storage`] is `None`.
 
 use std::{
     collections::BTreeMap,
@@ -16,6 +21,7 @@ use std::{
 use kernel::{Capability, KernelError, Manifest, PluginId, Registry};
 use semver::{Version, VersionReq};
 
+use crate::config::StorageBackend;
 use crate::secrets::{Secrets, UnavailableSecrets};
 
 /// A structured log that appends one JSON object per line.
@@ -111,7 +117,11 @@ impl Storage {
 #[derive(Clone)]
 pub struct Builtins {
     pub log: Arc<Log>,
-    pub storage: Arc<Storage>,
+    /// The JSONL store when `storage.backend = "jsonl"` (the bootstrap
+    /// default). `None` when config selects `sqlite`: the storage sidecar
+    /// then provides the `storage` service instead, so the built-in file
+    /// is never opened.
+    pub storage: Option<Arc<Storage>>,
     /// Where secret values are read from; defaults to the fail-closed
     /// [`UnavailableSecrets`] source.
     pub secrets: Arc<dyn Secrets>,
@@ -131,17 +141,23 @@ impl std::fmt::Debug for Builtins {
 
 /// How [`install_with`] should wire the built-in services.
 ///
-/// Plain public fields on purpose: the host adds further options here (the
-/// storage backend lands next) without breaking existing construction.
+/// Plain public fields on purpose: the host adds further options here
+/// without breaking existing construction.
 pub struct InstallOptions {
     /// The secret source the builtins hand to [`crate::runtime::BuiltinsServices`].
     pub secrets: Arc<dyn Secrets>,
+    /// Which storage backend the bootstrap installs: [`StorageBackend::Jsonl`]
+    /// registers the built-in JSONL store as the `storage` provider;
+    /// [`StorageBackend::Sqlite`] leaves `storage` to the storage sidecar
+    /// (discovered from the plugins directory and spawned at boot).
+    pub storage: StorageBackend,
 }
 
 impl Default for InstallOptions {
     fn default() -> Self {
         Self {
             secrets: Arc::new(UnavailableSecrets),
+            storage: StorageBackend::Jsonl,
         }
     }
 }
@@ -171,7 +187,12 @@ pub fn install_with(
 ) -> std::io::Result<Builtins> {
     fs::create_dir_all(data_dir)?;
     let log = Arc::new(Log::new(data_dir.join("host.log.jsonl")));
-    let storage = Arc::new(Storage::open(data_dir.join("storage.json"))?);
+    // The JSONL store exists only for the jsonl backend; with `sqlite` the
+    // storage sidecar owns the `storage` service and no file is opened.
+    let storage = match options.storage {
+        StorageBackend::Jsonl => Some(Arc::new(Storage::open(data_dir.join("storage.json"))?)),
+        StorageBackend::Sqlite => None,
+    };
     let secrets = options.secrets;
 
     let kernel_error = |error: KernelError| std::io::Error::other(error.to_string());
@@ -201,43 +222,47 @@ pub fn install_with(
         registry.start(&log_plugin).map_err(kernel_error)?;
     }
 
-    let storage_plugin = id("storage-jsonl").map_err(kernel_error)?;
-    if registry.plugin(&storage_plugin).is_none() {
-        registry
-            .register(Manifest {
-                id: storage_plugin.clone(),
-                name: "JSON storage".into(),
-                version: Version::new(0, 1, 0),
-                provides: [("storage".to_owned(), version())].into(),
-                requires: [(
-                    "log".to_owned(),
-                    VersionReq::parse("^1").expect("static requirement"),
-                )]
-                .into(),
-                capabilities: [
-                    Capability::Kv,
+    // The built-in JSONL store is registered only when it owns `storage`;
+    // with the sqlite backend the storage sidecar provides the service.
+    if let Some(storage) = &storage {
+        let storage_plugin = id("storage-jsonl").map_err(kernel_error)?;
+        if registry.plugin(&storage_plugin).is_none() {
+            registry
+                .register(Manifest {
+                    id: storage_plugin.clone(),
+                    name: "JSON storage".into(),
+                    version: Version::new(0, 1, 0),
+                    provides: [("storage".to_owned(), version())].into(),
+                    requires: [(
+                        "log".to_owned(),
+                        VersionReq::parse("^1").expect("static requirement"),
+                    )]
+                    .into(),
+                    capabilities: [
+                        Capability::Kv,
+                        Capability::Fs(vec![data_dir.display().to_string()]),
+                    ]
+                    .into(),
+                    signature: None,
+                    host_min: None,
+                    sidecar: None,
+                })
+                .map_err(kernel_error)?;
+            registry
+                .grant(&storage_plugin, Capability::Kv)
+                .map_err(kernel_error)?;
+            registry
+                .grant(
+                    &storage_plugin,
                     Capability::Fs(vec![data_dir.display().to_string()]),
-                ]
-                .into(),
-                signature: None,
-                host_min: None,
-                sidecar: None,
-            })
-            .map_err(kernel_error)?;
-        registry
-            .grant(&storage_plugin, Capability::Kv)
-            .map_err(kernel_error)?;
-        registry
-            .grant(
-                &storage_plugin,
-                Capability::Fs(vec![data_dir.display().to_string()]),
-            )
-            .map_err(kernel_error)?;
-        registry.load(&storage_plugin).map_err(kernel_error)?;
-        registry
-            .provide(&storage_plugin, "storage", version(), storage.clone())
-            .map_err(kernel_error)?;
-        registry.start(&storage_plugin).map_err(kernel_error)?;
+                )
+                .map_err(kernel_error)?;
+            registry.load(&storage_plugin).map_err(kernel_error)?;
+            registry
+                .provide(&storage_plugin, "storage", version(), storage.clone())
+                .map_err(kernel_error)?;
+            registry.start(&storage_plugin).map_err(kernel_error)?;
+        }
     }
 
     Ok(Builtins {

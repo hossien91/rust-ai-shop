@@ -390,21 +390,34 @@ impl RuntimeServices for BuiltinsServices {
     }
 
     fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
-        Ok(self.builtins.storage.get(key).map(String::into_bytes))
+        let Some(storage) = &self.builtins.storage else {
+            return Err(PluginError::Host {
+                operation: "kv_get",
+                message: "kv needs the built-in JSONL store, but config selects storage \
+                          backend \"sqlite\", where kv is served by the storage sidecar"
+                    .to_owned(),
+            });
+        };
+        Ok(storage.get(key).map(String::into_bytes))
     }
 
     fn kv_set(&self, key: &str, value: &[u8]) -> Result<(), PluginError> {
+        let Some(storage) = &self.builtins.storage else {
+            return Err(PluginError::Host {
+                operation: "kv_set",
+                message: "kv needs the built-in JSONL store, but config selects storage \
+                          backend \"sqlite\", where kv is served by the storage sidecar"
+                    .to_owned(),
+            });
+        };
         let text = std::str::from_utf8(value).map_err(|error| PluginError::Host {
             operation: "kv_set",
-            message: format!("value for `{key}` is not valid UTF-8 for the JSON storage: {error}"),
+            message: format!("value for `{key}` is not valid UTF-8: {error}"),
         })?;
-        self.builtins
-            .storage
-            .set(key, text)
-            .map_err(|error| PluginError::Host {
-                operation: "kv_set",
-                message: error.to_string(),
-            })
+        storage.set(key, text).map_err(|error| PluginError::Host {
+            operation: "kv_set",
+            message: error.to_string(),
+        })
     }
 
     fn secret(&self, name: &str) -> Result<Secret, PluginError> {

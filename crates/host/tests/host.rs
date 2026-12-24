@@ -56,7 +56,10 @@ fn builtin_install_is_idempotent() {
 
     // The second call hands back handles on the same files.
     assert_eq!(second.log.path(), first.log.path());
-    assert_eq!(second.storage.path(), first.storage.path());
+    assert_eq!(
+        second.storage.as_deref().expect("jsonl backend").path(),
+        first.storage.as_deref().expect("jsonl backend").path()
+    );
 
     // Exactly one registration event per built-in: the second install did
     // not register anything again.
@@ -175,7 +178,15 @@ storage = "^1"
         .require("storage", &VersionReq::parse("^1").unwrap())
         .unwrap();
     storage.set("agent.ready", "yes").unwrap();
-    assert_eq!(builtins.storage.get("agent.ready").as_deref(), Some("yes"));
+    assert_eq!(
+        builtins
+            .storage
+            .as_deref()
+            .expect("jsonl backend")
+            .get("agent.ready")
+            .as_deref(),
+        Some("yes")
+    );
 }
 
 // 5. A plugin that is held up at start time fails, is recorded as Failed

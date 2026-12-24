@@ -37,11 +37,14 @@ rust-ai-shop/
 │   └── ARCHITECTURE-fa.md   معماری تفصیلی
 ├── crates/
 │   ├── kernel/              رجیستری خالص؛ بدون I/O و بدون وابستگی داخلی
+│   ├── plugin-sdk/          قرارداد پلاگین‌ها + trait `Secrets`
+│   ├── config/              پیکربندی typed (config.toml) مستقل از host
 │   └── host/                بوت، کشف مانیفست، پلاگین‌های درون‌ساز، CLI
 ├── plugins/
 │   ├── agent/plugin.toml
 │   ├── store-woo/plugin.toml
-│   └── hello-tool/         پلاگین نمونهٔ WASM (هدف wasm32-wasip1)
+│   ├── hello-tool/         پلاگین نمونهٔ WASM (هدف wasm32-wasip1)
+│   └── storage-sqlite/     ذخیره‌سازی SQLite به‌صورت sidecar (پلاگین فاز ۵)
 └── data/                    دادهٔ اجرا (host.log.jsonl، storage.json)
 ```
 
@@ -52,7 +55,7 @@ rust-ai-shop/
 sidecarهای فرآیند جدا (`crates/host/src/sidecar.rs`، فاز ۴) — همراه با نصب، امضای
 مانیفست و rollback در `host` پیاده شده‌اند. ساختارهای آیندهٔ نقشه راه
 (`host-android` برای JNI، `apps/android` برای پوستهٔ Kotlin/Compose،
-`apps/server` برای VPS، و پلاگین‌های `config`، `storage-sqlite`، `model-openai`،
+`apps/server` برای VPS، و پلاگین‌های `model-openai`،
 `mcp`، `zenproxy`، `aether`، `gateway-telegram` و ...) هنوز در این مخزن ساخته
 نشده‌اند.
 
@@ -154,7 +157,7 @@ started 1 plugin(s); data in <data-dir>
 این دو built-in هم مثل هر پلاگین دیگری با `Manifest` در همان `Registry` ثبت،
 grant، load، provide و start می‌شوند؛ مسیر ویژه‌ای ندارند.
 
-**فازهای ۱ تا ۴:**
+**فازهای ۱ تا ۵:**
 
 - **فاز ۱ — kernel نهایی:** نسخه‌بندی، حل وابستگی، capability، رویدادهای چرخهٔ
   عمر و تست معماری در CI.
@@ -169,6 +172,12 @@ grant، load، provide و start می‌شوند؛ مسیر ویژه‌ای ند�
   فرآیند جداگانه‌اند (node، aether، ...) با جدول `[sidecar]` در مانیفست
   امضاشده؛ پروتکل JSON line، health check، تایم‌اوت و kill، لاگ stderr و
   دستور `sidecar run` در CLI. پلاگین نمونه: باینری `sidecar-echo`.
+- **فاز ۵ — config، secrets و storage-sidecar:** کریت مستقل `crates/config`
+  (پیکربندی typed با `load_or_default` و فلگ `--config`، بدون بازبیلد host)،
+  trait `Secrets` در `plugin-sdk` (`Env`/`Memory`/`Unavailable`)، و
+  `plugins/storage-sqlite` که هنگام انتخاب `backend = "sqlite"` در
+  `config.toml` به‌صورت sidecar spawn می‌شود و سرویس `storage` را ارائه
+  می‌کند؛ `kv` هم از همان مسیر می‌گذرد و داده بین فرآیندها پایدار می‌ماند.
 
 ## پلاگین‌ها
 

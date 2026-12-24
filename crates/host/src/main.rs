@@ -6,19 +6,19 @@ use std::{
 };
 
 use host::{
-    HostError, MANIFEST_FILE, boot, builtin, config, diagnostics, discover, events_json, history,
-    installer, ops, register_all_with_state,
+    DiscoveredPlugin, HostError, MANIFEST_FILE, apply_storage_backend, boot, builtin, config,
+    diagnostics, discover, events_json, history, installer, ops, register_all_with_state,
     runtime::BuiltinsServices,
     secrets::{EnvSecrets, Secrets, UnavailableSecrets},
     services,
-    sidecar::SidecarRuntime,
+    sidecar::{SidecarRuntime, SidecarStorage},
     signing::{parse_verifying_key, verify_manifest},
     status_lines,
     trust::TrustStore,
 };
 use kernel::{Capability, Manifest, PluginId, Registry};
 use plugin_sdk::{Module, PluginInstance, RuntimeServices, Sandbox, SidecarModule};
-use semver::Version;
+use semver::{Version, VersionReq};
 
 const USAGE: &str = "\
 rust-ai-shop - registry-only kernel host
@@ -99,7 +99,73 @@ fn install_options(config: &config::Config) -> builtin::InstallOptions {
         config::SecretsSource::Env => Arc::new(EnvSecrets::with_default_prefix()),
         config::SecretsSource::Unavailable => Arc::new(UnavailableSecrets),
     };
-    builtin::InstallOptions { secrets }
+    builtin::InstallOptions {
+        secrets,
+        storage: config.storage.backend,
+    }
+}
+
+/// The storage the `kv` command talks to: the built-in JSONL store, or the
+/// storage sidecar spawned for this one command when config selects
+/// `sqlite`. Both expose the same `get`/`set`/`remove` surface.
+enum KvStore {
+    Jsonl(Arc<builtin::Storage>),
+    Sidecar(Arc<SidecarStorage>),
+}
+
+impl KvStore {
+    /// Resolve the active backend. The sidecar variant spawns the storage
+    /// provider discovered in the plugins directory; the kernel keeps its
+    /// proxy alive until the process exits.
+    fn open(
+        registry: &Registry,
+        discovered: &[DiscoveredPlugin],
+        builtins: &builtin::Builtins,
+        data: &Path,
+    ) -> Result<KvStore, Box<dyn std::error::Error>> {
+        if let Some(storage) = &builtins.storage {
+            return Ok(KvStore::Jsonl(storage.clone()));
+        }
+        let provider = discovered
+            .iter()
+            .find(|plugin| plugin.manifest.provides.contains_key("storage"))
+            .ok_or_else(|| {
+                "config selects storage backend `sqlite` but no plugin in the plugins \
+                      directory provides `storage`"
+                    .to_string()
+            })?;
+        let runtime = SidecarRuntime::new(data.join("sidecar"));
+        let services: Arc<dyn RuntimeServices> = Arc::new(BuiltinsServices::new(builtins.clone()));
+        // The proxy published by `spawn_registered` is what the registry
+        // (and this command) hold; the returned handle can be dropped.
+        let _ = runtime.spawn_registered(registry, provider, services)?;
+        let storage: Arc<SidecarStorage> = registry.require(
+            "storage",
+            &VersionReq::parse("^1").expect("static requirement"),
+        )?;
+        Ok(KvStore::Sidecar(storage))
+    }
+
+    fn get(&self, key: &str) -> Option<String> {
+        match self {
+            KvStore::Jsonl(storage) => storage.get(key),
+            KvStore::Sidecar(storage) => storage.get(key),
+        }
+    }
+
+    fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
+        match self {
+            KvStore::Jsonl(storage) => storage.set(key, value),
+            KvStore::Sidecar(storage) => storage.set(key, value),
+        }
+    }
+
+    fn remove(&self, key: &str) -> std::io::Result<()> {
+        match self {
+            KvStore::Jsonl(storage) => storage.remove(key),
+            KvStore::Sidecar(storage) => storage.remove(key),
+        }
+    }
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -283,6 +349,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let registry = Registry::new();
     let builtins = builtin::install_with(&registry, &data, install_options(&config))?;
     let discovered = discover(&plugins)?;
+    // The config decides which storage provider may exist: with `jsonl` a
+    // discovered plugin promising `storage` is skipped (the bootstrap owns
+    // it), with `sqlite` at least one such plugin must exist.
+    let discovered = apply_storage_backend(discovered, config.storage.backend, &plugins)?;
     let state = ops::PluginStateFile::load(&plugins)?;
     register_all_with_state(&registry, &discovered, &state)?;
 
@@ -304,35 +374,48 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         },
-        "kv" => match rest
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-            .as_slice()
-        {
-            ["get", key] => match builtins.storage.get(key) {
-                Some(value) => println!("{value}"),
-                None => {
-                    eprintln!("no value for `{key}`");
-                    std::process::exit(1);
+        "kv" => {
+            // The active storage: the built-in JSONL store, or — with the
+            // sqlite backend — the storage sidecar spawned for this command
+            // (the registry keeps its proxy alive until the host exits).
+            let store = KvStore::open(&registry, &discovered, &builtins, &data)?;
+            match rest
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                ["get", key] => match store.get(key) {
+                    Some(value) => println!("{value}"),
+                    None => {
+                        eprintln!("no value for `{key}`");
+                        std::process::exit(1);
+                    }
+                },
+                ["set", key, value] => {
+                    store.set(key, value)?;
+                    builtins.log.write("info", &format!("kv set {key}"))?;
+                    println!("{key} = {value}");
                 }
-            },
-            ["set", key, value] => {
-                builtins.storage.set(key, value)?;
-                builtins.log.write("info", &format!("kv set {key}"))?;
-                println!("{key} = {value}");
+                ["del", key] => {
+                    store.remove(key)?;
+                    builtins.log.write("info", &format!("kv del {key}"))?;
+                    println!("deleted {key}");
+                }
+                _ => {
+                    eprintln!("usage: kv get KEY | kv set KEY VALUE | kv del KEY");
+                    std::process::exit(2);
+                }
             }
-            ["del", key] => {
-                builtins.storage.remove(key)?;
-                builtins.log.write("info", &format!("kv del {key}"))?;
-                println!("deleted {key}");
-            }
-            _ => {
-                eprintln!("usage: kv get KEY | kv set KEY VALUE | kv del KEY");
-                std::process::exit(2);
-            }
-        },
+        }
         "status" | "events" => {
+            // Sidecar plugins are spawned before boot so their services
+            // exist when dependents start. The binding keeps the processes
+            // alive for the whole command; dropping it kills them.
+            let runtime = SidecarRuntime::new(data.join("sidecar"));
+            let sidecar_services: Arc<dyn RuntimeServices> =
+                Arc::new(BuiltinsServices::new(builtins.clone()));
+            let _sidecars = runtime.spawn_all(&registry, &discovered, sidecar_services);
             let started = boot(&registry)?;
             for line in status_lines(&registry) {
                 println!("{line}");

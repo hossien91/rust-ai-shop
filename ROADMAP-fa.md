@@ -4,9 +4,12 @@
 
 **اپ مرجع:** `leverpol9797/ai-shop-manager` (اندروید Kotlin/Compose، ۸ ماژول Gradle، موتور KMP Agent Runtime). این ریپو فقط برای خواندن و مقایسه است؛ بازنویسی اینجاست.
 
-**وضعیت:** فازهای ۰ تا ۴ انجام شده‌اند: scaffold و CI، `kernel` نهایی، `host` با
-نصب/امضا/rollback/doctor، runtime WASM (extism) و runtime sidecar با مانیفست
-امضاشده. بقیه نقشه در انتظار است.
+**وضعیت:** فازهای ۰ تا ۵ انجام شده‌اند: scaffold و CI، `kernel` نهایی، `host` با
+نصب/امضا/rollback/doctor، runtime WASM (extism)، runtime sidecar با مانیفست
+امضاشده، و فاز ۵ با `config`/`secrets`/`storage-sqlite`: پیکربندی typed با
+`--config`، trait `Secrets` در plugin-sdk، و انتخاب backend ذخیره‌سازی که
+`sqlite` را به‌صورت sidecar بالا می‌آورد و هنگام boot به سرویس `storage`
+تبدیل می‌کند. بقیه نقشه در انتظار است.
 
 ---
 
@@ -135,7 +138,7 @@ rust-ai-shop/
 | ۲ | `host`: loader، manifest (TOML)، نصب از پوشه/URL، enable/disable، rollback، لاگ | نصب/حذف یک پلاگین بدون بیلد host |
 | ۳ | ✅ `runtime-wasm` (extism) + host functionهای لاگ، kv، http محدود + پلاگین نمونه `hello` | پلاگین WASM اجرا و تست می‌شود |
 | ۴ | ✅ `runtime-native`: مدیریت sidecar با manifest امضاشده | یک sidecar آزمایشی نصب/اجرا/توقف |
-| ۵ | `config` + `storage-sqlite` + trait `Secrets` متصل به Keystore در پوسته | دادهٔ ماندگار و کلید امن |
+| ۵ | ✅ `config` + `storage-sqlite` + trait `Secrets` (اتصال Keystore در فاز ۶ با `host-android`) | دادهٔ ماندگار و کلید امن |
 | ۶ | `model-openai` + `agent` + `host-android` (JNI): پوسته یک نوبت واقعی اجرا می‌کند | روی شبیه‌ساز/دستگاه، پاسخ واقعی مدل |
 | ۷ | `tool-fs`، `tool-shell`، `tool-logs`، `tool-system` | هر ابزار یک پلاگین مستقل؛ نصب/حذف بدون بیلد |
 | ۸ | `mcp` | اتصال به یک سرور MCP و فراخوانی ابزار |

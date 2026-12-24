@@ -465,6 +465,16 @@ end-to-end اجرا و تست می‌شود.
 JSON line، جدول `[sidecar]` در مانیفست (بخشی از بایت‌های امضاشده)، health check،
 تایم‌اوت و kill فرآیند، لاگ stderr و دستور `sidecar run` در CLI.
 
-مرزهای بعدی (از نقشه راه): `config` و storage واقعی، Secrets از Keystore، مدل و
+فاز ۵: `config` (کریت مستقل `crates/config` با `load`/`load_or_default` و فلگ
+`--config` در CLI)، trait `Secrets` در `plugin-sdk` (با `Env`/`Memory`/`Unavailable`)
+و `plugins/storage-sqlite` (sidecar با ابزارهای `kv.set`/`kv.get`/`kv.del`). انتخاب
+backend ذخیره‌سازی از `config.toml` می‌آید: `jsonl` (پیش‌فرض) فروشگاه داخلی را
+ثبت می‌کند و پلاگینِ هم‌نامِ سرویسِ `storage` را skip می‌کند؛ `sqlite` فروشگاه
+داخلی را حذف کرده و پلاگین `[sidecar]` دارِ ارائه‌دهندهٔ `storage` را هنگام
+`status`/`events` spawn می‌کند (پروکسی `SidecarStorage` در registry) و `kv` هم
+از همان مسیر می‌گذرد. شکست هر مرحله پلاگین را Failed می‌کند تا وابستگان دلیل
+واضح ببینند.
+
+مرزهای بعدی (از نقشه راه): اتصال Secrets به Keystore با `host-android`، مدل و
 ایجنت و JNI، بقیهٔ ابزارها، MCP، ووکامرس واقعی، sidecarهای واقعی zenproxy و
 aether، تلگرام و سرور VPS.

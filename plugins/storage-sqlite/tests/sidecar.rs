@@ -102,10 +102,19 @@ fn storage_sidecar_round_trips_a_value() {
     assert_eq!(reply["ok"], true, "{reply}");
     assert_eq!(reply["output"].as_str().expect("output"), "");
 
-    let reply = send(&mut stdin, &mut lines, 6, "ping", json!({}));
+    // kv.del removes the key; deleting it twice is still ok.
+    let reply = call(&mut stdin, &mut lines, 6, "kv.del", r#"{"key":"shop"}"#);
+    assert_eq!(reply["ok"], true, "{reply}");
+    let reply = call(&mut stdin, &mut lines, 7, "kv.get", r#"{"key":"shop"}"#);
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["output"].as_str().expect("output"), "");
+    let reply = call(&mut stdin, &mut lines, 8, "kv.del", r#"{"key":"shop"}"#);
     assert_eq!(reply["ok"], true, "{reply}");
 
-    let reply = send(&mut stdin, &mut lines, 7, "stop", json!({}));
+    let reply = send(&mut stdin, &mut lines, 9, "ping", json!({}));
+    assert_eq!(reply["ok"], true, "{reply}");
+
+    let reply = send(&mut stdin, &mut lines, 10, "stop", json!({}));
     assert_eq!(reply["ok"], true, "{reply}");
 
     let status = child.wait().expect("wait for exit");

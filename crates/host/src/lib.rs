@@ -88,6 +88,8 @@ pub enum HostError {
     UpdateRejected { plugin: String, reason: String },
     #[error("plugin `{id}` is already installed at {path} (pass --overwrite to replace it)")]
     AlreadyInstalled { id: String, path: PathBuf },
+    #[error("config selects storage backend `sqlite` but no plugin in {path} provides `storage`")]
+    MissingStorageProvider { path: PathBuf },
     #[error("plugin `{0}` is not installed")]
     NotInstalled(String),
     #[error("no {file} in the archive root or its top-level directory ({path})")]
@@ -188,6 +190,49 @@ pub fn discover(root: &Path) -> Result<Vec<DiscoveredPlugin>, HostError> {
     }
     plugins.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
     Ok(plugins)
+}
+
+/// Which storage provider may exist, per `config.storage.backend`.
+///
+/// * `jsonl` — the bootstrap's built-in store owns `storage`, so a
+///   discovered plugin promising the same service is skipped with a note
+///   on stderr (registering it would fail with `ServiceAlreadyProvided`).
+/// * `sqlite` — the storage sidecar owns `storage`; at least one
+///   discovered plugin must promise it, otherwise the configuration
+///   cannot be honoured and this is [`HostError::MissingStorageProvider`].
+pub fn apply_storage_backend(
+    discovered: Vec<DiscoveredPlugin>,
+    backend: crate::config::StorageBackend,
+    plugins: &Path,
+) -> Result<Vec<DiscoveredPlugin>, HostError> {
+    match backend {
+        crate::config::StorageBackend::Jsonl => {
+            let mut kept = Vec::with_capacity(discovered.len());
+            for plugin in discovered {
+                if plugin.manifest.provides.contains_key("storage") {
+                    eprintln!(
+                        "note: `{}` provides `storage` but config selects storage backend \
+                         `jsonl` (the bootstrap provides it); skipped",
+                        plugin.manifest.id
+                    );
+                    continue;
+                }
+                kept.push(plugin);
+            }
+            Ok(kept)
+        }
+        crate::config::StorageBackend::Sqlite => {
+            if !discovered
+                .iter()
+                .any(|plugin| plugin.manifest.provides.contains_key("storage"))
+            {
+                return Err(HostError::MissingStorageProvider {
+                    path: plugins.to_path_buf(),
+                });
+            }
+            Ok(discovered)
+        }
+    }
 }
 
 /// Register every discovered plugin. Capabilities are not granted here: the

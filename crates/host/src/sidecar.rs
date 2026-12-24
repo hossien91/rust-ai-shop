@@ -52,7 +52,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver, RecvTimeoutError, Sender},
     },
     thread,
@@ -60,12 +60,14 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
-use kernel::{Capability, Manifest, Sidecar};
+use kernel::{Capability, Manifest, Registry, Sidecar};
 use plugin_sdk::{
     LogLevel, Module, PluginError, PluginInstance, PluginRuntime, RuntimeServices, Sandbox,
     SidecarModule, wasm::Status,
 };
 use serde_json::{Value, json};
+
+use crate::DiscoveredPlugin;
 
 /// Environment variable carrying the granted capabilities to the process.
 pub const ENV_CAPABILITIES: &str = "RUST_AI_SHOP_CAPABILITIES";
@@ -555,5 +557,267 @@ fn read_sidecar(
         if closed {
             break;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Boot-time spawning of discovered sidecar plugins
+// ---------------------------------------------------------------------------
+
+/// A `storage` service backed by a live sidecar process.
+///
+/// The proxy speaks the same JSON-line protocol as every sidecar (`kv.set`,
+/// `kv.get`, `kv.del` with base64 payloads) through the inner
+/// [`SidecarInstance`]. Reads are degraded to `None` on any failure —
+/// parity with the JSONL store's `get`, whose signature cannot carry an
+/// error either — while writes report it. The database path is the
+/// `storage.sqlite` file in the plugin directory, which is the sidecar's
+/// working directory.
+///
+/// The process lives exactly as long as the last handle: the registry keeps
+/// one for the whole command, and dropping it kills the sidecar.
+pub struct SidecarStorage {
+    instance: Mutex<SidecarInstance>,
+    path: PathBuf,
+}
+
+impl SidecarStorage {
+    fn new(instance: SidecarInstance, path: PathBuf) -> Self {
+        Self {
+            instance: Mutex::new(instance),
+            path,
+        }
+    }
+
+    /// The database file the sidecar writes to.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// `None` when the key is missing *or* the call fails: the signature
+    /// cannot carry an error, exactly like the JSONL store's `get`.
+    pub fn get(&self, key: &str) -> Option<String> {
+        let output = self.call("kv.get", json!({ "key": key })).ok()?;
+        if output.is_empty() {
+            None
+        } else {
+            String::from_utf8(output).ok()
+        }
+    }
+
+    /// Insert or update the value.
+    pub fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
+        self.call("kv.set", json!({ "key": key, "value": value }))
+            .map(|_| ())
+            .map_err(|error| std::io::Error::other(error.to_string()))
+    }
+
+    /// Delete the key; deleting a missing key is `Ok(())`, at parity with
+    /// the JSONL store.
+    pub fn remove(&self, key: &str) -> std::io::Result<()> {
+        self.call("kv.del", json!({ "key": key }))
+            .map(|_| ())
+            .map_err(|error| std::io::Error::other(error.to_string()))
+    }
+
+    /// One round-trip against the sidecar; a poisoned lock means a previous
+    /// call panicked mid-exchange, so the protocol state is unknown and the
+    /// operation is refused instead of guessed.
+    fn call(&self, tool: &str, input: Value) -> Result<Vec<u8>, PluginError> {
+        let mut instance = self.instance.lock().map_err(|_| PluginError::Host {
+            operation: "storage",
+            message: "the storage sidecar lock is poisoned".to_owned(),
+        })?;
+        let payload = serde_json::to_vec(&input).map_err(|error| PluginError::Host {
+            operation: "storage",
+            message: format!("encoding the request: {error}"),
+        })?;
+        instance.call(tool, &payload)
+    }
+}
+
+impl std::fmt::Debug for SidecarStorage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SidecarStorage")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What [`SidecarRuntime::spawn_registered`] leaves behind: exactly one of
+/// the two handles is `Some`. A service-publishing sidecar stays alive
+/// through the proxy the registry holds; a worker sidecar (no services)
+/// stays alive through the caller's `worker` handle.
+pub struct PublishedSidecar {
+    /// The live process when the sidecar publishes no service.
+    pub worker: Option<SidecarInstance>,
+    /// The storage proxy registered in the kernel.
+    pub storage: Option<Arc<SidecarStorage>>,
+}
+
+impl SidecarRuntime {
+    /// Spawn one *registered* sidecar plugin and walk it through the whole
+    /// lifecycle: protocol `load`/`start`/`ping`, kernel
+    /// `load`/`provide`/`start`.
+    ///
+    /// Capabilities: the sandbox carries what the manifest declares (the
+    /// install verified the manifest's signature), and the same set is
+    /// granted in the registry for bookkeeping, so `status` and `doctor`
+    /// see what the process actually got.
+    ///
+    /// Every failure marks the plugin failed in the kernel — dependents
+    /// then report a clear reason instead of hanging — and the process is
+    /// killed (the instance is dropped before returning).
+    pub fn spawn_registered(
+        &self,
+        registry: &Registry,
+        plugin: &DiscoveredPlugin,
+        services: Arc<dyn RuntimeServices>,
+    ) -> Result<PublishedSidecar, PluginError> {
+        let manifest = &plugin.manifest;
+        let id = &manifest.id;
+        let mark_failed = |reason: String| {
+            let _ = registry.fail(id, reason);
+        };
+
+        let Some(spec) = manifest.sidecar.clone() else {
+            let message = format!("plugin `{id}` has no [sidecar] table");
+            mark_failed(message.clone());
+            return Err(PluginError::Host {
+                operation: "sidecar:spawn",
+                message,
+            });
+        };
+
+        // Boot grants what the manifest declares: the operator installed
+        // this plugin and verified its signature, so the manifest *is* the
+        // capability decision until a per-plugin grant store lands.
+        let mut sandbox = Sandbox::new(plugin.directory.display().to_string());
+        for capability in &manifest.capabilities {
+            sandbox = sandbox.with_capability(capability.clone());
+        }
+        let module = Module::Sidecar(Box::new(SidecarModule {
+            manifest: manifest.clone(),
+            command: spec.command.clone(),
+            args: spec.args.clone(),
+            directory: plugin.directory.display().to_string(),
+        }));
+
+        let mut instance = match self.spawn(module, sandbox, services) {
+            Ok(instance) => instance,
+            Err(error) => {
+                mark_failed(error.to_string());
+                return Err(error);
+            }
+        };
+        for capability in &manifest.capabilities {
+            if let Err(error) = registry.grant(id, capability.clone()) {
+                let message = format!("granting `{capability}`: {error}");
+                mark_failed(message.clone());
+                return Err(PluginError::Host {
+                    operation: "sidecar:grant",
+                    message,
+                });
+            }
+        }
+
+        // Protocol load → kernel load → protocol start → ping, while the
+        // instance is still local, so a failure kills the process; the
+        // kernel transitions follow the protocol steps in order.
+        if let Err(error) = instance.load() {
+            mark_failed(error.to_string());
+            return Err(error);
+        }
+        if let Err(error) = registry.load(id) {
+            mark_failed(error.to_string());
+            return Err(PluginError::Host {
+                operation: "sidecar:load",
+                message: error.to_string(),
+            });
+        }
+        if let Err(error) = instance.start() {
+            mark_failed(error.to_string());
+            return Err(error);
+        }
+        if let Err(error) = instance.health() {
+            mark_failed(error.to_string());
+            return Err(error);
+        }
+
+        // Publish what the manifest promises. Only `storage` has a host
+        // proxy today; any other promised service cannot be published, and
+        // `registry.start` would refuse with `ServiceMissing` anyway.
+        let mut storage_proxy = None;
+        let mut worker = Some(instance);
+        for (service, version) in &manifest.provides {
+            if service != "storage" {
+                let message = format!(
+                    "sidecar `{id}` promises `{service}` but the host has no proxy for it yet"
+                );
+                mark_failed(message.clone());
+                return Err(PluginError::Host {
+                    operation: "sidecar:provide",
+                    message,
+                });
+            }
+            let path = plugin.directory.join("storage.sqlite");
+            let proxy = Arc::new(SidecarStorage::new(
+                worker.take().expect("one instance per sidecar"),
+                path,
+            ));
+            if let Err(error) = registry.provide(id, service, version.clone(), proxy.clone()) {
+                let message = format!("publishing `{service}`: {error}");
+                mark_failed(message.clone());
+                return Err(PluginError::Host {
+                    operation: "sidecar:provide",
+                    message,
+                });
+            }
+            storage_proxy = Some(proxy);
+        }
+
+        if let Err(error) = registry.start(id) {
+            mark_failed(error.to_string());
+            return Err(PluginError::Host {
+                operation: "sidecar:start",
+                message: error.to_string(),
+            });
+        }
+        Ok(PublishedSidecar {
+            worker,
+            storage: storage_proxy,
+        })
+    }
+
+    /// Spawn every enabled discovered plugin that has a `[sidecar]` table,
+    /// walking each through [`Self::spawn_registered`]. A failure is
+    /// reported on stderr and already marked failed in the kernel; the
+    /// returned handles keep the processes alive for the caller's scope
+    /// (dropping them kills the sidecars).
+    pub fn spawn_all(
+        &self,
+        registry: &Registry,
+        discovered: &[DiscoveredPlugin],
+        services: Arc<dyn RuntimeServices>,
+    ) -> Vec<PublishedSidecar> {
+        let mut published = Vec::new();
+        for plugin in discovered {
+            if plugin.manifest.sidecar.is_none() {
+                continue;
+            }
+            let Some(record) = registry.plugin(&plugin.manifest.id) else {
+                continue;
+            };
+            if !record.enabled {
+                continue;
+            }
+            match self.spawn_registered(registry, plugin, services.clone()) {
+                Ok(handle) => published.push(handle),
+                Err(error) => {
+                    eprintln!("sidecar `{}` failed to start: {error}", plugin.manifest.id)
+                }
+            }
+        }
+        published
     }
 }

@@ -79,6 +79,19 @@ impl State {
                 let value = self.kv.get(key).map(String::as_str).unwrap_or("");
                 json!({ "id": id, "ok": true, "output": STANDARD.encode(value) })
             }
+            "kv.del" => {
+                if !self.has("kv") {
+                    return reply_error(id, 2, "capability `kv` was not granted", Some("kv"));
+                }
+                let Ok(arguments) = serde_json::from_slice::<Value>(&decoded) else {
+                    return reply_error(id, 4, "input is not a JSON object", None);
+                };
+                let Some(key) = arguments.get("key").and_then(Value::as_str) else {
+                    return reply_error(id, 4, "input needs a string `key`", None);
+                };
+                self.kv.remove(key);
+                reply_ok(id)
+            }
             "log" => {
                 if !self.has("log") {
                     return reply_error(id, 2, "capability `log` was not granted", Some("log"));
