@@ -1911,4 +1911,219 @@ mod tests {
             Err(PluginError::Host { .. })
         ));
     }
+
+    fn agent_wasm_artifact() -> Option<PathBuf> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/agent/target/wasm32-wasip1/release/agent.wasm");
+        path.exists().then_some(path)
+    }
+
+    /// Services for the agent end-to-end test: an in-memory kv store, a
+    /// recorded stream of model requests and a canned two-reply
+    /// conversation (a `memory.set` tool call, then the final answer).
+    /// Everything else stays deny-by-default.
+    struct AgentE2eServices {
+        kv: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+        model_requests: std::sync::Mutex<Vec<serde_json::Value>>,
+        replies: std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>,
+    }
+
+    impl Default for AgentE2eServices {
+        fn default() -> Self {
+            let replies = vec![
+                serde_json::json!({
+                    "choices": [{"message": {
+                        "role": "assistant",
+                        "content": null,
+                        "tool_calls": [{
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                                "name": "memory.set",
+                                "arguments": "{\"key\":\"mood\",\"value\":\"sunny\"}",
+                            },
+                        }],
+                    }}],
+                }),
+                serde_json::json!({
+                    "choices": [{"message": {
+                        "role": "assistant",
+                        "content": "The mood is sunny.",
+                    }}],
+                }),
+            ];
+            Self {
+                kv: std::sync::Mutex::new(BTreeMap::new()),
+                model_requests: std::sync::Mutex::new(Vec::new()),
+                replies: std::sync::Mutex::new(replies.into()),
+            }
+        }
+    }
+
+    impl RuntimeServices for AgentE2eServices {
+        fn log(&self, _level: LogLevel, _message: &str) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+            Ok(self.kv.lock().expect("kv mutex").get(key).cloned())
+        }
+        fn kv_set(&self, key: &str, value: &[u8]) -> Result<(), PluginError> {
+            self.kv
+                .lock()
+                .expect("kv mutex")
+                .insert(key.to_string(), value.to_vec());
+            Ok(())
+        }
+        fn secret(&self, name: &str) -> Result<Secret, PluginError> {
+            Err(PluginError::Host {
+                operation: "secret",
+                message: format!("no secret named `{name}`"),
+            })
+        }
+        fn approve(&self, action: &str, _hash: &str) -> Result<(), PluginError> {
+            Err(PluginError::ApprovalDenied {
+                action: action.to_string(),
+            })
+        }
+        fn http(&self, _request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+            Err(PluginError::PermissionDenied {
+                capability: "http".to_string(),
+            })
+        }
+        fn call_service(
+            &self,
+            service: &str,
+            tool: &str,
+            input: &[u8],
+        ) -> Result<Vec<u8>, PluginError> {
+            if service != "model" || tool != "model.chat" {
+                return Err(PluginError::Host {
+                    operation: "call_service",
+                    message: format!("unexpected bridge call: {service}/{tool}"),
+                });
+            }
+            let request: serde_json::Value =
+                serde_json::from_slice(input).map_err(|error| PluginError::Host {
+                    operation: "call_service",
+                    message: format!("the model request is not JSON: {error}"),
+                })?;
+            self.model_requests
+                .lock()
+                .expect("model mutex")
+                .push(request);
+            let reply = self
+                .replies
+                .lock()
+                .expect("reply mutex")
+                .pop_front()
+                .expect("unexpected extra model call");
+            serde_json::to_vec(&reply).map_err(|error| PluginError::Host {
+                operation: "call_service",
+                message: format!("encoding the canned reply: {error}"),
+            })
+        }
+    }
+
+    #[test]
+    fn agent_end_to_end() {
+        let Some(path) = agent_wasm_artifact() else {
+            if std::env::var_os("CI").is_some() {
+                panic!("agent.wasm is missing in CI; build plugins/agent for wasm32-wasip1");
+            }
+            eprintln!("skipping agent test: build plugins/agent for wasm32-wasip1 first");
+            return;
+        };
+        let bytes = std::fs::read(path).expect("read agent.wasm");
+        let services = Arc::new(AgentE2eServices::default());
+        let sandbox = Sandbox::new("/tmp")
+            .with_capability(Capability::Log)
+            .with_capability(Capability::Kv)
+            .with_capability(Capability::Service("model".to_owned()))
+            .with_fuel(100_000_000);
+        let runtime = WasmRuntime;
+        let mut instance = runtime
+            .instantiate(
+                Module::Wasm(bytes),
+                sandbox,
+                services.clone() as Arc<dyn RuntimeServices>,
+            )
+            .expect("instantiate agent");
+
+        let manifest = instance.manifest().expect("manifest");
+        assert_eq!(manifest.id.as_str(), "agent");
+        assert_eq!(manifest.name, "Agent loop");
+
+        instance.load().expect("load");
+        instance.start().expect("start");
+
+        let output = instance
+            .call(
+                "agent.run",
+                br#"{"task":"remember the mood","session_id":"s1"}"#,
+            )
+            .expect("agent.run");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("agent output");
+        assert_eq!(value["answer"], "The mood is sunny.");
+        assert_eq!(value["stopped"], "done");
+        assert_eq!(value["steps"].as_array().expect("steps").len(), 1);
+        assert_eq!(value["session_id"], "s1");
+
+        // The guest really went through the ABI: the memory tool and the
+        // session both landed in the host kv store.
+        let kv = services.kv.lock().expect("kv mutex");
+        assert_eq!(
+            kv.get("agent:mem:s1:mood").map(Vec::as_slice),
+            Some(b"sunny".as_slice()),
+        );
+        assert!(
+            kv.contains_key("agent:session:s1"),
+            "the session is persisted"
+        );
+        drop(kv);
+
+        // Two model rounds: the first carries the tool definitions, the
+        // second answers the tool call with a `role: "tool"` message.
+        let requests = services.model_requests.lock().expect("model mutex");
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[0]
+                .get("tools")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|tools| !tools.is_empty()),
+            "the model is offered the tools: {}",
+            requests[0]
+        );
+        let messages = requests[1]["messages"]
+            .as_array()
+            .expect("second request messages");
+        let assistant = messages
+            .iter()
+            .find(|message| message["role"] == "assistant" && message["tool_calls"].is_array())
+            .expect("an assistant message with tool_calls");
+        let tool_message = messages
+            .iter()
+            .find(|message| message["role"] == "tool")
+            .expect("a tool result message");
+        assert_eq!(
+            tool_message["tool_call_id"],
+            assistant["tool_calls"][0]["id"]
+        );
+        assert!(tool_message["content"].is_string());
+        drop(requests);
+
+        // An unknown tool is refused without another model round.
+        let error = instance
+            .call("agent.nope", b"{}")
+            .expect_err("unknown tool must fail");
+        assert!(
+            matches!(error, PluginError::UnsupportedTool { ref tool } if tool == "agent.nope"),
+            "expected UnsupportedTool, got {error:?}"
+        );
+        assert_eq!(
+            services.model_requests.lock().expect("model mutex").len(),
+            2
+        );
+
+        instance.stop().expect("stop");
+    }
 }

@@ -1,0 +1,23 @@
+[package]
+name = "agent"
+description = "Agent loop plugin: turn loop, tool registry, session memory."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kernel = { workspace = true }
+plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm"] }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+extism-pdk = "1.4.1"
+
+[dev-dependencies]
+toml = { workspace = true }

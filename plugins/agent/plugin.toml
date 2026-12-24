@@ -1,9 +1,13 @@
-# Sample manifest-only plugin: shows a dependency on a service that the
-# host provides. Real agent behaviour ships as a plugin in a later phase.
+# The host registers this manifest before it loads agent.wasm. The module
+# reports the same manifest through its `plugin_manifest` export, and
+# `plugin_toml_matches_the_manifest` keeps the two in sync.
 id = "agent"
 name = "Agent loop"
 version = "0.1.0"
-capabilities = ["log", "kv", "http:api.openai.com"]
+capabilities = ["log", "kv", "service:model"]
 
+# The agent drives other plugins by role: `storage` for the session and
+# memory keys, `model` for the chat completions the turn loop repeats on.
 [requires]
 storage = "^1"
+model = "^1"

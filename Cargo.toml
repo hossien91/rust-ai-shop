@@ -6,6 +6,7 @@ members = [
     "crates/plugin-sdk",
     "plugins/hello-tool",
     "plugins/model-openai",
+    "plugins/agent",
     "plugins/storage-sqlite",
 ]
 
