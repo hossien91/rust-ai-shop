@@ -11,6 +11,7 @@ pub mod diagnostics;
 pub mod history;
 pub mod installer;
 pub mod ops;
+pub mod runtime;
 pub mod signing;
 pub mod tool_fs;
 pub mod trust;

@@ -16,7 +16,7 @@ ed25519-dalek = "3.0.0"
 extism = "1.42.0"
 flate2 = "1.1.11"
 kernel = { workspace = true }
-plugin-sdk = { path = "../plugin-sdk" }
+plugin-sdk = { path = "../plugin-sdk", features = ["wasm"] }
 rustls = { version = "0.23.49", default-features = false, features = ["ring"] }
 semver = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
@@ -30,3 +30,4 @@ zip = { version = "7.3.0", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+wat = "1.258.3"

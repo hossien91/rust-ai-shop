@@ -1,0 +1,1311 @@
+//! WASM plugin runtime backed by extism/wasmtime.
+//!
+//! This is the first implementation of [`PluginRuntime`] for [`Module::Wasm`].
+//! It builds the module with wasmtime through extism, always links the seven
+//! `host_*` imports from the plugin ABI ([`plugin_sdk::wasm`]) and exposes the
+//! five lifecycle exports as [`PluginInstance`] methods.
+//!
+//! Registration is unconditional on purpose: a guest that imports `host_log`
+//! without the `log` grant must fail with a typed
+//! [`PluginError::PermissionDenied`], not with a linker "unknown import"
+//! trap. Every host function therefore checks the sandbox grants first and
+//! only then calls [`RuntimeServices`].
+//!
+//! Sandbox mapping:
+//!
+//! - `fuel` → `PluginBuilder::with_fuel_limit`
+//! - `timeout` → extism manifest `timeout_ms` (epoch interruption)
+//! - `project_root` → extism manifest `allowed_paths`, read-only (`ro:`
+//!   prefix) mounted at `/project` for WASI guests
+//! - `http` grants → extism manifest `allowed_hosts` (defence in depth for
+//!   the PDK `http_request` function; our own `host_http` checks the same
+//!   grants and routes through [`RuntimeServices::http`])
+//!
+//! Host-function return conventions (see `plugin_sdk::wasm`):
+//!
+//! - `host_log` returns `0` on success, otherwise the positive
+//!   [`Status`](plugin_sdk::wasm::Status) code of the failure.
+//! - The other imports return `0`/`>= 0` on success (bytes written for the
+//!   `out` pair functions), otherwise `-Status`. When the guest buffer is
+//!   too small the pair is written as `(0, needed)` and `-needed` is
+//!   returned; a magnitude above 5 therefore means "needed capacity", not
+//!   a status code. On failure the guest error message is set with extism's
+//!   `error_set`, so the host reads the reason back from the call error.
+//!
+//! Guest `(ptr, len)` arguments must describe an extism allocation (which
+//! is what the PDK `Memory` values are): the host verifies the block length
+//! against the extism kernel before reading, instead of trusting raw
+//! offsets into linear memory.
+
+#[cfg(test)]
+use std::collections::BTreeMap;
+use std::{path::PathBuf, sync::Arc};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use extism::convert::MemoryHandle;
+use extism::{CurrentPlugin, Plugin, PluginBuilder, UserData, Val, ValType};
+use kernel::{Capability, Manifest};
+use plugin_sdk::{
+    HttpMethod, HttpRequest, HttpResponse, LogLevel, Module, PluginError, PluginInstance,
+    PluginRuntime, RuntimeServices, Sandbox, Secret, wasm::Status,
+};
+use sha2::{Digest, Sha256};
+
+use crate::builtin::Builtins;
+
+const HOST_NAMESPACE: &str = "extism:host/user";
+const PROJECT_GUEST_PATH: &str = "/project";
+
+/// WASM runtime backed by extism/wasmtime.
+pub struct WasmRuntime;
+
+impl PluginRuntime for WasmRuntime {
+    fn name(&self) -> &'static str {
+        "wasm"
+    }
+
+    fn supports(&self, module: &Module) -> bool {
+        matches!(module, Module::Wasm(_))
+    }
+
+    fn instantiate(
+        &self,
+        module: Module,
+        sandbox: Sandbox,
+        services: Arc<dyn RuntimeServices>,
+    ) -> Result<Box<dyn PluginInstance>, PluginError> {
+        let Module::Wasm(bytes) = module else {
+            return Err(PluginError::Host {
+                operation: "instantiate",
+                message: "WasmRuntime only supports Module::Wasm".to_string(),
+            });
+        };
+        let instance = WasmInstance::new(bytes, sandbox, services)?;
+        Ok(Box::new(instance))
+    }
+}
+
+/// A running WASM plugin behind the extism ABI.
+pub struct WasmInstance {
+    plugin: Plugin,
+    // Kept for diagnostics (fuel, limits); the executable limits were already
+    // copied into the extism builder/manifest at instantiation time.
+    #[allow(dead_code)]
+    sandbox: Sandbox,
+    #[allow(dead_code)]
+    services: Arc<dyn RuntimeServices>,
+    manifest: Option<Manifest>,
+}
+
+impl WasmInstance {
+    fn new(
+        bytes: Vec<u8>,
+        sandbox: Sandbox,
+        services: Arc<dyn RuntimeServices>,
+    ) -> Result<Self, PluginError> {
+        let mut extism_manifest =
+            extism::Manifest::new([extism::Wasm::from(bytes)]).disallow_all_hosts();
+        if let Some(timeout) = sandbox.timeout {
+            extism_manifest = extism_manifest.with_timeout(timeout);
+        }
+        if !sandbox.project_root.is_empty() {
+            extism_manifest = extism_manifest.with_allowed_path(
+                format!("ro:{}", sandbox.project_root),
+                PathBuf::from(PROJECT_GUEST_PATH),
+            );
+        }
+        let http_hosts: Vec<String> = sandbox
+            .capabilities
+            .iter()
+            .flat_map(|capability| match capability {
+                Capability::Http(hosts) => hosts.clone(),
+                _ => Vec::new(),
+            })
+            .collect();
+        if !http_hosts.is_empty() {
+            extism_manifest = extism_manifest.with_allowed_hosts(http_hosts.into_iter());
+        }
+
+        let mut builder = PluginBuilder::new(extism_manifest).with_wasi(true);
+        if let Some(fuel) = sandbox.fuel {
+            builder = builder.with_fuel_limit(fuel);
+        }
+
+        let capabilities = Arc::new(sandbox.capabilities.clone());
+
+        // host_log(level: i32, ptr: i32, len: i32) -> i32
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_log",
+                [ValType::I32, ValType::I32, ValType::I32],
+                [ValType::I32],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I32(host_log_impl(plugin, &services, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
+        // host_kv_get(key_ptr: i64, key_len: i64, out: i64, cap: i64) -> i64
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_kv_get",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_kv_get_impl(plugin, &services, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
+        // host_kv_set(key_ptr: i64, key_len: i64, val_ptr: i64, val_len: i64) -> i64
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_kv_set",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_kv_set_impl(plugin, &services, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
+        // host_http(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_http",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_http_impl(plugin, &services, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
+        // host_secret(name_ptr: i64, name_len: i64, out: i64, cap: i64) -> i64
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_secret",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_secret_impl(plugin, &services, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
+        // host_spawn(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_spawn",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_spawn_impl(plugin, &services, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
+        // host_require(cap_ptr: i64, cap_len: i64) -> i64
+        {
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_require",
+                [ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_require_impl(plugin, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
+        let plugin = builder.build().map_err(|error| PluginError::Host {
+            operation: "instantiate",
+            message: error.to_string(),
+        })?;
+
+        Ok(Self {
+            plugin,
+            sandbox,
+            services,
+            manifest: None,
+        })
+    }
+
+    /// Call one export and translate a non-zero guest exit code back into
+    /// the typed [`PluginError`] variant the guest reported.
+    fn invoke(
+        &mut self,
+        export: &'static str,
+        input: &str,
+        tool: Option<&str>,
+    ) -> Result<Vec<u8>, PluginError> {
+        if !self.plugin.function_exists(export) {
+            return Err(PluginError::Host {
+                operation: export,
+                message: format!("plugin does not export `{export}`"),
+            });
+        }
+        match self
+            .plugin
+            .call_get_error_code::<&str, Vec<u8>>(export, input)
+        {
+            Ok(output) => Ok(output),
+            Err((error, code)) => Err(status_error(export, tool, code, error.to_string())),
+        }
+    }
+}
+
+impl PluginInstance for WasmInstance {
+    fn manifest(&mut self) -> Result<Manifest, PluginError> {
+        if let Some(manifest) = &self.manifest {
+            return Ok(manifest.clone());
+        }
+        let bytes = self.invoke("plugin_manifest", "", None)?;
+        let text = String::from_utf8(bytes).map_err(|error| PluginError::Host {
+            operation: "plugin_manifest",
+            message: format!("manifest is not valid UTF-8: {error}"),
+        })?;
+        let manifest: Manifest =
+            serde_json::from_str(&text).map_err(|error| PluginError::Host {
+                operation: "plugin_manifest",
+                message: format!("invalid manifest JSON: {error}"),
+            })?;
+        self.manifest = Some(manifest.clone());
+        Ok(manifest)
+    }
+
+    fn load(&mut self) -> Result<(), PluginError> {
+        self.invoke("plugin_load", "", None)?;
+        Ok(())
+    }
+
+    fn start(&mut self) -> Result<(), PluginError> {
+        self.invoke("plugin_start", "", None)?;
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Result<(), PluginError> {
+        self.invoke("plugin_stop", "", None)?;
+        Ok(())
+    }
+
+    fn call(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        // The guest envelope carries the input as JSON when it parses as
+        // JSON (the common case: tool arguments are JSON), and as a string
+        // otherwise, so binary-ish input still reaches the guest intact as
+        // text instead of being mangled by a lossy conversion.
+        let input_value = if input.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice::<serde_json::Value>(input).unwrap_or_else(|_| {
+                serde_json::Value::String(String::from_utf8_lossy(input).into_owned())
+            })
+        };
+        let envelope = serde_json::json!({ "tool": tool, "input": input_value }).to_string();
+        self.invoke("plugin_call", &envelope, Some(tool))
+    }
+}
+
+/// [`RuntimeServices`] adapter over the host's built-in log/storage services.
+///
+/// `log`, `kv_get` and `kv_set` are served by the real builtins (JSONL log
+/// file and JSON storage file). Everything else is deny-by-default: no
+/// secret store, approver or HTTP client is wired into the builtins, so a
+/// plugin asking for them gets a typed refusal instead of silent success.
+/// A host that needs those capabilities supplies its own services.
+pub struct BuiltinsServices {
+    builtins: Builtins,
+}
+
+impl BuiltinsServices {
+    /// Wrap the installed builtins.
+    pub fn new(builtins: Builtins) -> Self {
+        Self { builtins }
+    }
+}
+
+impl RuntimeServices for BuiltinsServices {
+    fn log(&self, level: LogLevel, message: &str) -> Result<(), PluginError> {
+        self.builtins
+            .log
+            .write(level.as_str(), message)
+            .map_err(|error| PluginError::Host {
+                operation: "log",
+                message: error.to_string(),
+            })
+    }
+
+    fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+        Ok(self.builtins.storage.get(key).map(String::into_bytes))
+    }
+
+    fn kv_set(&self, key: &str, value: &[u8]) -> Result<(), PluginError> {
+        let text = std::str::from_utf8(value).map_err(|error| PluginError::Host {
+            operation: "kv_set",
+            message: format!("value for `{key}` is not valid UTF-8 for the JSON storage: {error}"),
+        })?;
+        self.builtins
+            .storage
+            .set(key, text)
+            .map_err(|error| PluginError::Host {
+                operation: "kv_set",
+                message: error.to_string(),
+            })
+    }
+
+    fn secret(&self, _name: &str) -> Result<Secret, PluginError> {
+        Err(PluginError::Host {
+            operation: "secret",
+            message: "secret store is not configured".to_string(),
+        })
+    }
+
+    fn approve(&self, action: &str, _arguments_hash: &str) -> Result<(), PluginError> {
+        Err(PluginError::ApprovalDenied {
+            action: action.to_string(),
+        })
+    }
+
+    fn http(&self, _request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+        Err(PluginError::Host {
+            operation: "http",
+            message: "http client is not configured".to_string(),
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guest → host functions
+// ---------------------------------------------------------------------------
+
+fn status_code(error: &PluginError) -> i32 {
+    let result: Result<Vec<u8>, PluginError> = Err(error.clone());
+    Status::from_result(&result) as i32
+}
+
+/// Turn a guest exit code + extism error message into a typed error.
+fn status_error(
+    operation: &'static str,
+    tool: Option<&str>,
+    code: i32,
+    message: String,
+) -> PluginError {
+    match code {
+        2 => PluginError::PermissionDenied {
+            capability: message,
+        },
+        3 => PluginError::UnsupportedTool {
+            tool: tool.unwrap_or_default().to_string(),
+        },
+        4 => PluginError::InvalidInput {
+            tool: tool.unwrap_or(operation).to_string(),
+            reason: message,
+        },
+        5 => PluginError::ApprovalDenied { action: message },
+        _ => PluginError::Host { operation, message },
+    }
+}
+
+fn granted(capabilities: &[Capability], needed: &Capability) -> bool {
+    capabilities
+        .iter()
+        .any(|held| plugin_sdk::allows(held, needed))
+}
+
+/// Set the guest-visible error message and return the positive status code.
+fn fail(plugin: &mut CurrentPlugin, code: i32, message: impl AsRef<str>) -> i32 {
+    let _ = plugin.set_error(message.as_ref());
+    code
+}
+
+/// Like [`fail`] for the negative-return imports: `-Status`.
+fn fail_neg(plugin: &mut CurrentPlugin, code: i32, message: impl AsRef<str>) -> i64 {
+    -(fail(plugin, code, message) as i64)
+}
+
+fn fail_plugin_error(plugin: &mut CurrentPlugin, error: &PluginError) -> i64 {
+    fail_neg(plugin, status_code(error), error.to_string())
+}
+
+fn val_i64(value: &Val) -> i64 {
+    value
+        .i64()
+        .or_else(|| value.i32().map(i64::from))
+        .unwrap_or(0)
+}
+
+fn val_i32(value: &Val) -> i32 {
+    value
+        .i32()
+        .or_else(|| value.i64().map(|v| v as i32))
+        .unwrap_or(0)
+}
+
+fn level_from_code(code: i32) -> Option<LogLevel> {
+    match code {
+        0 => Some(LogLevel::Trace),
+        1 => Some(LogLevel::Debug),
+        2 => Some(LogLevel::Info),
+        3 => Some(LogLevel::Warn),
+        4 => Some(LogLevel::Error),
+        _ => None,
+    }
+}
+
+/// Read a guest `(ptr, len)` buffer, verifying that it describes an extism
+/// allocation (the PDK `Memory` contract) so a rogue guest cannot make the
+/// host read arbitrary offsets of its own linear memory.
+fn read_guest_bytes(plugin: &mut CurrentPlugin, ptr: u64, len: u64) -> Result<Vec<u8>, String> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    if ptr == 0 {
+        return Err("null guest pointer with a non-zero length".to_string());
+    }
+    let block_len = plugin
+        .memory_length(ptr)
+        .map_err(|error| error.to_string())?;
+    if block_len == 0 {
+        return Err(format!("invalid guest memory pointer {ptr}"));
+    }
+    if len > block_len {
+        return Err(format!(
+            "guest buffer length {len} exceeds the allocation of {block_len} bytes at {ptr}"
+        ));
+    }
+    let handle = MemoryHandle {
+        offset: ptr,
+        length: len,
+    };
+    let bytes = plugin
+        .memory_bytes(handle)
+        .map_err(|error| error.to_string())?;
+    Ok(bytes.to_vec())
+}
+
+fn read_guest_text(plugin: &mut CurrentPlugin, ptr: u64, len: u64) -> Result<String, String> {
+    let bytes = read_guest_bytes(plugin, ptr, len)?;
+    String::from_utf8(bytes).map_err(|error| format!("guest text is not valid UTF-8: {error}"))
+}
+
+/// Write the 16-byte `(offset: u64 LE, length: u64 LE)` pair at `out_ptr`.
+fn write_out_pair(
+    plugin: &mut CurrentPlugin,
+    out_ptr: u64,
+    offset: u64,
+    length: u64,
+) -> Result<(), String> {
+    if out_ptr == 0 {
+        return Err("null guest out pointer".to_string());
+    }
+    let handle = MemoryHandle {
+        offset: out_ptr,
+        length: 16,
+    };
+    let mut pair = [0u8; 16];
+    pair[..8].copy_from_slice(&offset.to_le_bytes());
+    pair[8..].copy_from_slice(&length.to_le_bytes());
+    let bytes = plugin
+        .memory_bytes_mut(handle)
+        .map_err(|error| format!("invalid guest out pointer {out_ptr}: {error}"))?;
+    bytes.copy_from_slice(&pair);
+    Ok(())
+}
+
+/// Write `payload` into a fresh guest allocation and describe it through
+/// the out pair at `out_ptr`.
+///
+/// Returns the number of bytes written (`>= 0`). When `cap` is too small,
+/// writes `(0, needed)` and returns `-needed` so the guest can grow its
+/// buffer and retry; magnitudes above 5 are therefore capacities, not
+/// status codes.
+fn write_guest_result(
+    plugin: &mut CurrentPlugin,
+    out_ptr: u64,
+    cap: u64,
+    payload: &[u8],
+) -> Result<i64, String> {
+    let needed = payload.len() as u64;
+    if needed > cap {
+        write_out_pair(plugin, out_ptr, 0, needed)?;
+        return Ok(-(needed as i64));
+    }
+    if payload.is_empty() {
+        write_out_pair(plugin, out_ptr, 0, 0)?;
+        return Ok(0);
+    }
+    let handle = plugin
+        .memory_alloc(needed)
+        .map_err(|error| error.to_string())?;
+    plugin
+        .memory_bytes_mut(handle)
+        .map_err(|error| error.to_string())?
+        .copy_from_slice(payload);
+    write_out_pair(plugin, out_ptr, handle.offset(), needed)?;
+    Ok(needed as i64)
+}
+fn host_log_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i32 {
+    let level_code = val_i32(&args[0]);
+    let ptr = val_i64(&args[1]) as u64;
+    let len = val_i64(&args[2]) as u64;
+    if !granted(capabilities, &Capability::Log) {
+        return fail(
+            plugin,
+            Status::PermissionDenied as i32,
+            "capability `log` was not granted",
+        );
+    }
+    let Some(level) = level_from_code(level_code) else {
+        return fail(plugin, Status::InvalidInput as i32, "invalid log level");
+    };
+    let message = match read_guest_text(plugin, ptr, len) {
+        Ok(message) => message,
+        Err(error) => return fail(plugin, Status::Error as i32, error),
+    };
+    match services.log(level, &message) {
+        Ok(()) => Status::Ok as i32,
+        Err(error) => fail(plugin, status_code(&error), error.to_string()),
+    }
+}
+
+fn host_kv_get_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let key_ptr = val_i64(&args[0]) as u64;
+    let key_len = val_i64(&args[1]) as u64;
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    if !granted(capabilities, &Capability::Kv) {
+        return fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            "capability `kv` was not granted",
+        );
+    }
+    let key = match read_guest_text(plugin, key_ptr, key_len) {
+        Ok(key) => key,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    match services.kv_get(&key) {
+        Ok(Some(value)) => match write_guest_result(plugin, out_ptr, cap, &value) {
+            Ok(written) => written,
+            Err(error) => fail_neg(plugin, Status::Error as i32, error),
+        },
+        Ok(None) => match write_guest_result(plugin, out_ptr, cap, &[]) {
+            Ok(_) => 0,
+            Err(error) => fail_neg(plugin, Status::Error as i32, error),
+        },
+        Err(error) => fail_plugin_error(plugin, &error),
+    }
+}
+
+fn host_kv_set_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let key_ptr = val_i64(&args[0]) as u64;
+    let key_len = val_i64(&args[1]) as u64;
+    let val_ptr = val_i64(&args[2]) as u64;
+    let val_len = val_i64(&args[3]) as u64;
+    if !granted(capabilities, &Capability::Kv) {
+        return fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            "capability `kv` was not granted",
+        );
+    }
+    let key = match read_guest_text(plugin, key_ptr, key_len) {
+        Ok(key) => key,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    let value = match read_guest_bytes(plugin, val_ptr, val_len) {
+        Ok(value) => value,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    match services.kv_set(&key, &value) {
+        Ok(()) => 0,
+        Err(error) => fail_plugin_error(plugin, &error),
+    }
+}
+
+/// Host extracted from an absolute URL (`scheme://host[:port]/...`).
+fn url_host(url: &str) -> Option<String> {
+    let authority = url.split("://").nth(1)?;
+    let authority = authority
+        .split(['/', '?', '#'])
+        .next()
+        .filter(|authority| !authority.is_empty())?;
+    let host = authority
+        .rsplit('@')
+        .next()?
+        .split(':')
+        .next()
+        .filter(|host| !host.is_empty())?;
+    Some(host.to_ascii_lowercase())
+}
+
+fn http_method(text: &str) -> Option<HttpMethod> {
+    match text.to_ascii_uppercase().as_str() {
+        "GET" => Some(HttpMethod::Get),
+        "POST" => Some(HttpMethod::Post),
+        "PUT" => Some(HttpMethod::Put),
+        "PATCH" => Some(HttpMethod::Patch),
+        "DELETE" => Some(HttpMethod::Delete),
+        _ => None,
+    }
+}
+
+fn host_http_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let req_ptr = val_i64(&args[0]) as u64;
+    let req_len = val_i64(&args[1]) as u64;
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
+        Ok(bytes) => bytes,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                format!("expected a JSON http request: {error}"),
+            );
+        }
+    };
+    let Some(url) = request_json.get("url").and_then(serde_json::Value::as_str) else {
+        return fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            "http request needs a `url` string",
+        );
+    };
+    let url = url.to_string();
+    let method_text = request_json
+        .get("method")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("GET");
+    let Some(method) = http_method(method_text) else {
+        return fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            format!("unknown http method `{method_text}`"),
+        );
+    };
+    let mut headers_owned: Vec<(String, String)> = Vec::new();
+    if let Some(headers) = request_json.get("headers") {
+        let Some(object) = headers.as_object() else {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                "`headers` must be a JSON object",
+            );
+        };
+        for (name, value) in object {
+            let Some(value) = value.as_str() else {
+                return fail_neg(
+                    plugin,
+                    Status::InvalidInput as i32,
+                    format!("header `{name}` must be a string"),
+                );
+            };
+            headers_owned.push((name.clone(), value.to_string()));
+        }
+    }
+    // `body_base64` wins over the UTF-8 `body` when both are present.
+    let body: Vec<u8> = if let Some(encoded) = request_json
+        .get("body_base64")
+        .and_then(serde_json::Value::as_str)
+    {
+        match STANDARD.decode(encoded) {
+            Ok(body) => body,
+            Err(error) => {
+                return fail_neg(
+                    plugin,
+                    Status::InvalidInput as i32,
+                    format!("`body_base64` is not valid base64: {error}"),
+                );
+            }
+        }
+    } else {
+        request_json
+            .get("body")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .as_bytes()
+            .to_vec()
+    };
+    let Some(host) = url_host(&url) else {
+        return fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            format!("`url` is not an absolute URL: {url}"),
+        );
+    };
+    if !capabilities
+        .iter()
+        .any(|held| plugin_sdk::allows_http(held, &host))
+    {
+        return fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            format!("capability `http:{host}` was not granted"),
+        );
+    }
+    let header_refs: Vec<(&str, &str)> = headers_owned
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let request = HttpRequest {
+        method,
+        url: &url,
+        headers: &header_refs,
+        body: &body,
+    };
+    match services.http(request) {
+        Ok(response) => {
+            let headers: serde_json::Map<String, serde_json::Value> = response
+                .headers
+                .iter()
+                .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+                .collect();
+            let payload = serde_json::json!({
+                "status": response.status,
+                "headers": headers,
+                "body_base64": STANDARD.encode(&response.body),
+            })
+            .to_string();
+            match write_guest_result(plugin, out_ptr, cap, payload.as_bytes()) {
+                Ok(written) => written,
+                Err(error) => fail_neg(plugin, Status::Error as i32, error),
+            }
+        }
+        Err(error) => fail_plugin_error(plugin, &error),
+    }
+}
+
+fn host_secret_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let name_ptr = val_i64(&args[0]) as u64;
+    let name_len = val_i64(&args[1]) as u64;
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    if !granted(capabilities, &Capability::Secrets) {
+        return fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            "capability `secrets` was not granted",
+        );
+    }
+    let name = match read_guest_text(plugin, name_ptr, name_len) {
+        Ok(name) => name,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    match services.secret(&name) {
+        // The secret bytes go straight into guest memory; they are never
+        // logged or included in an error message on this path.
+        Ok(secret) => match write_guest_result(plugin, out_ptr, cap, secret.expose()) {
+            Ok(written) => written,
+            Err(error) => fail_neg(plugin, Status::Error as i32, error),
+        },
+        Err(error) => fail_plugin_error(plugin, &error),
+    }
+}
+
+fn host_spawn_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let req_ptr = val_i64(&args[0]) as u64;
+    let req_len = val_i64(&args[1]) as u64;
+    // The out pair is part of the ABI even though no spawn can succeed
+    // today (see below); keep the arguments so the signature stays stable.
+    let _out_ptr = val_i64(&args[2]) as u64;
+    let _cap = val_i64(&args[3]) as u64;
+    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
+        Ok(bytes) => bytes,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                format!("expected a JSON spawn request: {error}"),
+            );
+        }
+    };
+    let Some(program) = request_json
+        .get("program")
+        .and_then(serde_json::Value::as_str)
+    else {
+        return fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            "spawn request needs a `program` string",
+        );
+    };
+    let program = program.to_string();
+    let mut spawn_args: Vec<String> = Vec::new();
+    if let Some(args_value) = request_json.get("args") {
+        let Some(array) = args_value.as_array() else {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                "`args` must be an array of strings",
+            );
+        };
+        for arg in array {
+            let Some(arg) = arg.as_str() else {
+                return fail_neg(
+                    plugin,
+                    Status::InvalidInput as i32,
+                    "`args` must be an array of strings",
+                );
+            };
+            spawn_args.push(arg.to_string());
+        }
+    }
+    let cwd = request_json
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    if !granted(capabilities, &Capability::Process) {
+        return fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            "capability `process` was not granted",
+        );
+    }
+    // The approval is bound to a hash of the exact spawn request, the same
+    // rule the native `Context::spawn` uses.
+    let canonical = serde_json::json!({
+        "program": program,
+        "args": spawn_args,
+        "cwd": cwd,
+    })
+    .to_string();
+    let hash = Sha256::digest(canonical.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let mut action = format!("spawn {program}");
+    if !spawn_args.is_empty() {
+        action.push(' ');
+        action.push_str(&spawn_args.join(" "));
+    }
+    match services.approve(&action, &hash) {
+        Ok(()) => fail_neg(
+            plugin,
+            Status::Error as i32,
+            "process spawn was approved but no executor is configured",
+        ),
+        Err(error) => fail_plugin_error(plugin, &error),
+    }
+}
+
+fn host_require_impl(plugin: &mut CurrentPlugin, capabilities: &[Capability], args: &[Val]) -> i64 {
+    let cap_ptr = val_i64(&args[0]) as u64;
+    let cap_len = val_i64(&args[1]) as u64;
+    let text = match read_guest_text(plugin, cap_ptr, cap_len) {
+        Ok(text) => text,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    // `Capability` deserialises from its manifest string spelling, which is
+    // exactly what the guest sends.
+    let needed: Capability = match serde_json::from_value(serde_json::Value::String(text.clone())) {
+        Ok(capability) => capability,
+        Err(_) => {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                format!("invalid capability `{text}`"),
+            );
+        }
+    };
+    if granted(capabilities, &needed) {
+        0
+    } else {
+        fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            format!("capability `{needed}` was not granted"),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No-op services: everything denied except log/kv, which succeed
+    /// silently (the real recording double is below for the hello test).
+    struct NoopServices;
+
+    impl RuntimeServices for NoopServices {
+        fn log(&self, _level: LogLevel, _message: &str) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn kv_get(&self, _key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+            Ok(None)
+        }
+        fn kv_set(&self, _key: &str, _value: &[u8]) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn secret(&self, _name: &str) -> Result<Secret, PluginError> {
+            Err(PluginError::PermissionDenied {
+                capability: "secrets".to_string(),
+            })
+        }
+        fn approve(&self, action: &str, _hash: &str) -> Result<(), PluginError> {
+            Err(PluginError::ApprovalDenied {
+                action: action.to_string(),
+            })
+        }
+        fn http(&self, _request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+            Err(PluginError::PermissionDenied {
+                capability: "http".to_string(),
+            })
+        }
+    }
+
+    /// Services that record log lines and keep values in memory, so tests
+    /// can prove the guest really reached the host.
+    #[derive(Default)]
+    struct RecordingServices {
+        logs: std::sync::Mutex<Vec<(LogLevel, String)>>,
+        kv: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl RuntimeServices for RecordingServices {
+        fn log(&self, level: LogLevel, message: &str) -> Result<(), PluginError> {
+            self.logs
+                .lock()
+                .expect("log mutex")
+                .push((level, message.to_string()));
+            Ok(())
+        }
+        fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+            Ok(self.kv.lock().expect("kv mutex").get(key).cloned())
+        }
+        fn kv_set(&self, key: &str, value: &[u8]) -> Result<(), PluginError> {
+            self.kv
+                .lock()
+                .expect("kv mutex")
+                .insert(key.to_string(), value.to_vec());
+            Ok(())
+        }
+        fn secret(&self, _name: &str) -> Result<Secret, PluginError> {
+            Err(PluginError::PermissionDenied {
+                capability: "secrets".to_string(),
+            })
+        }
+        fn approve(&self, action: &str, _hash: &str) -> Result<(), PluginError> {
+            Err(PluginError::ApprovalDenied {
+                action: action.to_string(),
+            })
+        }
+        fn http(&self, _request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+            Err(PluginError::PermissionDenied {
+                capability: "http".to_string(),
+            })
+        }
+    }
+
+    /// Minimal guest: the five exports, each returning success.
+    fn minimal_wat() -> Vec<u8> {
+        wat::parse_str(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (func (export "plugin_manifest") (result i32) (i32.const 0))
+                (func (export "plugin_load") (result i32) (i32.const 0))
+                (func (export "plugin_start") (result i32) (i32.const 0))
+                (func (export "plugin_stop") (result i32) (i32.const 0))
+                (func (export "plugin_call") (result i32) (i32.const 0))
+            )
+            "#,
+        )
+        .expect("valid WAT")
+    }
+
+    /// Guest whose `plugin_call` logs through `host_log` and returns the
+    /// host status as its exit code.
+    fn log_wat() -> Vec<u8> {
+        wat::parse_str(
+            r#"
+            (module
+                (import "extism:host/user" "host_log"
+                    (func $host_log (param i32 i32 i32) (result i32)))
+                (memory (export "memory") 1)
+                (data (i32.const 100) "hi")
+                (func (export "plugin_manifest") (result i32) (i32.const 0))
+                (func (export "plugin_load") (result i32) (i32.const 0))
+                (func (export "plugin_start") (result i32) (i32.const 0))
+                (func (export "plugin_stop") (result i32) (i32.const 0))
+                (func (export "plugin_call") (result i32)
+                    (call $host_log (i32.const 2) (i32.const 100) (i32.const 2)))
+            )
+            "#,
+        )
+        .expect("valid WAT")
+    }
+
+    /// Guest whose `plugin_call` never returns.
+    fn loop_wat() -> Vec<u8> {
+        wat::parse_str(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (func (export "plugin_manifest") (result i32) (i32.const 0))
+                (func (export "plugin_load") (result i32) (i32.const 0))
+                (func (export "plugin_start") (result i32) (i32.const 0))
+                (func (export "plugin_stop") (result i32) (i32.const 0))
+                (func (export "plugin_call") (result i32)
+                    (loop (result i32) (br 0 (i32.const 0))))
+            )
+            "#,
+        )
+        .expect("valid WAT")
+    }
+
+    fn noop_services() -> Arc<dyn RuntimeServices> {
+        Arc::new(NoopServices)
+    }
+
+    #[test]
+    fn runtime_name_is_wasm() {
+        assert_eq!(WasmRuntime.name(), "wasm");
+    }
+
+    #[test]
+    fn runtime_supports_only_wasm_modules() {
+        let runtime = WasmRuntime;
+        assert!(runtime.supports(&Module::Wasm(vec![0, 97, 115, 109])));
+        assert!(!runtime.supports(&Module::Script {
+            path: "main.js".into(),
+            source: "export {};".into(),
+        }));
+    }
+
+    #[test]
+    fn instantiate_rejects_script_modules() {
+        let runtime = WasmRuntime;
+        let result = runtime.instantiate(
+            Module::Script {
+                path: "main.js".into(),
+                source: "export {};".into(),
+            },
+            Sandbox::new("/tmp"),
+            noop_services(),
+        );
+        assert!(matches!(result, Err(PluginError::Host { .. })));
+    }
+
+    #[test]
+    fn minimal_wat_lifecycle() {
+        let runtime = WasmRuntime;
+        let sandbox = Sandbox::new("/tmp")
+            .with_capability(Capability::Log)
+            .with_fuel(1_000_000);
+        let mut instance = runtime
+            .instantiate(Module::Wasm(minimal_wat()), sandbox, noop_services())
+            .expect("instantiate");
+        instance.load().expect("load");
+        instance.start().expect("start");
+        instance.stop().expect("stop");
+        instance.call("test", b"{}").expect("call");
+    }
+
+    #[test]
+    fn host_log_without_capability_is_denied() {
+        let runtime = WasmRuntime;
+        // No `log` grant: the import is linked, the guard refuses, and the
+        // exit code 2 comes back as a typed permission error.
+        let sandbox = Sandbox::new("/tmp").with_fuel(1_000_000);
+        let mut instance = runtime
+            .instantiate(Module::Wasm(log_wat()), sandbox, noop_services())
+            .expect("instantiate");
+        instance.load().expect("load");
+        let error = instance.call("test", b"{}").expect_err("call must fail");
+        assert!(
+            matches!(error, PluginError::PermissionDenied { .. }),
+            "expected PermissionDenied, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn fuel_limit_traps_an_infinite_loop() {
+        let runtime = WasmRuntime;
+        let sandbox = Sandbox::new("/tmp").with_fuel(1_000);
+        let mut instance = runtime
+            .instantiate(Module::Wasm(loop_wat()), sandbox, noop_services())
+            .expect("instantiate");
+        let error = instance.call("test", b"{}").expect_err("call must trap");
+        assert!(
+            error.to_string().to_ascii_lowercase().contains("fuel"),
+            "expected a fuel error, got {error:?}"
+        );
+    }
+
+    fn hello_artifact() -> Option<PathBuf> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/hello-tool/target/wasm32-wasip1/release/hello_tool.wasm");
+        path.exists().then_some(path)
+    }
+
+    #[test]
+    fn hello_tool_end_to_end() {
+        let Some(path) = hello_artifact() else {
+            eprintln!("skipping hello-tool test: build plugins/hello-tool for wasm32-wasip1 first");
+            return;
+        };
+        let bytes = std::fs::read(path).expect("read hello_tool.wasm");
+        let services = Arc::new(RecordingServices::default());
+        let sandbox = Sandbox::new("/tmp")
+            .with_capability(Capability::Log)
+            .with_fuel(10_000_000);
+        let runtime = WasmRuntime;
+        let mut instance = runtime
+            .instantiate(
+                Module::Wasm(bytes),
+                sandbox,
+                services.clone() as Arc<dyn RuntimeServices>,
+            )
+            .expect("instantiate hello-tool");
+
+        let manifest = instance.manifest().expect("manifest");
+        assert_eq!(manifest.id.as_str(), "hello");
+        assert!(manifest.capabilities.contains(&Capability::Log));
+
+        instance.load().expect("load");
+        instance.start().expect("start");
+
+        let output = instance
+            .call("hello.greet", br#"{"name":"Ada"}"#)
+            .expect("greet");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("greet output");
+        assert_eq!(value["message"], "hello, Ada");
+
+        let error = instance
+            .call("hello.greet", br#"{"name":"  "}"#)
+            .expect_err("empty name must fail");
+        assert!(
+            matches!(error, PluginError::InvalidInput { .. }),
+            "expected InvalidInput, got {error:?}"
+        );
+
+        let error = instance
+            .call("no.such.tool", b"{}")
+            .expect_err("unknown tool must fail");
+        assert!(
+            matches!(error, PluginError::UnsupportedTool { ref tool } if tool == "no.such.tool"),
+            "expected UnsupportedTool, got {error:?}"
+        );
+
+        instance.stop().expect("stop");
+    }
+
+    #[test]
+    fn builtins_services_serves_log_and_kv_and_denies_the_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = kernel::Registry::new();
+        let builtins = crate::builtin::install(&registry, dir.path()).expect("install builtins");
+        let services = BuiltinsServices::new(builtins);
+
+        services.log(LogLevel::Info, "hello").expect("log");
+        services.kv_set("k", b"v").expect("kv_set");
+        assert_eq!(services.kv_get("k").expect("kv_get").unwrap(), b"v");
+        assert!(services.kv_get("missing").expect("kv_get").is_none());
+
+        assert!(matches!(
+            services.secret("api_key"),
+            Err(PluginError::Host { .. })
+        ));
+        assert!(matches!(
+            services.approve("spawn ls", "00"),
+            Err(PluginError::ApprovalDenied { .. })
+        ));
+        assert!(matches!(
+            services.http(HttpRequest::get("https://example.com")),
+            Err(PluginError::Host { .. })
+        ));
+    }
+}
