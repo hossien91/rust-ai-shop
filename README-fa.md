@@ -37,11 +37,12 @@ rust-ai-shop/
 │   └── ARCHITECTURE-fa.md   معماری تفصیلی
 ├── crates/
 │   ├── kernel/              رجیستری خالص؛ بدون I/O و بدون وابستگی داخلی
-│   ├── plugin-sdk/          قرارداد پلاگین‌ها + trait `Secrets`
+│   ├── plugin-sdk/          قرارداد پلاگین‌ها + ABI و trait `Secrets`
 │   ├── config/              پیکربندی typed (config.toml) مستقل از host
 │   └── host/                بوت، کشف مانیفست، پلاگین‌های درون‌ساز، CLI
 ├── plugins/
-│   ├── agent/plugin.toml
+│   ├── agent/               حلقهٔ ایجنت: turn، registry ابزار، نشست (فاز ۶)
+│   ├── model-openai/        کلاینت مدل OpenAI به‌صورت WASM (فاز ۶)
 │   ├── store-woo/plugin.toml
 │   ├── hello-tool/         پلاگین نمونهٔ WASM (هدف wasm32-wasip1)
 │   └── storage-sqlite/     ذخیره‌سازی SQLite به‌صورت sidecar (پلاگین فاز ۵)
@@ -53,9 +54,11 @@ rust-ai-shop/
 
 دو runtime پلاگین — WASM روی extism (`crates/host/src/runtime.rs`، فاز ۳) و
 sidecarهای فرآیند جدا (`crates/host/src/sidecar.rs`، فاز ۴) — همراه با نصب، امضای
-مانیفست و rollback در `host` پیاده شده‌اند. ساختارهای آیندهٔ نقشه راه
+مانیفست و rollback در `host` پیاده شده‌اند. پلاگین‌های `model-openai` و `agent`
+(فاز ۶) هم ساخته شده‌اند و از طریق **پل سرویس** (`host_call_service`) به هم
+وصل می‌شوند. ساختارهای آیندهٔ نقشه راه
 (`host-android` برای JNI، `apps/android` برای پوستهٔ Kotlin/Compose،
-`apps/server` برای VPS، و پلاگین‌های `model-openai`،
+`apps/server` برای VPS، و پلاگین‌های
 `mcp`، `zenproxy`، `aether`، `gateway-telegram` و ...) هنوز در این مخزن ساخته
 نشده‌اند.
 
@@ -157,7 +160,7 @@ started 1 plugin(s); data in <data-dir>
 این دو built-in هم مثل هر پلاگین دیگری با `Manifest` در همان `Registry` ثبت،
 grant، load، provide و start می‌شوند؛ مسیر ویژه‌ای ندارند.
 
-**فازهای ۱ تا ۵:**
+**فازهای ۱ تا ۶:**
 
 - **فاز ۱ — kernel نهایی:** نسخه‌بندی، حل وابستگی، capability، رویدادهای چرخهٔ
   عمر و تست معماری در CI.
@@ -166,7 +169,7 @@ grant، load، provide و start می‌شوند؛ مسیر ویژه‌ای ند�
   `doctor` و ابزار `tool-fs` (خواندن آزاد داخل ریشهٔ پروژه، نوشتن فقط با
   capability `fs` و تأیید متصل به hash).
 - **فاز ۳ — `WasmRuntime`** روی extism/wasmtime (`crates/host/src/runtime.rs`):
-  هر ۷ host function، نگاشت fuel/timeout/allowed_hosts و پلاگین نمونهٔ
+  هر ۸ host function، نگاشت fuel/timeout/allowed_hosts و پلاگین نمونهٔ
   `hello-tool` که در CI end-to-end تست می‌شود.
 - **فاز ۴ — `SidecarRuntime`** (`crates/host/src/sidecar.rs`): پلاگین‌هایی که
   فرآیند جداگانه‌اند (node، aether، ...) با جدول `[sidecar]` در مانیفست
@@ -178,6 +181,14 @@ grant، load، provide و start می‌شوند؛ مسیر ویژه‌ای ند�
   `plugins/storage-sqlite` که هنگام انتخاب `backend = "sqlite"` در
   `config.toml` به‌صورت sidecar spawn می‌شود و سرویس `storage` را ارائه
   می‌کند؛ `kv` هم از همان مسیر می‌گذرد و داده بین فرآیندها پایدار می‌ماند.
+- **فاز ۶ — مدل، ایجنت و پل سرویس:** `model-openai` (کلاینت WASM که کلید را
+  از `host_secret` و درخواست را از `host_http` می‌گذراند و تایپ‌هایش
+  الگوبرداری از `async-openai` است)، **پل سرویس** با capability جدید
+  `service:<name>` و host function هشتم `host_call_service` که پلاگین‌ها را
+  به providerهای نصب‌شده وصل می‌کند (`model-openai` سرویس `model = 1.0.0` را
+  ارائه می‌دهد)، دستور جدید `call ID --tool NAME [--input JSON]` در CLI، و
+  پلاگین `agent` با حلقهٔ نوبت، registry ابزار (`memory.set`/`memory.get`) و
+  نشست پایدار در `kv`. اتصال `host-android` (JNI و Keystore) هنوز مانده است.
 
 ## پلاگین‌ها
 
@@ -196,13 +207,16 @@ store = "1.0.0"
 storage = "^1"
 ```
 
-`plugins/agent/plugin.toml` هم capabilityهای `log`، `kv` و `http:api.openai.com`
-را می‌خواهد و به `storage` نسخهٔ `^1` نیاز دارد. این دو فعلاً مانیفست نمونه‌اند؛
-رفتار واقعی ایجنت و ووکامرس در فازهای بعدی می‌آید.
+پلاگین `agent` (فاز ۶) capabilityهای `log`، `kv` و `service:model` را می‌خواهد
+و به `storage` و `model` نسخهٔ `^1` نیاز دارد؛ با دستور
+`rust-ai-shop call agent --tool agent.run --input '{"task":"..."}'` اجرا
+می‌شود. `model-openai` هم سرویس `model = 1.0.0` را ارائه می‌کند تا ایجنت از
+پل سرویس به آن برسد، نه به شناسهٔ پلاگین. نمونهٔ `store-woo` هنوز فقط
+مانیفست است؛ رفتار واقعی ووکامرس در فاز ۹ می‌آید.
 
 ## چه چیزی هنوز نیست
 
-- کلاینت مدل (`model-openai`) و حلقهٔ واقعی ایجنت (`agent`)؛
+- جریان تأیید (approval) در ایجنت؛
 - ابزارهای `tool-shell`، `tool-logs` و `tool-system` (`tool-fs` آماده است)؛
 - کلاینت MCP؛
 - کلاینت واقعی ووکامرس در `store-woo`؛

@@ -427,8 +427,8 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
 
 | پلاگین | نقش | capabilityها | provides |
 |---|---|---|---|
-| `agent` | حلقهٔ نوبت، registry ابزار، تأیید، نشست | `log`، `kv`، `http:api.openai.com` (فعلی: `plugins/agent/plugin.toml`) | سرویس اعلام‌نشده؛ ابزارها در registry خودش دیده می‌شوند |
-| `model-openai` | کلاینت مدل سازگار با OpenAI | `log`، `http` به دامنهٔ مدل، `secrets` | `model` (پیشنهادی؛ در کد تعریف نشده) |
+| `agent` | حلقهٔ نوبت، registry ابزار، تأیید، نشست | `log`، `kv`، `service:model` (فعلی: `plugins/agent/plugin.toml`) | نه؛ به `storage` و `model` نسخهٔ `^1` نیاز دارد و ابزارها در registry خودش دیده می‌شوند |
+| `model-openai` | کلاینت مدل سازگار با OpenAI | `log`، `http:api.openai.com`، `secrets` | `model = 1.0.0` (در کد تعریف شد؛ ایجنت از این مسیر به مدل می‌رسد) |
 | `tool-fs` | ابزار فایل محدود به workspace | `fs:workspace`، `log` | ابزار در registry ایجنت |
 | `tool-shell` | اجرای shell با تأیید | `process`، `log`، `fs` | ابزار در registry ایجنت |
 | `tool-logs` | خواندن لاگ ساختاریافته | `log`، `fs` محدود | ابزار در registry ایجنت |
@@ -440,7 +440,8 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
 | `gateway-telegram` | درگاه پیام‌رسان (نمونه) | `http:api.telegram.org`، `secrets`، `log` (پیشنهادی) | درگاه برای ایجنت (پیشنهادی) |
 
 همچنین در نقشه راه این پلاگین‌های سیستمی آمده‌اند: `runtime-wasm` (سندباکس
-extism، با host functionهای `log`، `kv` و `http` محدود)، `runtime-native`
+extism، با هشت host function: `log`، `kv_get`/`kv_set`، `http`، `secret`،
+`spawn`، `require` و `call_service`)، `runtime-native`
 (sidecarهای native)، `config` و `storage-sqlite`. این دو runtime امروز به‌صورت
 ماژول در `crates/host/src/runtime.rs` و `crates/host/src/sidecar.rs` پیاده
 شده‌اند؛ نقشه راه می‌گوید runtime هم می‌تواند به‌صورت پلاگین جایگزین شود؛ نام
@@ -457,7 +458,7 @@ extism، با host functionهای `log`، `kv` و `http` محدود)، `runtime-
 با کنترل sha256، `history`/`rollback`، امضای مانیفست (`verify`) و `doctor` هم
 آماده‌اند.
 
-فاز ۳: `WasmRuntime` در `crates/host/src/runtime.rs` پیاده شده است — هر ۷ host
+فاز ۳: `WasmRuntime` در `crates/host/src/runtime.rs` پیاده شده است — هر ۸ host
 function، نگاشت fuel/timeout/allowed_hosts و پلاگین نمونهٔ `hello-tool` که در CI
 end-to-end اجرا و تست می‌شود.
 
@@ -475,6 +476,17 @@ backend ذخیره‌سازی از `config.toml` می‌آید: `jsonl` (پیش�
 از همان مسیر می‌گذرد. شکست هر مرحله پلاگین را Failed می‌کند تا وابستگان دلیل
 واضح ببینند.
 
-مرزهای بعدی (از نقشه راه): اتصال Secrets به Keystore با `host-android`، مدل و
-ایجنت و JNI، بقیهٔ ابزارها، MCP، ووکامرس واقعی، sidecarهای واقعی zenproxy و
+فاز ۶ (بخش نرم‌افزاری): `model-openai` (کلاینت WASM که `model.chat` را از طریق
+`host_secret` و `host_http` اجرا می‌کند و سرویس `model = 1.0.0` را ارائه
+می‌دهد)، **پل سرویس** (capability جدید `service:<name>` + host function
+هشتم `host_call_service` + `ServiceBridge` در host که providerهای نصب‌شده را
+قبل از `boot` بالا می‌آورد؛ boot بدون منتشر شدن سرویس، پلاگین provider را
+`ServiceMissing` می‌کند)، دستور `call ID --tool NAME [--input JSON]`، و پلاگین
+`agent` (حلقهٔ نوبت: پیشنهاد registry ابزار به مدل، اجرای `tool_calls`،
+بازخورد `role: "tool"` و نشست پایدار در `kv` با کلید `agent:session:<id>`).
+هر خطا در slot خطا با پیام داخلی‌اش می‌نشیند تا پیشوند «host function» در
+لایه‌ها انباشته نشود.
+
+مرزهای بعدی (از نقشه راه): اتصال Secrets به Keystore با `host-android` (JNI)،
+بقیهٔ ابزارها، MCP، ووکامرس واقعی، sidecarهای واقعی zenproxy و
 aether، تلگرام و سرور VPS.

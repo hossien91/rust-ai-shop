@@ -9,7 +9,10 @@
 امضاشده، و فاز ۵ با `config`/`secrets`/`storage-sqlite`: پیکربندی typed با
 `--config`، trait `Secrets` در plugin-sdk، و انتخاب backend ذخیره‌سازی که
 `sqlite` را به‌صورت sidecar بالا می‌آورد و هنگام boot به سرویس `storage`
-تبدیل می‌کند. بقیه نقشه در انتظار است.
+تبدیل می‌کند. فاز ۶ هم دو بخش نرم‌افزاری‌اش تمام است: `model-openai` (کلاینت
+WASM)، **پل سرویس** (`host_call_service` + `Capability::Service`) با دستور
+`call`، و پلاگین `agent` (حلقهٔ نوبت، registry ابزار، نشست در kv)؛ فقط
+`host-android` (JNI و Keystore) مانده. بقیه نقشه در انتظار است.
 
 ---
 
@@ -68,7 +71,7 @@ impl Registry {
 | چارچوب اپ اندروید | Kotlin/Compose به‌عنوان پوسته؛ هسته Rust از طریق JNI | بازنویسی UI اندروید در Rust یعنی از دست دادن Compose و Keystore/Room |
 | مرز پلاگین | WASM با [extism](https://github.com/extism/extism) + host functionهای capability-based | سندباکس واقعی، پلاگین به هر زبان (Rust/JS/Go...) |
 | ایجنت | پلاگین `agent` (حلقهٔ نوبت، registry ابزار، تأیید، نشست) | قابل حذف/تعویض/آپدیت بدون بیلد |
-| کلاینت مدل | پلاگین `model-openai` با `reqwest`؛ [rig](https://github.com/0xPlaygrounds/rig) اختیاری | اپ فعلی همین پروتکل را می‌خواهد |
+| کلاینت مدل | پلاگین `model-openai` (WASM؛ transport از طریق `host_http`، تایپ‌ها الگوبرداری از `async-openai`، کلید از `host_secret`؛ [rig](https://github.com/0xPlaygrounds/rig) اختیاری) | بدون crate شبکه در خود پلاگین؛ همان capabilityهای `http`/`secrets` |
 | MCP | پلاگین `mcp` با [rust-sdk](https://github.com/modelcontextprotocol/rust-sdk) | رسمی |
 | **ووکامرس** | **پلاگین `store-woo` (WASM) که سرویس `store` و ابزارهای فروشگاه را فراهم می‌کند؛ کلیدها در Keystore، HTTP فقط به دامنهٔ فروشگاه** | **بدون بیلد قابل نصب/آپدیت است و اگر خاموش باشد اپ باز می‌شود** |
 | ذخیره‌سازی | پلاگین `storage-sqlite` (rusqlite) یا JSONL | قابل تعویض بدون دست‌زدن به هسته |
@@ -139,7 +142,7 @@ rust-ai-shop/
 | ۳ | ✅ `runtime-wasm` (extism) + host functionهای لاگ، kv، http محدود + پلاگین نمونه `hello` | پلاگین WASM اجرا و تست می‌شود |
 | ۴ | ✅ `runtime-native`: مدیریت sidecar با manifest امضاشده | یک sidecar آزمایشی نصب/اجرا/توقف |
 | ۵ | ✅ `config` + `storage-sqlite` + trait `Secrets` (اتصال Keystore در فاز ۶ با `host-android`) | دادهٔ ماندگار و کلید امن |
-| ۶ | `model-openai` + `agent` + `host-android` (JNI): پوسته یک نوبت واقعی اجرا می‌کند | روی شبیه‌ساز/دستگاه، پاسخ واقعی مدل |
+| ۶ | 🔶 `model-openai` + `agent` + پل سرویس و دستور `call` انجام شد؛ `host-android` (JNI) مانده: پوسته یک نوبت واقعی اجرا می‌کند | روی شبیه‌ساز/دستگاه، پاسخ واقعی مدل |
 | ۷ | `tool-fs`، `tool-shell`، `tool-logs`، `tool-system` | هر ابزار یک پلاگین مستقل؛ نصب/حذف بدون بیلد |
 | ۸ | `mcp` | اتصال به یک سرور MCP و فراخوانی ابزار |
 | ۹ | **`store-woo` به‌صورت پلاگین:** کلاینت REST `wc/v3`، ابزارهای محصول/سفارش/مشتری/کوپن/گزارش، اعتبارنامه از Keystore، تأیید برای نوشتن | با یک فروشگاه آزمایشی واقعی: لیست و جزئیات محصول و سفارش خوانده شود؛ تغییر وضعیت سفارش و ساخت محصول با تأیید انجام شود؛ حذف پلاگین اپ را خراب نکند |
