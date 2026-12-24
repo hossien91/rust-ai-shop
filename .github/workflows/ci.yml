@@ -23,10 +23,11 @@ jobs:
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Build hello-tool WASM plugin
+      - name: Build WASM plugins
         run: |
           rustup target add wasm32-wasip1
           (cd plugins/hello-tool && cargo build -p hello-tool --release --target wasm32-wasip1)
+          (cd plugins/model-openai && cargo build -p model-openai --release --target wasm32-wasip1)
       - name: Test
         run: cargo test --workspace
 

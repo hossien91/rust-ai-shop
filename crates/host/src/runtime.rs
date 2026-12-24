@@ -39,7 +39,7 @@
 
 #[cfg(test)]
 use std::collections::BTreeMap;
-use std::{path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc, sync::OnceLock, time::Duration};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use extism::convert::MemoryHandle;
@@ -50,11 +50,21 @@ use plugin_sdk::{
     PluginRuntime, RuntimeServices, Sandbox, Secret, wasm::Status,
 };
 use sha2::{Digest, Sha256};
+use ureq::RequestExt;
 
 use crate::builtin::Builtins;
 
 const HOST_NAMESPACE: &str = "extism:host/user";
 const PROJECT_GUEST_PATH: &str = "/project";
+/// Whole-request budget for one plugin HTTP call. LLM endpoints are slow:
+/// a large chat completion can legitimately take a minute.
+const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
+/// Connect budget, kept short so a dead endpoint fails fast instead of
+/// holding the plugin call for the whole global timeout.
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Largest response body a plugin HTTP call may pull in; beyond this the
+/// call is a typed error instead of unbounded memory growth.
+const MAX_HTTP_BODY: u64 = 8 * 1024 * 1024;
 
 /// WASM runtime backed by extism/wasmtime.
 pub struct WasmRuntime;
@@ -360,13 +370,14 @@ impl PluginInstance for WasmInstance {
     }
 }
 
-/// [`RuntimeServices`] adapter over the host's built-in log/storage services.
+/// [`RuntimeServices`] adapter over the host's built-in services.
 ///
-/// `log`, `kv_get` and `kv_set` are served by the real builtins (JSONL log
-/// file and JSON storage file). Everything else is deny-by-default: no
-/// secret store, approver or HTTP client is wired into the builtins, so a
-/// plugin asking for them gets a typed refusal instead of silent success.
-/// A host that needs those capabilities supplies its own services.
+/// `log`, `kv_get` and `kv_set` come from the builtins, `secret` from the
+/// configured secrets source, and `http` from a shared ureq client that only
+/// ever runs after `host_http` has already checked the plugin's `http:`
+/// grants (see [`http_agent`]). The approver stays deny-by-default: the
+/// builtins cannot approve anything, so a plugin asking for approval gets a
+/// typed refusal instead of silent success.
 pub struct BuiltinsServices {
     builtins: Builtins,
 }
@@ -440,12 +451,81 @@ impl RuntimeServices for BuiltinsServices {
         })
     }
 
-    fn http(&self, _request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
-        Err(PluginError::Host {
-            operation: "http",
-            message: "http client is not configured".to_string(),
+    fn http(&self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+        let builder = ureq::http::Request::builder()
+            .method(request.method.as_str())
+            .uri(request.url);
+        let builder = request
+            .headers
+            .iter()
+            .fold(builder, |builder, (name, value)| {
+                builder.header(*name, *value)
+            });
+        let http_request =
+            builder
+                .body(request.body.to_vec())
+                .map_err(|error| PluginError::Host {
+                    operation: "http",
+                    message: format!("request for {} could not be built: {error}", request.url),
+                })?;
+        let mut response = http_request
+            .with_agent(http_agent())
+            .run()
+            .map_err(|error| PluginError::Host {
+                operation: "http",
+                message: format!("request to {} failed: {error}", request.url),
+            })?;
+        let status = response.status().as_u16();
+        let headers = response
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_owned(),
+                    String::from_utf8_lossy(value.as_bytes()).into_owned(),
+                )
+            })
+            .collect();
+        let body = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_HTTP_BODY)
+            .read_to_vec()
+            .map_err(|error| PluginError::Host {
+                operation: "http",
+                message: format!("reading the response from {} failed: {error}", request.url),
+            })?;
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
         })
     }
+}
+
+/// The shared HTTP client behind [`RuntimeServices::http`].
+///
+/// One agent for the whole process, so an agent loop calling the model
+/// repeatedly reuses pooled TLS connections instead of handshaking every
+/// call. Timeouts and the "status codes are data, not errors" policy live
+/// here once instead of on every request: a plugin must see the body of a
+/// 401 or 429 to render it, which is exactly how OpenAI-style APIs report
+/// errors. Capability checking stays in `host_http_impl`, above this.
+fn http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        // Ring is the only provider this crate builds against; installing it
+        // as the process default is what ureq's rustls integration needs for
+        // HTTPS (same pattern as installer::download).
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        ureq::Agent::config_builder()
+            .timeout_global(Some(HTTP_TIMEOUT))
+            .timeout_connect(Some(HTTP_CONNECT_TIMEOUT))
+            .http_status_as_error(false)
+            .build()
+            .new_agent()
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1109,6 +1189,69 @@ mod tests {
         }
     }
 
+    /// Services for the model-openai end-to-end test: the secret store
+    /// holds a test key, `http` records the outgoing request and replays a
+    /// canned chat completion, and everything else stays deny-by-default.
+    #[derive(Default)]
+    struct ModelServices {
+        http_requests: std::sync::Mutex<Vec<CapturedHttp>>,
+    }
+
+    /// One recorded outgoing request: method, URL, headers, body.
+    struct CapturedHttp {
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl RuntimeServices for ModelServices {
+        fn log(&self, _level: LogLevel, _message: &str) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn kv_get(&self, _key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+            Ok(None)
+        }
+        fn kv_set(&self, _key: &str, _value: &[u8]) -> Result<(), PluginError> {
+            Ok(())
+        }
+        fn secret(&self, name: &str) -> Result<Secret, PluginError> {
+            if name == "openai_api_key" {
+                Ok(Secret::new(b"sk-test-e2e".to_vec()))
+            } else {
+                Err(PluginError::Host {
+                    operation: "secret",
+                    message: format!("no secret named `{name}`"),
+                })
+            }
+        }
+        fn approve(&self, action: &str, _hash: &str) -> Result<(), PluginError> {
+            Err(PluginError::ApprovalDenied {
+                action: action.to_string(),
+            })
+        }
+        fn http(&self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+            self.http_requests
+                .lock()
+                .expect("http mutex")
+                .push(CapturedHttp {
+                    method: request.method.as_str().to_owned(),
+                    url: request.url.to_owned(),
+                    headers: request
+                        .headers
+                        .iter()
+                        .map(|(name, value)| (name.to_string(), value.to_string()))
+                        .collect(),
+                    body: request.body.to_vec(),
+                });
+            Ok(HttpResponse {
+                status: 200,
+                headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+                body: br#"{"choices":[{"message":{"role":"assistant","content":"Hello from the e2e!"}}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}"#.to_vec(),
+            })
+        }
+    }
+
     /// Minimal guest: the five exports, each returning success.
     fn minimal_wat() -> Vec<u8> {
         wat::parse_str(
@@ -1308,6 +1451,93 @@ mod tests {
         instance.stop().expect("stop");
     }
 
+    fn model_openai_artifact() -> Option<PathBuf> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/model-openai/target/wasm32-wasip1/release/model_openai.wasm");
+        path.exists().then_some(path)
+    }
+
+    #[test]
+    fn model_openai_end_to_end() {
+        let Some(path) = model_openai_artifact() else {
+            if std::env::var_os("CI").is_some() {
+                panic!(
+                    "model_openai.wasm is missing in CI; build plugins/model-openai \
+                     for wasm32-wasip1"
+                );
+            }
+            eprintln!(
+                "skipping model-openai test: build plugins/model-openai \
+                 for wasm32-wasip1 first"
+            );
+            return;
+        };
+        let bytes = std::fs::read(path).expect("read model_openai.wasm");
+        let services = Arc::new(ModelServices::default());
+        let sandbox = Sandbox::new("/tmp")
+            .with_capability(Capability::Log)
+            .with_capability(Capability::Secrets)
+            .with_capability(Capability::Http(vec!["api.openai.com".to_string()]))
+            .with_fuel(100_000_000);
+        let runtime = WasmRuntime;
+        let mut instance = runtime
+            .instantiate(
+                Module::Wasm(bytes),
+                sandbox,
+                services.clone() as Arc<dyn RuntimeServices>,
+            )
+            .expect("instantiate model-openai");
+
+        let manifest = instance.manifest().expect("manifest");
+        assert_eq!(manifest.id.as_str(), "model-openai");
+        assert_eq!(manifest.name, "Model OpenAI");
+
+        instance.load().expect("load");
+        instance.start().expect("start");
+
+        let output = instance
+            .call(
+                "model.chat",
+                br#"{"messages":[{"role":"user","content":"hi"}]}"#,
+            )
+            .expect("chat");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("chat output");
+        assert_eq!(value["content"], "Hello from the e2e!");
+        assert_eq!(value["usage"]["total_tokens"], 8);
+
+        // The guest really went through the ABI: one POST to the chat
+        // completions endpoint, bearer token taken from the host secret,
+        // body defaulted to the small model.
+        let requests = services.http_requests.lock().expect("http mutex");
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.url, "https://api.openai.com/v1/chat/completions");
+        let authorization = request
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+            .map(|(_, value)| value.as_str())
+            .expect("an Authorization header");
+        assert_eq!(authorization, "Bearer sk-test-e2e");
+        let body: serde_json::Value = serde_json::from_slice(&request.body).expect("body json");
+        assert_eq!(body["model"], "gpt-4o-mini");
+        assert_eq!(body["messages"][0]["content"], "hi");
+        drop(requests);
+
+        // An unknown tool is refused without touching the network.
+        let error = instance
+            .call("model.nope", b"{}")
+            .expect_err("unknown tool must fail");
+        assert!(
+            matches!(error, PluginError::UnsupportedTool { ref tool } if tool == "model.nope"),
+            "expected UnsupportedTool, got {error:?}"
+        );
+        assert_eq!(services.http_requests.lock().expect("http mutex").len(), 1);
+
+        instance.stop().expect("stop");
+    }
+
     #[test]
     fn builtins_services_serves_log_and_kv_and_denies_the_rest() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1328,8 +1558,11 @@ mod tests {
             services.approve("spawn ls", "00"),
             Err(PluginError::ApprovalDenied { .. })
         ));
+        // `http` is wired now: an unsupported scheme fails locally as a
+        // typed error without opening a socket. The real transport is
+        // covered by tests/http_client.rs against a loopback listener.
         assert!(matches!(
-            services.http(HttpRequest::get("https://example.com")),
+            services.http(HttpRequest::get("ftp://example.com")),
             Err(PluginError::Host { .. })
         ));
     }
