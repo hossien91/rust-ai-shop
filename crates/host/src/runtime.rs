@@ -1234,6 +1234,11 @@ mod tests {
     #[test]
     fn hello_tool_end_to_end() {
         let Some(path) = hello_artifact() else {
+            if std::env::var_os("CI").is_some() {
+                panic!(
+                    "hello_tool.wasm is missing in CI; build plugins/hello-tool for wasm32-wasip1"
+                );
+            }
             eprintln!("skipping hello-tool test: build plugins/hello-tool for wasm32-wasip1 first");
             return;
         };
