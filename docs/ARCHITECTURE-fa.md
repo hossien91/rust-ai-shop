@@ -331,8 +331,8 @@ storage = "^1"
 
 - `discover`، `register_all`، `boot`، `status_lines`، `services` و `events_json`
   در `lib.rs`.
-- `builtin` در `builtin.rs`: دو پلاگین native درون‌ساز که تا آمدن runtime WASM
-  (فاز ۳) استفاده می‌شوند و **پیاده‌سازی واقعی‌اند، نه stub**:
+- `builtin` در `builtin.rs`: دو پلاگین native درون‌ساز که **پیاده‌سازی واقعی‌اند،
+  نه stub**:
 
 | پلاگین | نام | نسخه | provides | requires | capabilityهای گرفته‌شده | تایپ سرویس |
 |---|---|---|---|---|---|---|
@@ -415,9 +415,10 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
   فقط trait `Secrets` دیده می‌شود.
 - هر پلاگین مانیفست نسخه/هش/امضا دارد؛ به‌روزرسانی فقط با تطبیق امضا.
 
-وضعیت فعلی: در این مخزن هنوز WASM runtime، امضای مانیفست و پوستهٔ Keystore
-وجود ندارند؛ kernel فقط ساختار grantها و capabilityها را مدل می‌کند. هیچ کدی از
-پلاگین‌ها اجرا نمی‌شود و پلاگین‌های بیرونی فعلاً فقط مانیفست‌اند.
+وضعیت فعلی: WASM runtime (فاز ۳)، runtime sidecar (فاز ۴) و امضای ed25519 روی
+مانیفست در این مخزن پیاده شده‌اند؛ هنوز خبری از پوستهٔ Keystore نیست. اجرای کد
+پلاگین فقط از دو درِ runtime می‌گذرد (WASM یا فرآیند sidecar) و پلاگین‌های
+مانیفست‌محورِ `agent` و `store-woo` فعلاً بدون کد اجرا می‌شوند.
 
 ## ۱۲. نقشهٔ پلاگین‌های آینده
 
@@ -440,8 +441,10 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
 
 همچنین در نقشه راه این پلاگین‌های سیستمی آمده‌اند: `runtime-wasm` (سندباکس
 extism، با host functionهای `log`، `kv` و `http` محدود)، `runtime-native`
-(sidecarهای native)، `config` و `storage-sqlite`. نقشه راه می‌گوید runtime هم
-می‌تواند به‌صورت پلاگین جایگزین شود؛ نام سرویس آن هنوز در کد وجود ندارد.
+(sidecarهای native)، `config` و `storage-sqlite`. این دو runtime امروز به‌صورت
+ماژول در `crates/host/src/runtime.rs` و `crates/host/src/sidecar.rs` پیاده
+شده‌اند؛ نقشه راه می‌گوید runtime هم می‌تواند به‌صورت پلاگین جایگزین شود؛ نام
+سرویس آن هنوز در کد وجود ندارد.
 
 ## ۱۳. وضعیت فازها
 
@@ -450,8 +453,18 @@ extism، با host functionهای `log`، `kv` و `http` محدود)، `runtime-
 
 از فاز ۲، این مخزن enable/disable بدون حذف و آپدیت درجا را دارد: عملیات kernel
 با پرچم `enabled` و `replace_manifest` (بخش ۴)، و سمت دیسک آن در `host::ops`
-با `plugin.toml` + `plugins.lock` (بخش ۹.۱) و دستورهای CLI.
+با `plugin.toml` + `plugins.lock` (بخش ۹.۱) و دستورهای CLI. نصب از پوشه/فشرده/URL
+با کنترل sha256، `history`/`rollback`، امضای مانیفست (`verify`) و `doctor` هم
+آماده‌اند.
 
-مرزهای بعدی (از نقشه راه): نصب/حذف و rollback کامل در `host`، runtime WASM،
-runtime native، `config` و storage واقعی، Secrets از Keystore، مدل و ایجنت و
-JNI، ابزارها، MCP، ووکامرس واقعی، zenproxy، aether، تلگرام و سرور VPS.
+فاز ۳: `WasmRuntime` در `crates/host/src/runtime.rs` پیاده شده است — هر ۷ host
+function، نگاشت fuel/timeout/allowed_hosts و پلاگین نمونهٔ `hello-tool` که در CI
+end-to-end اجرا و تست می‌شود.
+
+فاز ۴: `SidecarRuntime` در `crates/host/src/sidecar.rs` پیاده شده است — پروتکل
+JSON line، جدول `[sidecar]` در مانیفست (بخشی از بایت‌های امضاشده)، health check،
+تایم‌اوت و kill فرآیند، لاگ stderr و دستور `sidecar run` در CLI.
+
+مرزهای بعدی (از نقشه راه): `config` و storage واقعی، Secrets از Keystore، مدل و
+ایجنت و JNI، بقیهٔ ابزارها، MCP، ووکامرس واقعی، sidecarهای واقعی zenproxy و
+aether، تلگرام و سرور VPS.

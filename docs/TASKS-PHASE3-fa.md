@@ -48,7 +48,7 @@
      - نگاشت `RuntimeServices` به host functionها: `host_log(level, ptr, len) -> i32`،
        `host_kv_get`، `host_kv_set`، `host_require(cap_ptr, cap_len) -> i32` (بدون گرنت = 2).
        هر host function با اشاره‌گر بد باید کد خطا برگرداند، نه panic.
-   - تست‌ها در `crates/host/tests/runtime.rs`:
+   - تست‌ها در `crates/host/src/runtime.rs` (inline، `mod tests`):
      - یک ماژول WASM کوچک با WAT (`wat` crate) که `plugin_manifest` و `plugin_call` را export کند.
      - تست: manifest درست پارس شود؛ call موفق؛ capability رد شود؛ حلقهٔ بی‌نهایت با fuel trap شود.
      - اگر WAT پیچیده شد، می‌توانی از artifact ساخته‌شدهٔ `plugins/hello-tool`

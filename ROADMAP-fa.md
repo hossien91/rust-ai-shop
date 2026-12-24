@@ -4,7 +4,9 @@
 
 **اپ مرجع:** `leverpol9797/ai-shop-manager` (اندروید Kotlin/Compose، ۸ ماژول Gradle، موتور KMP Agent Runtime). این ریپو فقط برای خواندن و مقایسه است؛ بازنویسی اینجاست.
 
-**وضعیت:** پیش‌نویس نقشه با تصمیم «هسته = فقط رجیستری» و «ووکامرس = پلاگین».
+**وضعیت:** فازهای ۰ تا ۴ انجام شده‌اند: scaffold و CI، `kernel` نهایی، `host` با
+نصب/امضا/rollback/doctor، runtime WASM (extism) و runtime sidecar با مانیفست
+امضاشده. بقیه نقشه در انتظار است.
 
 ---
 
@@ -84,6 +86,9 @@ rust-ai-shop/
   plugins/
     runtime-wasm/       # سندباکس WASM (extism) - پیاده‌سازی PluginRuntime
     runtime-native/     # مدیریت sidecarهای native (Node، aether)
+    # (این دو runtime فعلاً در crates/host/src/runtime.rs و
+    #  crates/host/src/sidecar.rs پیاده شده‌اند؛ plugins/runtime-* برای
+    #  جداکردن به‌صورت پلاگین، بعداً ساخته می‌شود)
     # همهٔ runtimeها قرارداد PluginRuntime را در plugin-sdk/src/runtime.rs پیاده می‌کنند
     # (Module، Sandbox، RuntimeServices، PluginInstance)؛ موتور جدید = پیاده‌سازی جدید، نه تغییر هسته
     config/             # خواندن تنظیمات
@@ -128,8 +133,8 @@ rust-ai-shop/
 | ۰ | Scaffold: workspace، `kernel` با رجیستری سرویس/پلاگین + تست‌های واحد، `host` که یک manifest داخلی را ثبت می‌کند، CI | CI سبز؛ `cargo test -p kernel` |
 | ۱ | `kernel` نهایی: نسخه‌بندی، حل وابستگی، capability، رویدادهای چرخهٔ عمر، تست معماری | هیچ وابستگی سنگین در kernel؛ تست حل تعارض نسخه |
 | ۲ | `host`: loader، manifest (TOML)، نصب از پوشه/URL، enable/disable، rollback، لاگ | نصب/حذف یک پلاگین بدون بیلد host |
-| ۳ | `runtime-wasm` (extism) + host functionهای لاگ، kv، http محدود + پلاگین نمونه `hello` | پلاگین WASM اجرا و تست می‌شود |
-| ۴ | `runtime-native`: مدیریت sidecar با manifest امضاشده | یک sidecar آزمایشی نصب/اجرا/توقف |
+| ۳ | ✅ `runtime-wasm` (extism) + host functionهای لاگ، kv، http محدود + پلاگین نمونه `hello` | پلاگین WASM اجرا و تست می‌شود |
+| ۴ | ✅ `runtime-native`: مدیریت sidecar با manifest امضاشده | یک sidecar آزمایشی نصب/اجرا/توقف |
 | ۵ | `config` + `storage-sqlite` + trait `Secrets` متصل به Keystore در پوسته | دادهٔ ماندگار و کلید امن |
 | ۶ | `model-openai` + `agent` + `host-android` (JNI): پوسته یک نوبت واقعی اجرا می‌کند | روی شبیه‌ساز/دستگاه، پاسخ واقعی مدل |
 | ۷ | `tool-fs`، `tool-shell`، `tool-logs`، `tool-system` | هر ابزار یک پلاگین مستقل؛ نصب/حذف بدون بیلد |

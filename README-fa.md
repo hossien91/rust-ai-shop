@@ -40,17 +40,21 @@ rust-ai-shop/
 │   └── host/                بوت، کشف مانیفست، پلاگین‌های درون‌ساز، CLI
 ├── plugins/
 │   ├── agent/plugin.toml
-│   └── store-woo/plugin.toml
+│   ├── store-woo/plugin.toml
+│   └── hello-tool/         پلاگین نمونهٔ WASM (هدف wasm32-wasip1)
 └── data/                    دادهٔ اجرا (host.log.jsonl، storage.json)
 ```
 
 `host` باینری `rust-ai-shop` را می‌سازد. `kernel` و `host` هر دو
 `#![forbid(unsafe_code)]` دارند.
 
-ساختارهای آیندهٔ نقشه راه (`host-android` برای JNI، `apps/android` برای پوستهٔ
-Kotlin/Compose، `apps/server` برای VPS، و پلاگین‌های `runtime-wasm`،
-`runtime-native`، `config`، `storage-sqlite`، `model-openai`، `mcp`، `zenproxy`،
-`aether`، `gateway-telegram` و ...) هنوز در این مخزن ساخته نشده‌اند.
+دو runtime پلاگین — WASM روی extism (`crates/host/src/runtime.rs`، فاز ۳) و
+sidecarهای فرآیند جدا (`crates/host/src/sidecar.rs`، فاز ۴) — همراه با نصب، امضای
+مانیفست و rollback در `host` پیاده شده‌اند. ساختارهای آیندهٔ نقشه راه
+(`host-android` برای JNI، `apps/android` برای پوستهٔ Kotlin/Compose،
+`apps/server` برای VPS، و پلاگین‌های `config`، `storage-sqlite`، `model-openai`،
+`mcp`، `zenproxy`، `aether`، `gateway-telegram` و ...) هنوز در این مخزن ساخته
+نشده‌اند.
 
 ## بیلد، تست و اجرا
 
@@ -92,6 +96,7 @@ cargo run -p host -- kv del shop.example.com
 | `kv get KEY` | مقدار یک کلید را چاپ می‌کند (اگر نباشد با خطا خارج می‌شود). |
 | `kv set KEY VALUE` | کلید را در `storage.json` می‌نویسد و یک خط در لاگ ثبت می‌کند. |
 | `kv del KEY` | کلید را حذف می‌کند و یک خط در لاگ ثبت می‌کند. |
+| `sidecar run ID` | مانیفست (امضاشدهٔ) یک پلاگین sidecar را راستی‌آزمایی می‌کند، فرآیند را بالا می‌آورد، سلامت آن را می‌سنجد، در صورت `--tool` یک ابزار را صدا می‌زند و سپس آن را متوقف می‌کند. |
 
 `status` برای هر پلاگین یک خط با شناسه، وضعیت، نسخه، `provides` و `requires`
 چاپ می‌کند و بعد سرویس‌های منتشرشده را. خروجی نمونه با همین مخزن:
@@ -111,7 +116,7 @@ started 1 plugin(s); data in <data-dir>
 ۹ است. `agent` هم فقط مانیفست است و شروع می‌شود چون وابستگی `storage` آن برآورده
 است.
 
-## آنچه اکنون پیاده شده است (فاز ۰)
+## آنچه اکنون پیاده شده است
 
 **در `kernel`:**
 
@@ -149,6 +154,22 @@ started 1 plugin(s); data in <data-dir>
 این دو built-in هم مثل هر پلاگین دیگری با `Manifest` در همان `Registry` ثبت،
 grant، load، provide و start می‌شوند؛ مسیر ویژه‌ای ندارند.
 
+**فازهای ۱ تا ۴:**
+
+- **فاز ۱ — kernel نهایی:** نسخه‌بندی، حل وابستگی، capability، رویدادهای چرخهٔ
+  عمر و تست معماری در CI.
+- **فاز ۲ — host کامل:** نصب از پوشه/فشرده/URL با کنترل sha256، enable/disable،
+  آپدیت درجا با backup، `history`/`rollback`، امضای ed25519 مانیفست (`verify`)،
+  `doctor` و ابزار `tool-fs` (خواندن آزاد داخل ریشهٔ پروژه، نوشتن فقط با
+  capability `fs` و تأیید متصل به hash).
+- **فاز ۳ — `WasmRuntime`** روی extism/wasmtime (`crates/host/src/runtime.rs`):
+  هر ۷ host function، نگاشت fuel/timeout/allowed_hosts و پلاگین نمونهٔ
+  `hello-tool` که در CI end-to-end تست می‌شود.
+- **فاز ۴ — `SidecarRuntime`** (`crates/host/src/sidecar.rs`): پلاگین‌هایی که
+  فرآیند جداگانه‌اند (node، aether، ...) با جدول `[sidecar]` در مانیفست
+  امضاشده؛ پروتکل JSON line، health check، تایم‌اوت و kill، لاگ stderr و
+  دستور `sidecar run` در CLI. پلاگین نمونه: باینری `sidecar-echo`.
+
 ## پلاگین‌ها
 
 هر پلاگین یک پوشه با فایل `plugin.toml` است. نمونهٔ فعلی:
@@ -172,17 +193,14 @@ storage = "^1"
 
 ## چه چیزی هنوز نیست
 
-- runtime پلاگین WASM (extism) و پلاگین‌های بیرونی؛
-- نصب از پوشه/URL، enable/disable، rollback و امضای مانیفست در `host`؛
-- پلاگین `config` و `storage-sqlite`؛
+- پلاگین‌های `config` و `storage-sqlite`؛
 - trait `Secrets` متصل به Keystore و پوستهٔ Kotlin؛
 - کلاینت مدل (`model-openai`) و حلقهٔ واقعی ایجنت (`agent`)؛
-- ابزارهای `tool-fs`، `tool-shell`، `tool-logs` و `tool-system`؛
+- ابزارهای `tool-shell`، `tool-logs` و `tool-system` (`tool-fs` آماده است)؛
 - کلاینت MCP؛
 - کلاینت واقعی ووکامرس در `store-woo`؛
-- `zenproxy`، `aether` و `gateway-telegram`؛
+- sidecarهای واقعی `zenproxy` و `aether` و `gateway-telegram`؛
 - `host-android` (JNI)، `apps/android` و `apps/server`؛
-- CI در مخزن (نقشه راه آن را به‌عنوان معیار پذیرش فاز ۰ می‌خواهد).
 
 ## بعد چه می‌آید
 
@@ -190,11 +208,11 @@ storage = "^1"
 
 | فاز | موضوع |
 |---|---|
-| ۰ | Scaffold: workspace، `kernel`، `host` که یک مانیفست داخلی را ثبت می‌کند، CI |
-| ۱ | تکمیل `kernel`: نسخه‌بندی، حل وابستگی، capability، رویدادها، تست معماری |
-| ۲ | `host`: loader، مانیفست TOML، نصب از پوشه/URL، enable/disable، rollback، لاگ |
-| ۳ | `runtime-wasm` (extism) + host functionهای لاگ/kv/http محدود + پلاگین نمونه |
-| ۴ | `runtime-native`: مدیریت sidecar با مانیفست امضاشده |
+| ۰ | ✅ Scaffold: workspace، `kernel`، `host` که یک مانیفست داخلی را ثبت می‌کند، CI |
+| ۱ | ✅ تکمیل `kernel`: نسخه‌بندی، حل وابستگی، capability، رویدادها، تست معماری |
+| ۲ | ✅ `host`: loader، مانیفست TOML، نصب از پوشه/URL، enable/disable، rollback، لاگ |
+| ۳ | ✅ `runtime-wasm` (extism) + host functionهای لاگ/kv/http محدود + پلاگین نمونه |
+| ۴ | ✅ `runtime-native`: مدیریت sidecar با مانیفست امضاشده |
 | ۵ | `config` + `storage-sqlite` + trait `Secrets` متصل به Keystore |
 | ۶ | `model-openai` + `agent` + `host-android` (JNI) |
 | ۷ | `tool-fs`، `tool-shell`، `tool-logs`، `tool-system` |
