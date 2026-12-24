@@ -14,7 +14,8 @@
 //!        ├─ runtime-wasm      extism/wasmtime
 //!        ├─ runtime-quickjs   rquickjs
 //!        ├─ runtime-deno      deno_core
-//!        └─ runtime-node      nodejs-mobile
+//!        └─ runtime-node      embedded Node (bundled binary; nodejs-mobile
+//!                             dropped — zenproxy is rewritten as WASM)
 //!             └─ Box<dyn PluginInstance>
 //!                  manifest / load / start / stop / call
 //! ```

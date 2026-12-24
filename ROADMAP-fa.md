@@ -54,7 +54,7 @@ impl Registry {
 | کلاینت LLM | [rust-genai](https://github.com/jeremychone/rust-genai) | ۹۸۱ | چند-پرووایدری؛ گزینهٔ جایگزین برای پلاگین مدل |
 | ایجنت Rust | [chidori](https://github.com/ThousandBirdsInc/chidori) | ۱٬۳۷۱ | durable/resumable؛ الگوی خوب برای پلاگین ایجنت |
 | ایجنت Rust | [mobius](https://github.com/citizenhicks/mobius) | ۷۰۱ | کوچک و embedded؛ نزدیک‌ترین فلسفه به درخواست ما |
-| Node کامل | [nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile) | ۸۹۹ | تنها راه بالغ برای اجرای مستقیم zenproxy (Node 18، ریلیز ۲۰۲۴) |
+| Node کامل | [nodejs-mobile](https://github.com/nodejs-mobile/nodejs-mobile) | ۸۹۹ | بررسی شد ولی **حذف شد** (تصمیم کاربر)؛ zenproxy به‌جای آن بازنویسی WASM می‌شود |
 | JS سبک | [deno](https://github.com/denoland/deno) | ۱۰۹٬۱۶۷ | Rust؛ برای اندروید باید خودمان بیلد کنیم؛ deno_core برای پلاگین JS |
 | JS سبک | [rquickjs](https://github.com/DelSkayn/rquickjs) | ۱٬۰۹۲ | اتصال Rust به QuickJS؛ سبک ولی بدون Node |
 | ووکامرس | [WooCommerce REST API](https://woocommerce.github.io/woocommerce-rest-api-docs/) | — | REST استاندارد `wp-json/wc/v3` با Basic Auth (consumer key/secret)؛ پلاگین ما فقط همین HTTP را می‌زند |
@@ -73,7 +73,7 @@ impl Registry {
 | **ووکامرس** | **پلاگین `store-woo` (WASM) که سرویس `store` و ابزارهای فروشگاه را فراهم می‌کند؛ کلیدها در Keystore، HTTP فقط به دامنهٔ فروشگاه** | **بدون بیلد قابل نصب/آپدیت است و اگر خاموش باشد اپ باز می‌شود** |
 | ذخیره‌سازی | پلاگین `storage-sqlite` (rusqlite) یا JSONL | قابل تعویض بدون دست‌زدن به هسته |
 | تنظیمات/کلیدها | Keystore اندروید از طریق پوسته Kotlin؛ در Rust فقط trait | کلید هرگز در Rust یا فایل‌های معمولی نماند |
-| اجرای zenproxy | پلاگین native: فرآیند Node از nodejs-mobile (arm64) | همان کد فعلی بدون بازنویسی |
+| اجرای zenproxy | **پلاگین WASM: بازنویسی پل OpenAI-compatible در Rust** (تصمیم کاربر: nodejs-mobile حذف شد) | بدون زمان‌اجرای Node روی اندروید؛ سندباکس واقعی؛ جایگزین‌ها: rquickjs (JS درون‌فرآیند) یا sidecar با باینری node بسته‌بندی‌شده (محدودیت exec اندروید باید راستی‌آزمایی شود) |
 | aether | پلاگین native با باینری‌های arm64 | بدون بیلد هسته |
 | UI | Kotlin/Compose (پوسته)؛ هیچ UI در Rust | Compose، فونت فارسی، RTL و Keystore |
 
@@ -88,7 +88,7 @@ rust-ai-shop/
     host-android/       # JNI (cdylib) برای پوستهٔ Kotlin
   plugins/
     runtime-wasm/       # سندباکس WASM (extism) - پیاده‌سازی PluginRuntime
-    runtime-native/     # مدیریت sidecarهای native (Node، aether)
+    runtime-native/     # مدیریت sidecarهای native (aether و غیره)
     # (این دو runtime فعلاً در crates/host/src/runtime.rs و
     #  crates/host/src/sidecar.rs پیاده شده‌اند؛ plugins/runtime-* برای
     #  جداکردن به‌صورت پلاگین، بعداً ساخته می‌شود)
@@ -143,7 +143,7 @@ rust-ai-shop/
 | ۷ | `tool-fs`، `tool-shell`، `tool-logs`، `tool-system` | هر ابزار یک پلاگین مستقل؛ نصب/حذف بدون بیلد |
 | ۸ | `mcp` | اتصال به یک سرور MCP و فراخوانی ابزار |
 | ۹ | **`store-woo` به‌صورت پلاگین:** کلاینت REST `wc/v3`، ابزارهای محصول/سفارش/مشتری/کوپن/گزارش، اعتبارنامه از Keystore، تأیید برای نوشتن | با یک فروشگاه آزمایشی واقعی: لیست و جزئیات محصول و سفارش خوانده شود؛ تغییر وضعیت سفارش و ساخت محصول با تأیید انجام شود؛ حذف پلاگین اپ را خراب نکند |
-| ۱۰ | `zenproxy` (nodejs-mobile arm64) | zenproxy داخل اپ بالا بیاید و `/health` جواب دهد |
+| ۱۰ | `zenproxy` (بازنویسی WASM در Rust؛ nodejs-mobile حذف شد) | zenproxy داخل اپ بالا بیاید و `/health` جواب دهد |
 | ۱۱ | `aether` (باینری arm64 در assets) | SOCKS5 محلی روی دستگاه |
 | ۱۲ | `gateway-telegram` | پیام از تلگرام به ایجنت برسد |
 | ۱۳ | `apps/server` | همان هسته روی VPS اوبونتو |
@@ -152,7 +152,7 @@ rust-ai-shop/
 
 - پلاگین‌ها WASM سندباکس‌شده با capability صریح: `log`, `kv`, `http(hosts)`, `fs(scope)` (فقط نوشتن), `secrets`, `process(spawn با تأیید)`.
 - **اصل «ایجنت همهٔ کد را می‌بیند»:** خواندن همیشه مجاز است (مثل دیدن هسته) ولی در محدودهٔ ریشهٔ پروژه/workspace که host تعیین می‌کند، نه کل دستگاه. نوشتن فقط در مسیرهایی که `fs` داده شده. ابزار `tool-fs` برای خواندن مجوز نمی‌خواهد (جز محدودهٔ ریشه) و برای هر تغییر `fs` را بررسی می‌کند؛ در غیر این صورت خطای مجوز می‌دهد، نه سکوت.
-- پلاگین native (Node/aether) با manifest امضاشده و تأیید کاربر نصب می‌شود؛ نه هر فایل دلخواه.
+- پلاگین native (aether و غیره) با manifest امضاشده و تأیید کاربر نصب می‌شود؛ نه هر فایل دلخواه.
 - هسته هیچ کد پلاگینی را خودش اجرا نمی‌کند؛ تنها درِ ورود، host functionها هستند.
 - مدل هرگز تأیید نمی‌دهد؛ تأیید به hash آرگومان‌ها گره خورده (همان اصل اپ فعلی).
 - کلیدها فقط در Keystore اندروید (پوسته Kotlin)؛ هیچ کلیدی در Rust یا فایل‌های dep نماند. این شامل consumer key/secret ووکامرس هم می‌شود.
@@ -163,8 +163,8 @@ rust-ai-shop/
 | ریسک | کاهش |
 |---|---|
 | wasmtime روی اندروید «کم‌آزمایش» است | فاز ۰/۳ روی CI واقعاً بیلد و اجرا شود؛ اگر شکست خورد، جایگزین: wasmer یا QuickJS-WASM |
-| nodejs-mobile از Node 18 قدیمی است | فقط برای پلاگین Node؛ هسته مستقل است؛ امکان بیلد سفارشی در آینده |
-| حجم APK (arm64 Node ~۶۰MB) | فقط arm64؛ Node فقط اگر پلاگین Node نصب شود |
+| بازنویسی zenproxy ممکن است از رفتار اصلی دور شود | تست قراردادی: همان شکل درخواست/پاسخ OpenAI-compatible؛ پذیرش فاز ۱۰ با `/health` |
+| حجم APK | زمان‌اجرای Node بسته‌بندی نمی‌شود (nodejs-mobile حذف شد)؛ پلاگین WASM چند مگابایت است |
 | JNI و دو زبان | مرز باریک: فقط `host-android` با چند تابع |
 | aether کلید WireGuard دارد | Keystore + فایل داخلی؛ هرگز در APK یا git |
 | هستهٔ «فقط رجیستری» نتواند کافی باشد | سرویس‌های سیستمی (runtime، config، storage) هم پلاگین‌اند؛ bootstrap حداقلی در host |
@@ -187,4 +187,4 @@ rust-ai-shop/
 3. UI: Kotlin/Compose به‌عنوان پوسته. (تأیید شد)
 4. هسته: فقط رجیستری؛ ایجنت و مدل و ابزار و **ووکامرس** پلاگین. (تأیید شد)
 5. runtime بوت‌استرپ اولیه: extism/wasmtime؛ در صورت شکست روی اندروید، wasmer یا QuickJS-WASM.
-6. برای zenproxy: nodejs-mobile به‌عنوان پلاگین native؛ Deno فقط اگر nodejs-mobile جواب نداد.
+6. برای zenproxy: **بازنویسی WASM در Rust** (تصمیم کاربر: nodejs-mobile حذف شد)؛ جایگزین‌ها: rquickjs یا sidecar با باینری node بسته‌بندی‌شده.

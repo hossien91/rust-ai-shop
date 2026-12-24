@@ -225,7 +225,7 @@ storage = "^1"
 | ۷ | `tool-fs`، `tool-shell`، `tool-logs`، `tool-system` |
 | ۸ | `mcp` |
 | ۹ | `store-woo` واقعی: REST `wc/v3`، ابزارها، اعتبارنامه از Keystore، تأیید نوشتن |
-| ۱۰ | `zenproxy` روی nodejs-mobile (arm64) |
+| ۱۰ | `zenproxy` (بازنویسی WASM در Rust؛ nodejs-mobile حذف شد) |
 | ۱۱ | `aether` (باینری arm64) |
 | ۱۲ | `gateway-telegram` |
 | ۱۳ | `apps/server` روی VPS اوبونتو |
