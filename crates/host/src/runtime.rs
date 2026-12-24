@@ -694,7 +694,20 @@ fn fail_neg(plugin: &mut CurrentPlugin, code: i32, message: impl AsRef<str>) -> 
 }
 
 fn fail_plugin_error(plugin: &mut CurrentPlugin, error: &PluginError) -> i64 {
-    fail_neg(plugin, status_code(error), error.to_string())
+    fail_neg(plugin, status_code(error), error_slot_message(error))
+}
+
+/// What a failure puts into the guest's error slot.
+///
+/// A [`PluginError::Host`] already reads "host function `op` failed: …",
+/// and the guest wraps whatever it reads back into its own typed error
+/// under the operation it called — carrying the inner message keeps the
+/// prefix from appearing twice on the way out to the CLI.
+fn error_slot_message(error: &PluginError) -> String {
+    match error {
+        PluginError::Host { message, .. } => message.clone(),
+        other => other.to_string(),
+    }
 }
 
 fn val_i64(value: &Val) -> i64 {
@@ -839,7 +852,7 @@ fn host_log_impl(
     };
     match services.log(level, &message) {
         Ok(()) => Status::Ok as i32,
-        Err(error) => fail(plugin, status_code(&error), error.to_string()),
+        Err(error) => fail(plugin, status_code(&error), error_slot_message(&error)),
     }
 }
 
