@@ -1,9 +1,11 @@
 //! Extism entry points: the exported ABI and the host imports it calls.
 //!
 //! The ABI is documented in `plugin_sdk::wasm`. The host calls the five
-//! `plugin_*` exports; the plugin calls the `host_*` imports. Extism already
-//! supplies input/output memory and the standard host functions, so only the
-//! import this plugin actually uses, `host_log`, is declared here.
+//! `plugin_*` exports; the plugin calls the `host_*` imports. This plugin
+//! uses three of them: `host_log`, `host_secret` and `host_http` — the
+//! secret is the OpenAI API key, the HTTP call is the chat completion
+//! itself. `host_kv_*` and `host_spawn` are not imported because the
+//! manifest does not ask for `kv` or `process`.
 //!
 //! # Framing of `plugin_call`
 //!
@@ -20,18 +22,30 @@
 //!
 //! # Host imports
 //!
-//! `host_log` is declared in the `extism:host/user` namespace with the exact
-//! name from `plugin_sdk::wasm::IMPORTS`, so the host registers it as an Extism
-//! [`HostFunction`](https://docs.rs/extism) of that namespace and name. Its
-//! arguments are a pointer/length pair in the module's linear memory, so the
-//! import is a raw `extern "C"` declaration rather than `extism_pdk::host_fn`
-//! (which converts Rust values, not raw ABI arguments). The log level is the
-//! same number Extism uses: trace 0, debug 1, info 2, warn 3, error 4.
+//! The `host_*` functions are declared in the `extism:host/user` namespace
+//! with the exact names from `plugin_sdk::wasm::IMPORTS`, so the host
+//! registers them as Extism
+//! [`HostFunction`](https://docs.rs/extism) of that namespace and name.
+//! `host_secret` and `host_http` are pair-style calls: the plugin passes a
+//! `(ptr, len)` for the input and an `(out, cap)` pair, and the host fills
+//! the pair with the `(offset, length)` of a fresh allocation holding the
+//! result — or returns a negative status, whose magnitude above 5 means
+//! "buffer too small, retry with this capacity" (see `plugin_sdk::wasm`).
+//! The log level is the same number Extism uses: trace 0, debug 1, info 2,
+//! warn 3, error 4.
+//!
+//! When a host function fails it also writes its message into Extism's error
+//! slot; `error_get` (from `extism:host/env`) reads it back so the plugin
+//! can surface *why* a call failed — "secret `openai_api_key` was not
+//! found" instead of a bare status code.
 
 use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use extism_pdk::{FnResult, Memory, WithReturnCode, plugin_fn};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use extism_pdk::memory::internal::{memory_alloc, memory_bytes, memory_free, memory_length};
+use extism_pdk::{FnResult, Memory, MemoryHandle, WithReturnCode, plugin_fn};
 use kernel::Capability;
 use plugin_sdk::{
     Context, HttpRequest, HttpResponse, LogLevel, Plugin, PluginError, Secret, SpawnRequest,
@@ -45,6 +59,18 @@ use crate::ModelPlugin;
 unsafe extern "C" {
     /// Host log sink; returns `0` on success.
     fn host_log(level: u32, ptr: u32, len: u32) -> u32;
+    /// Read a named secret into a host allocation; returns the byte count,
+    /// a negative status, or a negative "needed capacity".
+    fn host_secret(name_ptr: i64, name_len: i64, out: i64, cap: i64) -> i64;
+    /// Perform an HTTP request described by a JSON blob; same out-pair
+    /// convention as `host_secret`.
+    fn host_http(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64;
+}
+
+#[link(wasm_import_module = "extism:host/env")]
+unsafe extern "C" {
+    /// Offset of the message in Extism's error slot, `0` when empty.
+    fn error_get() -> i64;
 }
 
 thread_local! {
@@ -71,10 +97,10 @@ fn capabilities() -> &'static [Capability] {
 
 /// [`Context`] backed by the Extism host imports.
 ///
-/// Only `log` is imported because it is the only host function this ABI
-/// declares. The other methods still enforce the capability guard first and
-/// then report that the import is absent, so a host that granted more than the
-/// manifest asked for gets a clear error instead of silent success.
+/// `log`, `secret` and `http` are real imports; `kv_*` and `spawn` still
+/// enforce the capability guard first and then report that the import is
+/// absent, so a host that granted more than the manifest asked for gets a
+/// clear error instead of silent success.
 struct ExtismContext;
 
 impl Context for ExtismContext {
@@ -122,12 +148,66 @@ impl Context for ExtismContext {
             .and_then(|(_, rest)| rest.split('/').next())
             .unwrap_or(request.url);
         self.require_http(host)?;
-        Err(unavailable("http"))
+        let headers: serde_json::Map<String, Value> = request
+            .headers
+            .iter()
+            .map(|(name, value)| (name.to_string(), Value::String(value.to_string())))
+            .collect();
+        // `body_base64` round-trips arbitrary bytes; `host_http_impl`
+        // prefers it over the plain `body` field when both are present.
+        let payload = serde_json::json!({
+            "url": request.url,
+            "method": request.method.as_str(),
+            "headers": headers,
+            "body_base64": STANDARD.encode(request.body),
+        })
+        .to_string();
+        let response = self.host_call("http", host_http, &payload)?;
+        let value: Value =
+            serde_json::from_slice(&response).map_err(|error| PluginError::Host {
+                operation: "http",
+                message: format!("the host returned a malformed http response: {error}"),
+            })?;
+        let status = value
+            .get("status")
+            .and_then(Value::as_u64)
+            .and_then(|status| u16::try_from(status).ok())
+            .ok_or_else(|| PluginError::Host {
+                operation: "http",
+                message: "the host response has no `status` number".to_string(),
+            })?;
+        let headers = value
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|object| {
+                object
+                    .iter()
+                    .map(|(name, value)| {
+                        (name.clone(), value.as_str().unwrap_or_default().to_string())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let body = match value.get("body_base64").and_then(Value::as_str) {
+            Some(encoded) => STANDARD
+                .decode(encoded)
+                .map_err(|error| PluginError::Host {
+                    operation: "http",
+                    message: format!("the host response body is not valid base64: {error}"),
+                })?,
+            None => Vec::new(),
+        };
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
     }
 
-    fn secret(&mut self, _name: &str) -> Result<Secret, PluginError> {
+    fn secret(&mut self, name: &str) -> Result<Secret, PluginError> {
         self.require(&Capability::Secrets)?;
-        Err(unavailable("secret"))
+        let bytes = self.host_call("secret", host_secret, name)?;
+        Ok(Secret::new(bytes))
     }
 
     fn spawn(&mut self, _request: SpawnRequest<'_>) -> Result<SpawnResult, PluginError> {
@@ -153,6 +233,105 @@ fn unavailable(operation: &'static str) -> PluginError {
         operation,
         message: "model-openai does not import this host function".to_string(),
     }
+}
+
+/// First out-pair capacity the plugin asks for; when it is too small the
+/// host answers with the exact size and the call retries.
+const INITIAL_HOST_CAP: i64 = 4096;
+/// Status codes are 1..=5; a larger negative magnitude is a capacity hint.
+const MAX_HOST_STATUS: i64 = 5;
+
+impl ExtismContext {
+    /// Run one pair-style host import over `payload` and collect its bytes.
+    ///
+    /// The input lives in an Extism allocation for the duration of the
+    /// call; the result comes back through the `(out, cap)` pair, with a
+    /// negative magnitude above [`MAX_HOST_STATUS`] meaning "grow the
+    /// buffer to this capacity and retry".
+    fn host_call(
+        &self,
+        operation: &'static str,
+        call: unsafe extern "C" fn(i64, i64, i64, i64) -> i64,
+        payload: &str,
+    ) -> Result<Vec<u8>, PluginError> {
+        let input = Memory::from_bytes(payload.as_bytes()).map_err(|error| PluginError::Host {
+            operation,
+            message: format!("allocating the `{operation}` input: {error}"),
+        })?;
+        let outcome = host_pair(operation, call, &input);
+        input.free();
+        outcome
+    }
+}
+
+/// Call a pair-style host import and read back its payload.
+fn host_pair(
+    operation: &'static str,
+    call: unsafe extern "C" fn(i64, i64, i64, i64) -> i64,
+    input: &Memory,
+) -> Result<Vec<u8>, PluginError> {
+    let out = memory_alloc(16);
+    let mut cap = INITIAL_HOST_CAP;
+    let outcome = loop {
+        let rc = unsafe {
+            call(
+                input.offset() as i64,
+                input.len() as i64,
+                out.offset as i64,
+                cap,
+            )
+        };
+        if rc >= 0 {
+            break Ok(read_out_pair(out, rc));
+        }
+        let magnitude = rc.unsigned_abs();
+        if magnitude > MAX_HOST_STATUS as u64 {
+            cap = magnitude as i64;
+            continue;
+        }
+        break Err(PluginError::Host {
+            operation,
+            message: host_error_message()
+                .unwrap_or_else(|| format!("host function returned status {magnitude}")),
+        });
+    };
+    memory_free(out);
+    outcome
+}
+
+/// Decode the `(offset, length)` pair the host wrote at `out` and copy the
+/// payload out of its allocation.
+fn read_out_pair(out: MemoryHandle, rc: i64) -> Vec<u8> {
+    let pair = memory_bytes(out);
+    let offset = u64::from_le_bytes(pair[0..8].try_into().expect("8 bytes"));
+    let length = u64::from_le_bytes(pair[8..16].try_into().expect("8 bytes"));
+    if rc == 0 || length == 0 {
+        return Vec::new();
+    }
+    let handle = MemoryHandle { offset, length };
+    let bytes = memory_bytes(handle);
+    memory_free(handle);
+    bytes
+}
+
+/// The message Extism's error slot holds after a failed host call, so the
+/// plugin can surface *why* it failed instead of a bare status code —
+/// "secret `openai_api_key` was not found", not "status 1". The slot
+/// belongs to Extism: read it, never free it.
+fn host_error_message() -> Option<String> {
+    let offset = unsafe { error_get() };
+    if offset <= 0 {
+        return None;
+    }
+    let offset = offset as u64;
+    let length = memory_length(offset);
+    if length == 0 {
+        return None;
+    }
+    let bytes = memory_bytes(MemoryHandle { offset, length });
+    String::from_utf8(bytes)
+        .ok()
+        .filter(|text| !text.is_empty())
 }
 
 /// A lifecycle failure as the ABI's `1 = error`.

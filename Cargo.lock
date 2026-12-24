@@ -1345,6 +1345,7 @@ dependencies = [
 name = "model-openai"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "extism-pdk",
  "kernel",
  "plugin-sdk",

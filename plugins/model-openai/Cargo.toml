@@ -18,8 +18,10 @@ plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
-# Only the wasm ABI uses the Extism PDK; the native build runs the plain logic.
+# Only the wasm ABI uses the Extism PDK (and base64 for the http body);
+# the native build runs the plain logic.
 [target.'cfg(target_family = "wasm")'.dependencies]
+base64 = "0.23.1"
 extism-pdk = "1.4.1"
 
 [dev-dependencies]
