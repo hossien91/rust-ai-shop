@@ -46,7 +46,8 @@ use extism_pdk::memory::internal::{memory_alloc, memory_bytes, memory_free, memo
 use extism_pdk::{FnResult, Memory, MemoryHandle, WithReturnCode, plugin_fn};
 use kernel::Capability;
 use plugin_sdk::{
-    Context, ExecResult, HttpRequest, HttpResponse, LogLevel, LogEntry, Plugin, PluginError, wasm::Status,
+    Context, ExecResult, HttpRequest, HttpResponse, LogEntry, LogLevel, Plugin, PluginError,
+    wasm::Status,
 };
 use serde_json::Value;
 
@@ -143,7 +144,10 @@ impl Context for ExtismContext {
         Err(unavailable("secret"))
     }
 
-    fn spawn(&mut self, _request: plugin_sdk::SpawnRequest<'_>) -> Result<plugin_sdk::SpawnResult, PluginError> {
+    fn spawn(
+        &mut self,
+        _request: plugin_sdk::SpawnRequest<'_>,
+    ) -> Result<plugin_sdk::SpawnResult, PluginError> {
         self.require(&Capability::Process)?;
         Err(unavailable("spawn"))
     }
@@ -161,17 +165,31 @@ impl Context for ExtismContext {
         let payload = request.to_string();
         let response = self.host_call("system", host_system, &payload)?;
         // Parse the response as JSON SystemInfo
-        let info_json: Value = serde_json::from_str(
-            std::str::from_utf8(&response).unwrap_or(""),
-        )
-        .map_err(|error| PluginError::Host {
+        let info_json: Value = serde_json::from_str(std::str::from_utf8(&response).unwrap_or(""))
+            .map_err(|error| PluginError::Host {
             operation: "system_info",
             message: format!("failed to parse system_info response: {error}"),
         })?;
-        let os = info_json.get("os").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let arch = info_json.get("arch").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let hostname = info_json.get("hostname").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        let path_separator = info_json.get("path_separator").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let os = info_json
+            .get("os")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let arch = info_json
+            .get("arch")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let hostname = info_json
+            .get("hostname")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let path_separator = info_json
+            .get("path_separator")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
         Ok(plugin_sdk::SystemInfo {
             os,
             arch,

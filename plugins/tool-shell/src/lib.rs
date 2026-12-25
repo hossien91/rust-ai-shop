@@ -35,13 +35,11 @@ use std::collections::{BTreeMap, BTreeSet};
 mod abi;
 
 /// Tools this plugin exposes.
-pub const TOOLS: &[Tool] = &[
-    Tool::with_schema(
-        "shell.run",
-        "Execute a shell command and return JSON with status, stdout, and stderr.",
-        r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"args":{"type":"array","items":{"type":"string"},"description":"Arguments for the command"},"cwd":{"type":"string","description":"Working directory for the command"}},"required":["command","args"]}"#,
-    ),
-];
+pub const TOOLS: &[Tool] = &[Tool::with_schema(
+    "shell.run",
+    "Execute a shell command and return JSON with status, stdout, and stderr.",
+    r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"args":{"type":"array","items":{"type":"string"},"description":"Arguments for the command"},"cwd":{"type":"string","description":"Working directory for the command"}},"required":["command","args"]}"#,
+)];
 
 /// The shell service plugin: dispatches `shell.run` through the
 /// host's [`Context::exec`].
@@ -62,7 +60,11 @@ impl<C: Context> Plugin for ToolShellPlugin<C> {
             id: PluginId::new("tool-shell").expect("static id is valid"),
             name: "Shell tools".to_string(),
             version: "0.1.0".parse().expect("static version is valid"),
-            provides: [("shell".to_owned(), "1.0.0".parse().expect("static version is valid"))].into(),
+            provides: [(
+                "shell".to_owned(),
+                "1.0.0".parse().expect("static version is valid"),
+            )]
+            .into(),
             requires: BTreeMap::new(),
             capabilities: BTreeSet::from([Capability::Log, Capability::Process]),
             signature: None,
@@ -80,7 +82,9 @@ impl<C: Context> ToolShellPlugin<C> {
 
     fn run(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let value = serde_json::from_str::<Value>(std::str::from_utf8(input).unwrap_or(""))
-            .map_err(|error| PluginError::invalid_input("shell.run", format!("expected JSON: {error}")))?;
+            .map_err(|error| {
+                PluginError::invalid_input("shell.run", format!("expected JSON: {error}"))
+            })?;
         let command = value
             .get("command")
             .and_then(|v| v.as_str())
@@ -110,7 +114,6 @@ mod tests {
 
     struct RecordingContext {
         exec_calls: Vec<(String, Vec<String>, Option<String>)>,
-        read_response: Vec<u8>,
     }
 
     impl Context for RecordingContext {
@@ -136,7 +139,10 @@ mod tests {
             })
         }
 
-        fn http(&mut self, _request: plugin_sdk::HttpRequest<'_>) -> Result<plugin_sdk::HttpResponse, PluginError> {
+        fn http(
+            &mut self,
+            _request: plugin_sdk::HttpRequest<'_>,
+        ) -> Result<plugin_sdk::HttpResponse, PluginError> {
             Err(PluginError::Host {
                 operation: "http",
                 message: "not available".to_string(),
@@ -150,7 +156,10 @@ mod tests {
             })
         }
 
-        fn spawn(&mut self, _request: plugin_sdk::SpawnRequest<'_>) -> Result<plugin_sdk::SpawnResult, PluginError> {
+        fn spawn(
+            &mut self,
+            _request: plugin_sdk::SpawnRequest<'_>,
+        ) -> Result<plugin_sdk::SpawnResult, PluginError> {
             Err(PluginError::Host {
                 operation: "spawn",
                 message: "not available".to_string(),
@@ -177,7 +186,11 @@ mod tests {
             args: &[&str],
             cwd: Option<&str>,
         ) -> Result<plugin_sdk::ExecResult, PluginError> {
-            self.exec_calls.push((command.to_string(), args.iter().map(|s| s.to_string()).collect(), cwd.map(|s| s.to_string())));
+            self.exec_calls.push((
+                command.to_string(),
+                args.iter().map(|s| s.to_string()).collect(),
+                cwd.map(|s| s.to_string()),
+            ));
             if command == "echo" && args == ["hello"] {
                 Ok(plugin_sdk::ExecResult {
                     status: 0,
@@ -195,14 +208,14 @@ mod tests {
 
     #[test]
     fn run_executes_echo_hello() {
-        let ctx = RecordingContext {
-            exec_calls: vec![],
-            read_response: vec![],
-        };
+        let ctx = RecordingContext { exec_calls: vec![] };
         let mut plugin = ToolShellPlugin::new(ctx);
         let input = br#"{"command":"echo","args":["hello"],"cwd":"/tmp"}"#;
         let output = plugin.call("shell.run", input).unwrap();
-        assert_eq!(output, b"{\"status\":0,\"stderr\":\"\",\"stdout\":\"hello\"}");
+        assert_eq!(
+            output,
+            b"{\"status\":0,\"stderr\":\"\",\"stdout\":\"hello\"}"
+        );
         assert_eq!(plugin.context.exec_calls.len(), 1);
         assert_eq!(plugin.context.exec_calls[0].0, "echo");
         assert_eq!(plugin.context.exec_calls[0].1, vec!["hello"]);
@@ -211,10 +224,7 @@ mod tests {
 
     #[test]
     fn run_rejects_invalid_json() {
-        let ctx = RecordingContext {
-            exec_calls: vec![],
-            read_response: vec![],
-        };
+        let ctx = RecordingContext { exec_calls: vec![] };
         let mut plugin = ToolShellPlugin::new(ctx);
         let error = plugin.call("shell.run", b"not json").unwrap_err();
         assert!(matches!(error, PluginError::InvalidInput { .. }));
@@ -222,10 +232,7 @@ mod tests {
 
     #[test]
     fn run_rejects_missing_command_field() {
-        let ctx = RecordingContext {
-            exec_calls: vec![],
-            read_response: vec![],
-        };
+        let ctx = RecordingContext { exec_calls: vec![] };
         let mut plugin = ToolShellPlugin::new(ctx);
         let error = plugin.call("shell.run", br#"{"args":[]}"#).unwrap_err();
         assert!(matches!(error, PluginError::InvalidInput { .. }));
@@ -233,10 +240,7 @@ mod tests {
 
     #[test]
     fn run_rejects_unknown_tool() {
-        let ctx = RecordingContext {
-            exec_calls: vec![],
-            read_response: vec![],
-        };
+        let ctx = RecordingContext { exec_calls: vec![] };
         let mut plugin = ToolShellPlugin::new(ctx);
         let error = plugin.call("shell.unknown", br#"{}"#).unwrap_err();
         assert!(matches!(error, PluginError::UnsupportedTool { .. }));
@@ -244,33 +248,36 @@ mod tests {
 
     #[test]
     fn manifest_declares_shell_service_and_capabilities() {
-        let plugin = ToolShellPlugin::<RecordingContext>::new(RecordingContext {
-            exec_calls: vec![],
-            read_response: vec![],
-        });
         let manifest = ToolShellPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "tool-shell");
         assert_eq!(manifest.provides.len(), 1);
         assert_eq!(
-            manifest.provides.get("shell").map(ToString::to_string).as_deref(),
+            manifest
+                .provides
+                .get("shell")
+                .map(ToString::to_string)
+                .as_deref(),
             Some("1.0.0")
         );
         assert!(manifest.capabilities.contains(&Capability::Log));
-        assert!(manifest.capabilities.iter().any(|c| matches!(c, Capability::Process)));
+        assert!(
+            manifest
+                .capabilities
+                .iter()
+                .any(|c| matches!(c, Capability::Process))
+        );
     }
 
     #[test]
     fn plugin_toml_matches_the_manifest() {
-        let ctx = RecordingContext {
-            exec_calls: vec![],
-            read_response: vec![],
-        };
-        let plugin = ToolShellPlugin::new(ctx);
         let manifest = ToolShellPlugin::<RecordingContext>::manifest();
         let toml_text = include_str!("../plugin.toml");
         let parsed: toml::Value = toml::from_str(toml_text).expect("plugin.toml parses");
         assert_eq!(parsed["id"].as_str().unwrap(), manifest.id.as_str());
-        assert_eq!(parsed["version"].as_str().unwrap(), manifest.version.to_string());
+        assert_eq!(
+            parsed["version"].as_str().unwrap(),
+            manifest.version.to_string()
+        );
         let provides = parsed["provides"].as_table().unwrap();
         assert_eq!(provides["shell"].as_str().unwrap(), "1.0.0");
         let caps = parsed["capabilities"].as_array().unwrap();

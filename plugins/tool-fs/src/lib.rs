@@ -73,7 +73,11 @@ impl<C: Context> Plugin for ToolFsPlugin<C> {
             id: PluginId::new("tool-fs").expect("static id is valid"),
             name: "Filesystem tools".to_string(),
             version: "0.1.0".parse().expect("static version is valid"),
-            provides: [("fs".to_owned(), "1.0.0".parse().expect("static version is valid"))].into(),
+            provides: [(
+                "fs".to_owned(),
+                "1.0.0".parse().expect("static version is valid"),
+            )]
+            .into(),
             requires: BTreeMap::new(),
             capabilities: BTreeSet::from([Capability::Log, Capability::Fs(vec![])]),
             signature: None,
@@ -97,18 +101,18 @@ impl<C: Context> ToolFsPlugin<C> {
 
     fn write(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let (path, content_b64) = self.read_path_and_content(input)?;
-        let content = STANDARD
-            .decode(&content_b64)
-            .map_err(|error| {
-                PluginError::invalid_input("fs.write", format!("content is not valid base64: {error}"))
-            })?;
+        let content = STANDARD.decode(&content_b64).map_err(|error| {
+            PluginError::invalid_input("fs.write", format!("content is not valid base64: {error}"))
+        })?;
         self.context.fs("write", &path, Some(&content))?;
         Ok(br#"{"ok":true}"#.to_vec())
     }
 
     fn read_path(input: &[u8]) -> Result<String, PluginError> {
         let value = serde_json::from_str::<Value>(std::str::from_utf8(input).unwrap_or(""))
-            .map_err(|error| PluginError::invalid_input("fs.read", format!("expected JSON: {error}")))?;
+            .map_err(|error| {
+                PluginError::invalid_input("fs.read", format!("expected JSON: {error}"))
+            })?;
         let path = value
             .get("path")
             .and_then(|v| v.as_str())
@@ -119,7 +123,9 @@ impl<C: Context> ToolFsPlugin<C> {
 
     fn read_path_and_content(&self, input: &[u8]) -> Result<(String, String), PluginError> {
         let value = serde_json::from_str::<Value>(std::str::from_utf8(input).unwrap_or(""))
-            .map_err(|error| PluginError::invalid_input("fs.write", format!("expected JSON: {error}")))?;
+            .map_err(|error| {
+                PluginError::invalid_input("fs.write", format!("expected JSON: {error}"))
+            })?;
         let path = value
             .get("path")
             .and_then(|v| v.as_str())
@@ -168,7 +174,10 @@ mod tests {
             })
         }
 
-        fn http(&mut self, _request: plugin_sdk::HttpRequest<'_>) -> Result<plugin_sdk::HttpResponse, PluginError> {
+        fn http(
+            &mut self,
+            _request: plugin_sdk::HttpRequest<'_>,
+        ) -> Result<plugin_sdk::HttpResponse, PluginError> {
             Err(PluginError::Host {
                 operation: "http",
                 message: "not available".to_string(),
@@ -182,7 +191,10 @@ mod tests {
             })
         }
 
-        fn spawn(&mut self, _request: plugin_sdk::SpawnRequest<'_>) -> Result<plugin_sdk::SpawnResult, PluginError> {
+        fn spawn(
+            &mut self,
+            _request: plugin_sdk::SpawnRequest<'_>,
+        ) -> Result<plugin_sdk::SpawnResult, PluginError> {
             Err(PluginError::Host {
                 operation: "spawn",
                 message: "not available".to_string(),
@@ -195,7 +207,11 @@ mod tests {
             path: &str,
             content: Option<&[u8]>,
         ) -> Result<Vec<u8>, PluginError> {
-            self.fs_calls.push((mode.to_string(), path.to_string(), content.map(|c| c.to_vec())));
+            self.fs_calls.push((
+                mode.to_string(),
+                path.to_string(),
+                content.map(|c| c.to_vec()),
+            ));
             if mode == "read" {
                 Ok(self.read_response.clone())
             } else if self.write_ok {
@@ -275,41 +291,44 @@ mod tests {
             write_ok: true,
         };
         let mut plugin = ToolFsPlugin::new(ctx);
-        let error = plugin.call("fs.write", br#"{"path":"out.txt"}"#).unwrap_err();
+        let error = plugin
+            .call("fs.write", br#"{"path":"out.txt"}"#)
+            .unwrap_err();
         assert!(matches!(error, PluginError::InvalidInput { .. }));
     }
 
     #[test]
     fn manifest_declares_fs_service_and_capabilities() {
-        let plugin = ToolFsPlugin::<RecordingContext>::new(RecordingContext {
-            fs_calls: vec![],
-            read_response: vec![],
-            write_ok: true,
-        });
         let manifest = ToolFsPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "tool-fs");
         assert_eq!(manifest.provides.len(), 1);
         assert_eq!(
-            manifest.provides.get("fs").map(ToString::to_string).as_deref(),
+            manifest
+                .provides
+                .get("fs")
+                .map(ToString::to_string)
+                .as_deref(),
             Some("1.0.0")
         );
         assert!(manifest.capabilities.contains(&Capability::Log));
-        assert!(manifest.capabilities.iter().any(|c| matches!(c, Capability::Fs(_))));
+        assert!(
+            manifest
+                .capabilities
+                .iter()
+                .any(|c| matches!(c, Capability::Fs(_)))
+        );
     }
 
     #[test]
     fn plugin_toml_matches_the_manifest() {
-        let ctx = RecordingContext {
-            fs_calls: vec![],
-            read_response: vec![],
-            write_ok: true,
-        };
-        let plugin = ToolFsPlugin::new(ctx);
         let manifest = ToolFsPlugin::<RecordingContext>::manifest();
         let toml_text = include_str!("../plugin.toml");
         let parsed: toml::Value = toml::from_str(toml_text).expect("plugin.toml parses");
         assert_eq!(parsed["id"].as_str().unwrap(), manifest.id.as_str());
-        assert_eq!(parsed["version"].as_str().unwrap(), manifest.version.to_string());
+        assert_eq!(
+            parsed["version"].as_str().unwrap(),
+            manifest.version.to_string()
+        );
         let provides = parsed["provides"].as_table().unwrap();
         assert_eq!(provides["fs"].as_str().unwrap(), "1.0.0");
         let caps = parsed["capabilities"].as_array().unwrap();

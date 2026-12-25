@@ -144,7 +144,10 @@ impl Context for ExtismContext {
         Err(unavailable("secret"))
     }
 
-    fn spawn(&mut self, _request: plugin_sdk::SpawnRequest<'_>) -> Result<plugin_sdk::SpawnResult, PluginError> {
+    fn spawn(
+        &mut self,
+        _request: plugin_sdk::SpawnRequest<'_>,
+    ) -> Result<plugin_sdk::SpawnResult, PluginError> {
         self.require(&Capability::Process)?;
         Err(unavailable("spawn"))
     }

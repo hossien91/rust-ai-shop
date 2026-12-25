@@ -46,7 +46,7 @@ use extism_pdk::memory::internal::{memory_alloc, memory_bytes, memory_free, memo
 use extism_pdk::{FnResult, Memory, MemoryHandle, WithReturnCode, plugin_fn};
 use kernel::Capability;
 use plugin_sdk::{
-    Context, HttpRequest, HttpResponse, LogLevel, LogEntry, Plugin, PluginError, wasm::Status,
+    Context, HttpRequest, HttpResponse, LogEntry, LogLevel, Plugin, PluginError, wasm::Status,
 };
 use serde_json::Value;
 
@@ -143,7 +143,10 @@ impl Context for ExtismContext {
         Err(unavailable("secret"))
     }
 
-    fn spawn(&mut self, _request: plugin_sdk::SpawnRequest<'_>) -> Result<plugin_sdk::SpawnResult, PluginError> {
+    fn spawn(
+        &mut self,
+        _request: plugin_sdk::SpawnRequest<'_>,
+    ) -> Result<plugin_sdk::SpawnResult, PluginError> {
         self.require(&Capability::Process)?;
         Err(unavailable("spawn"))
     }
@@ -169,7 +172,10 @@ impl Context for ExtismContext {
         })?;
         let mut entries = Vec::new();
         for entry_json in entries_array {
-            let level_str = entry_json.get("level").and_then(|v| v.as_str()).unwrap_or("info");
+            let level_str = entry_json
+                .get("level")
+                .and_then(|v| v.as_str())
+                .unwrap_or("info");
             let level = match level_str {
                 "trace" => LogLevel::Trace,
                 "debug" => LogLevel::Debug,
@@ -178,8 +184,16 @@ impl Context for ExtismContext {
                 "error" => LogLevel::Error,
                 _ => LogLevel::Info,
             };
-            let message = entry_json.get("message").and_then(|v| v.as_str()).unwrap_or("").to_string();
-            let timestamp = entry_json.get("timestamp").and_then(|v| v.as_str()).unwrap_or("").to_string();
+            let message = entry_json
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let timestamp = entry_json
+                .get("timestamp")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             entries.push(LogEntry {
                 level,
                 message,

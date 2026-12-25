@@ -35,13 +35,11 @@ use std::collections::BTreeSet;
 mod abi;
 
 /// Tools this plugin exposes.
-pub const TOOLS: &[Tool] = &[
-    Tool::with_schema(
-        "logs.read",
-        "Read structured log entries and return them as JSON.",
-        r#"{"type":"object","properties":{"limit":{"type":"integer","description":"Maximum number of entries to return"}},"required":[]}"#,
-    ),
-];
+pub const TOOLS: &[Tool] = &[Tool::with_schema(
+    "logs.read",
+    "Read structured log entries and return them as JSON.",
+    r#"{"type":"object","properties":{"limit":{"type":"integer","description":"Maximum number of entries to return"}},"required":[]}"#,
+)];
 
 /// The logs service plugin: dispatches `logs.read` through the
 /// host's [`Context::log_read`].
@@ -62,7 +60,11 @@ impl<C: Context> Plugin for ToolLogsPlugin<C> {
             id: PluginId::new("tool-logs").expect("static id is valid"),
             name: "Log tools".to_string(),
             version: "0.1.0".parse().expect("static version is valid"),
-            provides: [("logs".to_owned(), "1.0.0".parse().expect("static version is valid"))].into(),
+            provides: [(
+                "logs".to_owned(),
+                "1.0.0".parse().expect("static version is valid"),
+            )]
+            .into(),
             requires: std::collections::BTreeMap::new(),
             capabilities: BTreeSet::from([Capability::Log]),
             signature: None,
@@ -80,11 +82,10 @@ impl<C: Context> ToolLogsPlugin<C> {
 
     fn read(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let value = serde_json::from_str::<Value>(std::str::from_utf8(input).unwrap_or(""))
-            .map_err(|error| PluginError::invalid_input("logs.read", format!("expected JSON: {error}")))?;
-        let limit: usize = value
-            .get("limit")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(100) as usize;
+            .map_err(|error| {
+                PluginError::invalid_input("logs.read", format!("expected JSON: {error}"))
+            })?;
+        let limit: usize = value.get("limit").and_then(|v| v.as_u64()).unwrap_or(100) as usize;
         let entries = self.context.log_read(limit)?;
         let result = serde_json::json!({
             "entries": entries.iter().map(|e| serde_json::json!({
@@ -104,7 +105,6 @@ mod tests {
 
     struct RecordingContext {
         log_read_calls: Vec<usize>,
-        read_response: Vec<u8>,
     }
 
     impl Context for RecordingContext {
@@ -130,7 +130,10 @@ mod tests {
             })
         }
 
-        fn http(&mut self, _request: plugin_sdk::HttpRequest<'_>) -> Result<plugin_sdk::HttpResponse, PluginError> {
+        fn http(
+            &mut self,
+            _request: plugin_sdk::HttpRequest<'_>,
+        ) -> Result<plugin_sdk::HttpResponse, PluginError> {
             Err(PluginError::Host {
                 operation: "http",
                 message: "not available".to_string(),
@@ -144,7 +147,10 @@ mod tests {
             })
         }
 
-        fn spawn(&mut self, _request: plugin_sdk::SpawnRequest<'_>) -> Result<plugin_sdk::SpawnResult, PluginError> {
+        fn spawn(
+            &mut self,
+            _request: plugin_sdk::SpawnRequest<'_>,
+        ) -> Result<plugin_sdk::SpawnResult, PluginError> {
             Err(PluginError::Host {
                 operation: "spawn",
                 message: "not available".to_string(),
@@ -180,17 +186,13 @@ mod tests {
     fn read_reads_log_entries() {
         let ctx = RecordingContext {
             log_read_calls: vec![],
-            read_response: vec![],
         };
         let mut plugin = ToolLogsPlugin::new(ctx);
         let input = br#"{"limit": 50}"#;
         let output = plugin.call("logs.read", input).unwrap();
         let parsed: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(parsed["entries"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            parsed["entries"][0]["level"].as_str().unwrap(),
-            "info"
-        );
+        assert_eq!(parsed["entries"][0]["level"].as_str().unwrap(), "info");
         assert_eq!(
             parsed["entries"][0]["message"].as_str().unwrap(),
             "test log entry 1"
@@ -203,7 +205,6 @@ mod tests {
     fn read_uses_default_limit() {
         let ctx = RecordingContext {
             log_read_calls: vec![],
-            read_response: vec![],
         };
         let mut plugin = ToolLogsPlugin::new(ctx);
         let input = br#"{}"#;
@@ -216,7 +217,6 @@ mod tests {
     fn read_rejects_invalid_json() {
         let ctx = RecordingContext {
             log_read_calls: vec![],
-            read_response: vec![],
         };
         let mut plugin = ToolLogsPlugin::new(ctx);
         let error = plugin.call("logs.read", b"not json").unwrap_err();
@@ -227,7 +227,6 @@ mod tests {
     fn read_rejects_unknown_tool() {
         let ctx = RecordingContext {
             log_read_calls: vec![],
-            read_response: vec![],
         };
         let mut plugin = ToolLogsPlugin::new(ctx);
         let error = plugin.call("logs.unknown", br#"{}"#).unwrap_err();
@@ -236,15 +235,15 @@ mod tests {
 
     #[test]
     fn manifest_declares_logs_service_and_capabilities() {
-        let plugin = ToolLogsPlugin::<RecordingContext>::new(RecordingContext {
-            log_read_calls: vec![],
-            read_response: vec![],
-        });
         let manifest = ToolLogsPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "tool-logs");
         assert_eq!(manifest.provides.len(), 1);
         assert_eq!(
-            manifest.provides.get("logs").map(ToString::to_string).as_deref(),
+            manifest
+                .provides
+                .get("logs")
+                .map(ToString::to_string)
+                .as_deref(),
             Some("1.0.0")
         );
         assert!(manifest.capabilities.contains(&Capability::Log));
@@ -252,16 +251,14 @@ mod tests {
 
     #[test]
     fn plugin_toml_matches_the_manifest() {
-        let ctx = RecordingContext {
-            log_read_calls: vec![],
-            read_response: vec![],
-        };
-        let plugin = ToolLogsPlugin::new(ctx);
         let manifest = ToolLogsPlugin::<RecordingContext>::manifest();
         let toml_text = include_str!("../plugin.toml");
         let parsed: toml::Value = toml::from_str(toml_text).expect("plugin.toml parses");
         assert_eq!(parsed["id"].as_str().unwrap(), manifest.id.as_str());
-        assert_eq!(parsed["version"].as_str().unwrap(), manifest.version.to_string());
+        assert_eq!(
+            parsed["version"].as_str().unwrap(),
+            manifest.version.to_string()
+        );
         let provides = parsed["provides"].as_table().unwrap();
         assert_eq!(provides["logs"].as_str().unwrap(), "1.0.0");
         let caps = parsed["capabilities"].as_array().unwrap();

@@ -365,12 +365,8 @@ impl WasmInstance {
                       args: &[Val],
                       results: &mut [Val],
                       _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_log_read_impl(
-                        plugin,
-                        &services,
-                        &capabilities,
-                        args,
-                    ));
+                    results[0] =
+                        Val::I64(host_log_read_impl(plugin, &services, &capabilities, args));
                     Ok(())
                 },
             );
@@ -390,12 +386,7 @@ impl WasmInstance {
                       args: &[Val],
                       results: &mut [Val],
                       _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_system_impl(
-                        plugin,
-                        &services,
-                        &capabilities,
-                        args,
-                    ));
+                    results[0] = Val::I64(host_system_impl(plugin, &services, &capabilities, args));
                     Ok(())
                 },
             );
@@ -1213,12 +1204,7 @@ fn host_http_impl(
     }
 }
 
-
-fn host_fs_impl(
-    plugin: &mut CurrentPlugin,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
+fn host_fs_impl(plugin: &mut CurrentPlugin, capabilities: &[Capability], args: &[Val]) -> i64 {
     let req_ptr = val_i64(&args[0]) as u64;
     let req_len = val_i64(&args[1]) as u64;
     let out_ptr = val_i64(&args[2]) as u64;
@@ -1286,8 +1272,8 @@ fn host_fs_impl(
                 }
             };
             match write_guest_result(plugin, out_ptr, cap, &content) {
-                Ok(_written) => return content.len() as i64,
-                Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+                Ok(_written) => content.len() as i64,
+                Err(error) => fail_neg(plugin, Status::Error as i32, error),
             }
         }
         "write" => {
@@ -1303,7 +1289,10 @@ fn host_fs_impl(
                     format!("capability `fs:{}` was not granted", path_str),
                 );
             }
-            let Some(content_b64) = request_json.get("content").and_then(serde_json::Value::as_str) else {
+            let Some(content_b64) = request_json
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+            else {
                 return fail_neg(
                     plugin,
                     Status::InvalidInput as i32,
@@ -1331,8 +1320,8 @@ fn host_fs_impl(
                 }
             };
             match write_guest_result(plugin, out_ptr, cap, &[result as u8]) {
-                Ok(_written) => return result as i64,
-                Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+                Ok(_written) => result as i64,
+                Err(error) => fail_neg(plugin, Status::Error as i32, error),
             }
         }
         _ => fail_neg(
@@ -1343,11 +1332,7 @@ fn host_fs_impl(
     }
 }
 
-fn host_exec_impl(
-    plugin: &mut CurrentPlugin,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
+fn host_exec_impl(plugin: &mut CurrentPlugin, capabilities: &[Capability], args: &[Val]) -> i64 {
     let req_ptr = val_i64(&args[0]) as u64;
     let req_len = val_i64(&args[1]) as u64;
     let out_ptr = val_i64(&args[2]) as u64;
@@ -1366,7 +1351,10 @@ fn host_exec_impl(
             );
         }
     };
-    let Some(command) = request_json.get("command").and_then(serde_json::Value::as_str) else {
+    let Some(command) = request_json
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+    else {
         return fail_neg(
             plugin,
             Status::InvalidInput as i32,
@@ -1377,7 +1365,11 @@ fn host_exec_impl(
     let args_vec: Vec<String> = request_json
         .get("args")
         .and_then(serde_json::Value::as_array)
-        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
         .unwrap_or_default();
     let cwd = request_json
         .get("cwd")
@@ -1417,8 +1409,8 @@ fn host_exec_impl(
     })
     .to_string();
     match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => return result.len() as i64,
-        Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+        Ok(_written) => result.len() as i64,
+        Err(error) => fail_neg(plugin, Status::Error as i32, error),
     }
 }
 
@@ -1472,19 +1464,19 @@ fn host_log_read_impl(
     })
     .to_string();
     match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => return result.len() as i64,
-        Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+        Ok(_written) => result.len() as i64,
+        Err(error) => fail_neg(plugin, Status::Error as i32, error),
     }
 }
 
 fn host_system_impl(
     plugin: &mut CurrentPlugin,
     services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
+    _capabilities: &[Capability],
     args: &[Val],
 ) -> i64 {
-    let req_ptr = val_i64(&args[0]) as u64;
-    let req_len = val_i64(&args[1]) as u64;
+    // args[0..2] are the ABI request (ptr/len) plus the out pair; system
+    // info takes no request payload, so only the out pair is consumed.
     let out_ptr = val_i64(&args[2]) as u64;
     let cap = val_i64(&args[3]) as u64;
     // System info is read-only; no capability needed.
@@ -1497,8 +1489,8 @@ fn host_system_impl(
     })
     .to_string();
     match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => return result.len() as i64,
-        Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+        Ok(_written) => result.len() as i64,
+        Err(error) => fail_neg(plugin, Status::Error as i32, error),
     }
 }
 

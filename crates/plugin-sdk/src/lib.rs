@@ -93,7 +93,7 @@ pub mod wasm;
 
 pub use capability::{allows, allows_fs, allows_http, allows_service, is_under};
 pub use context::{
-    Context, ExecResult, HttpMethod, HttpRequest, HttpResponse, LogLevel, LogEntry, Secret,
+    Context, ExecResult, HttpMethod, HttpRequest, HttpResponse, LogEntry, LogLevel, Secret,
     SpawnRequest, SpawnResult, SystemInfo,
 };
 pub use error::PluginError;

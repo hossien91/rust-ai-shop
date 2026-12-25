@@ -27,20 +27,17 @@
 
 use kernel::{Capability, Manifest, PluginId};
 use plugin_sdk::{Context, Plugin, PluginError, Tool, unsupported};
-use serde_json::Value;
 use std::collections::BTreeSet;
 
 #[cfg(target_family = "wasm")]
 mod abi;
 
 /// Tools this plugin exposes.
-pub const TOOLS: &[Tool] = &[
-    Tool::with_schema(
-        "system.info",
-        "Get system information: OS, architecture, hostname, and path separator.",
-        r#"{"type":"object","properties":{},"required":[]}"#,
-    ),
-];
+pub const TOOLS: &[Tool] = &[Tool::with_schema(
+    "system.info",
+    "Get system information: OS, architecture, hostname, and path separator.",
+    r#"{"type":"object","properties":{},"required":[]}"#,
+)];
 
 /// The system service plugin: dispatches `system.info` through the
 /// host's [`Context::system_info`].
@@ -61,7 +58,11 @@ impl<C: Context> Plugin for ToolSystemPlugin<C> {
             id: PluginId::new("tool-system").expect("static id is valid"),
             name: "System tools".to_string(),
             version: "0.1.0".parse().expect("static version is valid"),
-            provides: [("system".to_owned(), "1.0.0".parse().expect("static version is valid"))].into(),
+            provides: [(
+                "system".to_owned(),
+                "1.0.0".parse().expect("static version is valid"),
+            )]
+            .into(),
             requires: std::collections::BTreeMap::new(),
             capabilities: BTreeSet::from([Capability::Log]),
             signature: None,
@@ -84,7 +85,8 @@ impl<C: Context> ToolSystemPlugin<C> {
             "arch": info.arch,
             "hostname": info.hostname,
             "path_separator": info.path_separator,
-        })).unwrap_or_default())
+        }))
+        .unwrap_or_default())
     }
 }
 
@@ -95,7 +97,6 @@ mod tests {
 
     struct RecordingContext {
         system_info_calls: Vec<()>,
-        read_response: Vec<u8>,
     }
 
     impl Context for RecordingContext {
@@ -121,7 +122,10 @@ mod tests {
             })
         }
 
-        fn http(&mut self, _request: plugin_sdk::HttpRequest<'_>) -> Result<plugin_sdk::HttpResponse, PluginError> {
+        fn http(
+            &mut self,
+            _request: plugin_sdk::HttpRequest<'_>,
+        ) -> Result<plugin_sdk::HttpResponse, PluginError> {
             Err(PluginError::Host {
                 operation: "http",
                 message: "not available".to_string(),
@@ -135,7 +139,10 @@ mod tests {
             })
         }
 
-        fn spawn(&mut self, _request: plugin_sdk::SpawnRequest<'_>) -> Result<plugin_sdk::SpawnResult, PluginError> {
+        fn spawn(
+            &mut self,
+            _request: plugin_sdk::SpawnRequest<'_>,
+        ) -> Result<plugin_sdk::SpawnResult, PluginError> {
             Err(PluginError::Host {
                 operation: "spawn",
                 message: "not available".to_string(),
@@ -164,28 +171,15 @@ mod tests {
     fn info_returns_system_info() {
         let ctx = RecordingContext {
             system_info_calls: vec![],
-            read_response: vec![],
         };
         let mut plugin = ToolSystemPlugin::new(ctx);
         let input = br#"{}"#;
         let output = plugin.call("system.info", input).unwrap();
-        let parsed: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(
-            parsed["os"].as_str().unwrap(),
-            "linux"
-        );
-        assert_eq!(
-            parsed["arch"].as_str().unwrap(),
-            "x86_64"
-        );
-        assert_eq!(
-            parsed["hostname"].as_str().unwrap(),
-            "test-host"
-        );
-        assert_eq!(
-            parsed["path_separator"].as_str().unwrap(),
-            "/"
-        );
+        let parsed: serde_json::Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(parsed["os"].as_str().unwrap(), "linux");
+        assert_eq!(parsed["arch"].as_str().unwrap(), "x86_64");
+        assert_eq!(parsed["hostname"].as_str().unwrap(), "test-host");
+        assert_eq!(parsed["path_separator"].as_str().unwrap(), "/");
         assert_eq!(plugin.context.system_info_calls.len(), 1);
     }
 
@@ -193,7 +187,6 @@ mod tests {
     fn info_rejects_unknown_tool() {
         let ctx = RecordingContext {
             system_info_calls: vec![],
-            read_response: vec![],
         };
         let mut plugin = ToolSystemPlugin::new(ctx);
         let error = plugin.call("system.unknown", br#"{}"#).unwrap_err();
@@ -202,15 +195,15 @@ mod tests {
 
     #[test]
     fn manifest_declares_system_service_and_capabilities() {
-        let plugin = ToolSystemPlugin::<RecordingContext>::new(RecordingContext {
-            system_info_calls: vec![],
-            read_response: vec![],
-        });
         let manifest = ToolSystemPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "tool-system");
         assert_eq!(manifest.provides.len(), 1);
         assert_eq!(
-            manifest.provides.get("system").map(ToString::to_string).as_deref(),
+            manifest
+                .provides
+                .get("system")
+                .map(ToString::to_string)
+                .as_deref(),
             Some("1.0.0")
         );
         assert!(manifest.capabilities.contains(&Capability::Log));
@@ -218,16 +211,14 @@ mod tests {
 
     #[test]
     fn plugin_toml_matches_the_manifest() {
-        let ctx = RecordingContext {
-            system_info_calls: vec![],
-            read_response: vec![],
-        };
-        let plugin = ToolSystemPlugin::new(ctx);
         let manifest = ToolSystemPlugin::<RecordingContext>::manifest();
         let toml_text = include_str!("../plugin.toml");
         let parsed: toml::Value = toml::from_str(toml_text).expect("plugin.toml parses");
         assert_eq!(parsed["id"].as_str().unwrap(), manifest.id.as_str());
-        assert_eq!(parsed["version"].as_str().unwrap(), manifest.version.to_string());
+        assert_eq!(
+            parsed["version"].as_str().unwrap(),
+            manifest.version.to_string()
+        );
         let provides = parsed["provides"].as_table().unwrap();
         assert_eq!(provides["system"].as_str().unwrap(), "1.0.0");
         let caps = parsed["capabilities"].as_array().unwrap();
