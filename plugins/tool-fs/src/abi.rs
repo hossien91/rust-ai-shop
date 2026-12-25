@@ -50,8 +50,8 @@ use extism_pdk::memory::internal::{memory_alloc, memory_bytes, memory_free, memo
 use extism_pdk::{FnResult, Memory, MemoryHandle, WithReturnCode, plugin_fn};
 use kernel::Capability;
 use plugin_sdk::{
-    Context, HttpRequest, HttpResponse, Plugin, PluginError, Secret, SpawnRequest, SpawnResult,
-    wasm::Status,
+    Context, HttpRequest, HttpResponse, LogLevel, Plugin, PluginError, Secret, SpawnRequest,
+    SpawnResult, wasm::Status,
 };
 use serde_json::Value;
 
