@@ -1,0 +1,13 @@
+# The host registers this manifest before it loads tool_shell.wasm. The module
+# reports the same manifest through its `plugin_manifest` export, and
+# `plugin_toml_matches_the_manifest` keeps the two in sync.
+id = "tool-shell"
+name = "Shell tools"
+version = "0.1.0"
+capabilities = ["log", "process"]
+
+# The role this plugin plays for others: the agent asks the host's service
+# bridge for `shell`, never for this plugin id, so another provider can
+# take the role over without touching the caller.
+[provides]
+shell = "1.0.0"

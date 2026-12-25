@@ -185,6 +185,22 @@ pub trait RuntimeServices: Send + Sync {
             message: String::from("no service bridge is wired into this host"),
         })
     }
+
+    /// Read structured log entries (`log`).
+    fn log_read(&self, limit: usize) -> Vec<crate::LogEntry> {
+        let _ = limit;
+        Vec::new()
+    }
+
+    /// Get system information (OS, arch, hostname). Read-only, no capability.
+    fn system_info(&self) -> crate::SystemInfo {
+        crate::SystemInfo {
+            os: String::new(),
+            arch: String::new(),
+            hostname: String::new(),
+            path_separator: String::new(),
+        }
+    }
 }
 
 /// A cross-plugin service: one started plugin's tools, callable by another

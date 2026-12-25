@@ -29,6 +29,10 @@ jobs:
           (cd plugins/hello-tool && cargo build -p hello-tool --release --target wasm32-wasip1)
           (cd plugins/model-openai && cargo build -p model-openai --release --target wasm32-wasip1)
           (cd plugins/agent && cargo build -p agent --release --target wasm32-wasip1)
+          (cd plugins/tool-fs && cargo build -p tool-fs --release --target wasm32-wasip1)
+          (cd plugins/tool-shell && cargo build -p tool-shell --release --target wasm32-wasip1)
+          (cd plugins/tool-logs && cargo build -p tool-logs --release --target wasm32-wasip1)
+          (cd plugins/tool-system && cargo build -p tool-system --release --target wasm32-wasip1)
       - name: Test
         run: cargo test --workspace
 

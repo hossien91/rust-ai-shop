@@ -1,0 +1,24 @@
+[package]
+name = "tool-shell"
+description = "WASM plugin that provides shell command execution tools."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kernel = { workspace = true }
+plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm"] }
+base64 = "0.23.1"
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+base64 = "0.23.1"
+extism-pdk = "1.4.1"
+
+[dev-dependencies]
+toml = { workspace = true }

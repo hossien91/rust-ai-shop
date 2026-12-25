@@ -24,6 +24,7 @@
 //!   host_spawn(req_ptr: u32, req_len: u32, out: u32) -> u32
 //!   host_require(cap_ptr: u32, cap_len: u32) -> u32
 //!   host_call_service(req_ptr: u32, req_len: u32, out: u32) -> u32
+//!   host_fs(req_ptr: u32, req_len: u32, out: u32) -> u32
 //! ```
 //!
 //! Pointers are offsets in the module's linear memory. Every `out` parameter
@@ -77,6 +78,10 @@ pub const IMPORTS: &[&str] = &[
     "host_spawn",
     "host_require",
     "host_call_service",
+    "host_fs",
+    "host_exec",
+    "host_log_read",
+    "host_system",
 ];
 
 /// Status codes shared by exports and imports.
@@ -190,7 +195,7 @@ mod tests {
     fn abi_names_are_stable() {
         assert_eq!(super::ABI_VERSION, 1);
         assert_eq!(super::EXPORTS.len(), 5);
-        assert_eq!(super::IMPORTS.len(), 8);
+        assert_eq!(super::IMPORTS.len(), 12);
         assert_eq!(Status::PermissionDenied as i32, 2);
     }
 }

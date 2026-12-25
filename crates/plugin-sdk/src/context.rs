@@ -230,6 +230,48 @@ impl SpawnResult {
     }
 }
 
+/// Result of executing a shell command via `exec`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecResult {
+    /// Exit status, or `-1` when the process was killed by a signal.
+    pub status: i32,
+    /// Captured standard output.
+    pub stdout: Vec<u8>,
+    /// Captured standard error.
+    pub stderr: Vec<u8>,
+}
+
+impl ExecResult {
+    /// Whether the command exited with status `0`.
+    pub fn is_success(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// A structured log entry returned by `log_read`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    /// Severity level of the entry.
+    pub level: LogLevel,
+    /// The log message.
+    pub message: String,
+    /// RFC 3339 timestamp when the entry was recorded.
+    pub timestamp: String,
+}
+
+/// System information returned by `system_info`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SystemInfo {
+    /// Operating system name (e.g. "linux", "macos", "windows").
+    pub os: String,
+    /// CPU architecture (e.g. "x86_64", "aarch64").
+    pub arch: String,
+    /// Hostname of the machine.
+    pub hostname: String,
+    /// Path separator character.
+    pub path_separator: String,
+}
+
 /// Everything a plugin may ask the host to do.
 ///
 /// Implementations live in the host (native) and in the `runtime-wasm` plugin
@@ -316,8 +358,58 @@ pub trait Context {
     /// Perform an HTTP request. Needs `Http` for the URL's host.
     fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError>;
 
+    /// Read or write a file. Needs `Fs` for the absolute path.
+    ///
+    /// `mode` is `"read"` or `"write"`. For `read`, `content` is ignored
+    /// and the file's bytes are returned. For `write`, `content` holds the
+    /// bytes to write; the host writes them and returns an empty `Vec`.
+    fn fs(
+        &mut self,
+        mode: &str,
+        path: &str,
+        content: Option<&[u8]>,
+    ) -> Result<Vec<u8>, PluginError> {
+        let _ = (mode, path, content);
+        Err(PluginError::Host {
+            operation: "fs",
+            message: String::from("no fs access is wired into this context"),
+        })
+    }
+
     /// Read a named secret. Needs `Secrets`.
     fn secret(&mut self, name: &str) -> Result<Secret, PluginError>;
+
+    /// Execute a shell command. Needs `Process` and a user approval; a refused
+    /// approval returns [`PluginError::ApprovalDenied`].
+    fn exec(
+        &mut self,
+        command: &str,
+        args: &[&str],
+        cwd: Option<&str>,
+    ) -> Result<ExecResult, PluginError> {
+        let _ = (command, args, cwd);
+        Err(PluginError::Host {
+            operation: "exec",
+            message: String::from("no exec access is wired into this context"),
+        })
+    }
+
+    /// Read structured log entries. Needs `Log`.
+    fn log_read(&mut self, limit: usize) -> Result<Vec<LogEntry>, PluginError> {
+        let _ = limit;
+        Err(PluginError::Host {
+            operation: "log_read",
+            message: String::from("no log read access is wired into this context"),
+        })
+    }
+
+    /// Get system information (OS, arch, hostname, etc.). Read-only, no capability needed.
+    fn system_info(&mut self) -> Result<SystemInfo, PluginError> {
+        Err(PluginError::Host {
+            operation: "system_info",
+            message: String::from("no system info access is wired into this context"),
+        })
+    }
 
     /// Spawn a process. Needs `Process` and a user approval; a refused
     /// approval returns [`PluginError::ApprovalDenied`].

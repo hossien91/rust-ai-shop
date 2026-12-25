@@ -8,6 +8,10 @@ members = [
     "plugins/model-openai",
     "plugins/agent",
     "plugins/storage-sqlite",
+    "plugins/tool-fs",
+    "plugins/tool-shell",
+    "plugins/tool-logs",
+    "plugins/tool-system",
 ]
 
 [workspace.package]

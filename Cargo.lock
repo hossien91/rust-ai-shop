@@ -2217,6 +2217,58 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
+name = "tool-fs"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "extism-pdk",
+ "kernel",
+ "plugin-sdk",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "tool-logs"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "extism-pdk",
+ "kernel",
+ "plugin-sdk",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "tool-shell"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "extism-pdk",
+ "kernel",
+ "plugin-sdk",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
+name = "tool-system"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "extism-pdk",
+ "kernel",
+ "plugin-sdk",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "tracing"
 version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -313,6 +313,94 @@ impl WasmInstance {
             );
         }
 
+        // host_fs(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
+        {
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_fs",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_fs_impl(plugin, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
+        // host_exec(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
+        {
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_exec",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_exec_impl(plugin, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
+        // host_log_read(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_log_read",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_log_read_impl(
+                        plugin,
+                        &services,
+                        &capabilities,
+                        args,
+                    ));
+                    Ok(())
+                },
+            );
+        }
+
+        // host_system(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_system",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_system_impl(
+                        plugin,
+                        &services,
+                        &capabilities,
+                        args,
+                    ));
+                    Ok(())
+                },
+            );
+        }
+
         let plugin = builder.build().map_err(|error| PluginError::Host {
             operation: "instantiate",
             message: error.to_string(),
@@ -615,6 +703,48 @@ impl RuntimeServices for BuiltinsServices {
                 operation: "call_service",
                 message: format!("no installed plugin provides the service `{service}`"),
             }),
+        }
+    }
+
+    fn log_read(&self, limit: usize) -> Vec<plugin_sdk::LogEntry> {
+        // Read from the log file if it exists; return empty vec otherwise.
+        let log_path = std::path::Path::new("logs").join("app.log");
+        if !log_path.exists() {
+            return Vec::new();
+        }
+        let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let entries: Vec<plugin_sdk::LogEntry> = content
+            .lines()
+            .filter_map(|line| {
+                let parts: Vec<&str> = line.splitn(3, '|').collect();
+                if parts.len() == 3 {
+                    Some(plugin_sdk::LogEntry {
+                        level: match parts[0].trim() {
+                            "ERROR" => plugin_sdk::LogLevel::Error,
+                            "WARN" => plugin_sdk::LogLevel::Warn,
+                            "INFO" => plugin_sdk::LogLevel::Info,
+                            "DEBUG" => plugin_sdk::LogLevel::Debug,
+                            "TRACE" => plugin_sdk::LogLevel::Trace,
+                            _ => plugin_sdk::LogLevel::Info,
+                        },
+                        message: parts[2].trim().to_string(),
+                        timestamp: parts[1].trim().to_string(),
+                    })
+                } else {
+                    None
+                }
+            })
+            .take(limit)
+            .collect();
+        entries
+    }
+
+    fn system_info(&self) -> plugin_sdk::SystemInfo {
+        plugin_sdk::SystemInfo {
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            hostname: "unknown".to_string(),
+            path_separator: std::path::MAIN_SEPARATOR.to_string(),
         }
     }
 }
@@ -1080,6 +1210,295 @@ fn host_http_impl(
             }
         }
         Err(error) => fail_plugin_error(plugin, &error),
+    }
+}
+
+
+fn host_fs_impl(
+    plugin: &mut CurrentPlugin,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let req_ptr = val_i64(&args[0]) as u64;
+    let req_len = val_i64(&args[1]) as u64;
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
+        Ok(bytes) => bytes,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                format!("expected a JSON fs request: {error}"),
+            );
+        }
+    };
+    // The request JSON has: {"mode":"read"|"write","path":"...","content":...}
+    let mode = request_json
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("read");
+    let Some(path) = request_json.get("path").and_then(serde_json::Value::as_str) else {
+        return fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            "fs request needs a `path` string",
+        );
+    };
+    let path = path.to_string();
+    // Resolve relative paths against the host's CWD (the project root).
+    let abs_path = std::path::Path::new(&path);
+    let abs_path = if abs_path.is_absolute() {
+        abs_path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(abs_path))
+            .unwrap_or_else(|_| std::path::PathBuf::from(&path))
+    };
+    // Read is free within the project root (CWD); write needs `fs` capability.
+    match mode {
+        "read" => {
+            // Check: path must be under the project root (CWD).
+            let cwd = std::env::current_dir().unwrap_or_default();
+            let cwd_str = cwd.to_string_lossy().to_string();
+            let path_str = abs_path.to_string_lossy().to_string();
+            if !plugin_sdk::is_under(&path_str, &cwd_str) {
+                return fail_neg(
+                    plugin,
+                    Status::PermissionDenied as i32,
+                    format!("read `{path}` is outside the project root"),
+                );
+            }
+            // Read the file; fall back gracefully if it doesn't exist.
+            let content = std::fs::read(&abs_path);
+            let content = match content {
+                Ok(data) => data,
+                Err(_) => {
+                    match write_guest_result(plugin, out_ptr, cap, &[]) {
+                        Ok(_) => {}
+                        Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+                    };
+                    return 0;
+                }
+            };
+            match write_guest_result(plugin, out_ptr, cap, &content) {
+                Ok(_written) => return content.len() as i64,
+                Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+            }
+        }
+        "write" => {
+            // Write needs `fs` capability covering the absolute path.
+            let path_str = abs_path.to_string_lossy().to_string();
+            if !capabilities
+                .iter()
+                .any(|held| plugin_sdk::allows_fs(held, &path_str))
+            {
+                return fail_neg(
+                    plugin,
+                    Status::PermissionDenied as i32,
+                    format!("capability `fs:{}` was not granted", path_str),
+                );
+            }
+            let Some(content_b64) = request_json.get("content").and_then(serde_json::Value::as_str) else {
+                return fail_neg(
+                    plugin,
+                    Status::InvalidInput as i32,
+                    "fs write request needs a `content` string (base64)",
+                );
+            };
+            let content = match STANDARD.decode(content_b64) {
+                Ok(data) => data,
+                Err(error) => {
+                    return fail_neg(
+                        plugin,
+                        Status::InvalidInput as i32,
+                        format!("`content` is not valid base64: {error}"),
+                    );
+                }
+            };
+            // Write the file; parent directories are created if needed.
+            let result: i32 = {
+                if let Some(parent) = abs_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&abs_path, &content) {
+                    Ok(()) => 0,
+                    Err(_) => -1,
+                }
+            };
+            match write_guest_result(plugin, out_ptr, cap, &[result as u8]) {
+                Ok(_written) => return result as i64,
+                Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+            }
+        }
+        _ => fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            format!("unknown fs mode `{mode}`, expected `read` or `write`"),
+        ),
+    }
+}
+
+fn host_exec_impl(
+    plugin: &mut CurrentPlugin,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let req_ptr = val_i64(&args[0]) as u64;
+    let req_len = val_i64(&args[1]) as u64;
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
+        Ok(bytes) => bytes,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                format!("expected a JSON exec request: {error}"),
+            );
+        }
+    };
+    let Some(command) = request_json.get("command").and_then(serde_json::Value::as_str) else {
+        return fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            "exec request needs a `command` string",
+        );
+    };
+    let command = command.to_string();
+    let args_vec: Vec<String> = request_json
+        .get("args")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+    let cwd = request_json
+        .get("cwd")
+        .and_then(serde_json::Value::as_str)
+        .map(String::from);
+    // `Process` capability check: exec needs `process` capability.
+    if !capabilities
+        .iter()
+        .any(|held| plugin_sdk::allows(held, &Capability::Process))
+    {
+        return fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            "capability `process` was not granted",
+        );
+    }
+    // Execute the command.
+    let mut cmd = std::process::Command::new(&command);
+    cmd.args(&args_vec);
+    if let Some(ref work_dir) = cwd {
+        cmd.current_dir(work_dir);
+    }
+    let output = match cmd.output() {
+        Ok(out) => out,
+        Err(error) => {
+            return fail_neg(
+                plugin,
+                Status::Error as i32,
+                format!("exec failed: {error}"),
+            );
+        }
+    };
+    let result = serde_json::json!({
+        "status": output.status.code().unwrap_or(-1),
+        "stdout": String::from_utf8_lossy(&output.stdout),
+        "stderr": String::from_utf8_lossy(&output.stderr),
+    })
+    .to_string();
+    match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
+        Ok(_written) => return result.len() as i64,
+        Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+    }
+}
+
+fn host_log_read_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let req_ptr = val_i64(&args[0]) as u64;
+    let req_len = val_i64(&args[1]) as u64;
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
+        Ok(bytes) => bytes,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                format!("expected a JSON log_read request: {error}"),
+            );
+        }
+    };
+    let limit = request_json
+        .get("limit")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(100) as usize;
+    // `Log` capability check: reading logs needs `log` capability.
+    if !capabilities
+        .iter()
+        .any(|held| plugin_sdk::allows(held, &Capability::Log))
+    {
+        return fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            "capability `log` was not granted",
+        );
+    }
+    // Read logs from the host's log store.
+    let entries = services.log_read(limit);
+    let result = serde_json::json!({
+        "entries": entries.iter().map(|e| serde_json::json!({
+            "level": e.level.as_str(),
+            "message": e.message,
+            "timestamp": e.timestamp,
+        })).collect::<Vec<_>>(),
+    })
+    .to_string();
+    match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
+        Ok(_written) => return result.len() as i64,
+        Err(error) => return fail_neg(plugin, Status::Error as i32, error),
+    }
+}
+
+fn host_system_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let req_ptr = val_i64(&args[0]) as u64;
+    let req_len = val_i64(&args[1]) as u64;
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    // System info is read-only; no capability needed.
+    let info = services.system_info();
+    let result = serde_json::json!({
+        "os": info.os,
+        "arch": info.arch,
+        "hostname": info.hostname,
+        "path_separator": info.path_separator,
+    })
+    .to_string();
+    match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
+        Ok(_written) => return result.len() as i64,
+        Err(error) => return fail_neg(plugin, Status::Error as i32, error),
     }
 }
 
