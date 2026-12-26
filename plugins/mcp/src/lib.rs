@@ -37,6 +37,15 @@ mod abi;
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 /// Key under which the MCP session state is stored in the host KV.
 pub const SESSION_KEY: &str = "mcp:session";
+/// Default `User-Agent`: a browser identity.
+///
+/// The MCP `clientInfo` already identifies this client honestly at the
+/// protocol level; at the HTTP level aggressive WAFs challenge (or even
+/// hang) requests with unknown/bot user-agents — `curl/…` is dropped
+/// outright by some of them — so the transport speaks like a browser
+/// unless the operator overrides the header in `mcp.connect`.
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
+                                  (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 /// One tool this plugin exposes to the agent / host.
 pub const TOOLS: &[Tool] = &[
@@ -114,6 +123,14 @@ fn mcp_headers(
             "application/json, text/event-stream".to_string(),
         ),
     ];
+    // Browser-like User-Agent unless the operator configured their own
+    // (checked case-insensitively so a lowercase `user-agent` overrides too).
+    if !extra
+        .keys()
+        .any(|name| name.eq_ignore_ascii_case("user-agent"))
+    {
+        headers.push(("User-Agent".to_string(), BROWSER_USER_AGENT.to_string()));
+    }
     for (name, value) in extra {
         headers.push((name.clone(), value.clone()));
     }

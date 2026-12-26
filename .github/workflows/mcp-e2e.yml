@@ -31,6 +31,7 @@ jobs:
       - name: Solve anti-bot JS challenge
         env:
           MCP_E2E_URL: ${{ secrets.MCP_E2E_URL }}
+          MCP_E2E_HEADERS: ${{ secrets.MCP_E2E_HEADERS }}
         run: |
           UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
           INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"challenge-probe","version":"0.0.1"}}}'
@@ -58,6 +59,28 @@ jobs:
             fi
             echo "MCP_E2E_COOKIE=$CK" >> "$GITHUB_ENV"
             echo "solved and verified anti-bot challenge"
+
+            # Informational: isolate which request-profile details the WAF
+            # keys on, so a failure in the Rust test can be attributed
+            # (UA / HTTP version / accept-encoding / Authorization) instead
+            # of guessed at.
+            AUTH=$(printf '%s' "${MCP_E2E_HEADERS:-{\}}" | python3 -c 'import sys,json; print(json.load(sys.stdin).get("Authorization",""))' 2>/dev/null || true)
+            probe() {
+              label=$1; shift
+              out=$(post "$@")
+              if printf '%s' "$out" | grep -q 'toNumbers('; then
+                echo "diagnostic [$label] -> CHALLENGED"
+              else
+                echo "diagnostic [$label] -> passed"
+              fi
+            }
+            echo "WAF profile diagnostics:"
+            probe "cookie only" -b "$CK"
+            probe "cookie + Authorization" -b "$CK" -H "Authorization: $AUTH"
+            probe "cookie + http1.1" -b "$CK" --http1.1
+            probe "cookie + accept-encoding" -b "$CK" --compressed
+            probe "cookie + ureq UA" -b "$CK" -A 'ureq/3.6.0'
+            probe "no cookie (control)" -A "$UA"
           else
             echo "MCP_E2E_COOKIE=" >> "$GITHUB_ENV"
             echo "no challenge on this egress"
