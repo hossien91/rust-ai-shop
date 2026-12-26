@@ -2827,4 +2827,112 @@ mod tests {
 
         instance.stop().expect("stop");
     }
+
+    /// Phase 8 acceptance against a **real** MCP server over the internet.
+    ///
+    /// Opt-in: the test skips unless `MCP_E2E_URL` is set, so the default
+    /// `cargo test --workspace` stays hermetic. Optional companion env vars:
+    /// - `MCP_E2E_HEADERS` — JSON object of extra headers, e.g.
+    ///   `{"Authorization":"Basic ..."}` for servers that need auth.
+    /// - `MCP_E2E_COOKIE` — raw `Cookie` header value (anti-bot challenges).
+    /// - `MCP_E2E_TOOL` — tool to call (default `onemcp_get-site-info`).
+    ///
+    /// The CI workflow `mcp-e2e.yml` (manual dispatch) sets these from
+    /// repository secrets and solves the anti-bot challenge first.
+    #[test]
+    fn mcp_real_server_end_to_end() {
+        let Ok(url) = std::env::var("MCP_E2E_URL") else {
+            eprintln!("skipping mcp_real_server_end_to_end: MCP_E2E_URL is not set");
+            return;
+        };
+        let mut headers: BTreeMap<String, String> = std::env::var("MCP_E2E_HEADERS")
+            .ok()
+            .filter(|raw| !raw.trim().is_empty())
+            .map(|raw| {
+                serde_json::from_str(&raw)
+                    .expect("MCP_E2E_HEADERS must be a JSON object of string values")
+            })
+            .unwrap_or_default();
+        if let Ok(cookie) = std::env::var("MCP_E2E_COOKIE") {
+            if !cookie.is_empty() {
+                headers.insert("Cookie".to_owned(), cookie);
+            }
+        }
+        let host = url_host(&url).unwrap_or_else(|| panic!("MCP_E2E_URL has no host: {url}"));
+
+        let Some(path) = mcp_wasm_artifact() else {
+            if std::env::var_os("CI").is_some() {
+                panic!("mcp.wasm is missing in CI; build plugins/mcp for wasm32-wasip1");
+            }
+            eprintln!("skipping mcp test: build plugins/mcp for wasm32-wasip1 first");
+            return;
+        };
+        let bytes = std::fs::read(path).expect("read mcp.wasm");
+
+        // Real builtins: the ureq HTTP client and the jsonl kv store.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = kernel::Registry::new();
+        let builtins = crate::builtin::install(&registry, dir.path()).expect("install builtins");
+        let services = Arc::new(BuiltinsServices::new(builtins));
+
+        let sandbox = Sandbox::new("/tmp")
+            .with_capability(Capability::Log)
+            .with_capability(Capability::Kv)
+            .with_capability(Capability::Http(vec![host.clone()]))
+            .with_fuel(400_000_000);
+        let runtime = WasmRuntime;
+        let mut instance = runtime
+            .instantiate(
+                Module::Wasm(bytes),
+                sandbox,
+                services as Arc<dyn RuntimeServices>,
+            )
+            .expect("instantiate mcp");
+
+        instance.load().expect("load");
+        instance.start().expect("start");
+
+        // 1. Connect: initialize handshake against the real server.
+        let connect = serde_json::json!({ "url": url, "headers": headers }).to_string();
+        let output = instance
+            .call("mcp.connect", connect.as_bytes())
+            .expect("mcp.connect");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("connect output");
+        assert_eq!(value["connected"], true, "connect output: {value}");
+        assert!(
+            !value["protocol_version"]
+                .as_str()
+                .unwrap_or_default()
+                .is_empty(),
+            "missing protocol_version: {value}"
+        );
+
+        // 2. List the tools the real server exposes.
+        let output = instance
+            .call("mcp.tools.list", b"{}")
+            .expect("mcp.tools.list");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("list output");
+        let tools = value["tools"].as_array().expect("tools array");
+        assert!(!tools.is_empty(), "the real server exposed no tools");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        eprintln!("real server tools: {names:?}");
+
+        // 3. Call one read-only tool on the real server.
+        let tool =
+            std::env::var("MCP_E2E_TOOL").unwrap_or_else(|_| "onemcp_get-site-info".to_owned());
+        let call = serde_json::json!({ "name": tool, "arguments": {} }).to_string();
+        let output = instance
+            .call("mcp.tools.call", call.as_bytes())
+            .expect("mcp.tools.call");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("call output");
+        assert_ne!(value["isError"], true, "tool returned isError: {value}");
+        let text = value["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(!text.is_empty(), "tool returned no text: {value}");
+        eprintln!("tool `{tool}` -> {text}");
+
+        instance.stop().expect("stop");
+    }
 }
