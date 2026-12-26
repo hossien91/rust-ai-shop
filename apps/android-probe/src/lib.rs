@@ -215,7 +215,7 @@ use android_activity::AndroidApp;
 #[cfg(target_os = "android")]
 mod android_ui {
     use super::probe;
-    use android_activity::AndroidApp;
+    use android_activity::{AndroidApp, MainEvent, PollEvent};
     use jni::{objects::JString, refs::Global};
     use std::sync::mpsc;
 
@@ -235,7 +235,10 @@ mod android_ui {
             Context => "android.content.Context",
         },
         methods {
-            static fn make_text(context: Context, text: JString, duration: i32) -> Toast,
+            // `Toast.makeText(Context, CharSequence, int)` — the text parameter
+            // is a `CharSequence`, so bind it as `JCharSequence` (a `JString`
+            // converts into it via the generated `AsRef` impl).
+            static fn make_text(context: Context, text: JCharSequence, duration: i32) -> Toast,
             fn show(),
         }
     }
@@ -291,9 +294,16 @@ mod android_ui {
         println!("android-probe RESULT: {verdict}");
         toast(&app, &verdict);
 
-        // Keep the activity alive until the user closes it.
+        // Keep the activity alive until the user closes it. Re-show the
+        // verdict whenever the app resumes, so a missed Toast can be seen
+        // again just by switching away and back.
         loop {
-            app.poll_events(Some(std::time::Duration::from_millis(500)), |_| {});
+            let shown = verdict.clone();
+            app.poll_events(Some(std::time::Duration::from_millis(500)), |event| {
+                if let PollEvent::Main(MainEvent::Resume { .. }) = event {
+                    toast(&app, &shown);
+                }
+            });
         }
     }
 }
