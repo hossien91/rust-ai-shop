@@ -22,17 +22,22 @@ REST API ووکامرس (`wc/v3`) و وردپرس (`wp/v2`) یک فروشگاه 
 
 ### پلاگین (`plugins/store-woo/`)
 
-- **`plugin.toml`**: `capabilities = ["log", "kv", "http:shop.example.com", "secrets"]`،
+- **`plugin.toml`**: `capabilities = ["log", "kv", "http:rustshop.kesug.com", "secrets"]`،
   `provides = store = 1.0.0`، `requires = storage = ^1`. کاربر قبل از نصب
   `http:` را به هاست واقعی فروشگاه خود تغییر می‌دهد.
 - **`src/lib.rs`** (منطق خالص، تست‌پذیر native):
   - `woo_request`: یک درخواست REST با Basic Auth؛ آدرس
     `{base}/wp-json/wc/v3/...` (یا `wp/v2` برای وردپرس). پاسخ غیر-JSON یا
     غیر-2xx به `PluginError::Host` با `code`/`message` ووکامرس تبدیل می‌شود.
+    User-Agent مرورگر می‌فرستد تا از challenge رد شود.
   - ابزارها: `store.configure`، `store.tools.list`،
     `store.products.list/get/create/update/delete`،
     `store.orders.list/get/update`، `store.inventory.update`،
     `store.categories.list`.
+- **`src/challenge.rs`**: حل‌کنندهٔ چالش ضدربات میزبان (صفحهٔ `slowAES`):
+  مقادیر `toNumbers` (کلید/IV/متن رمز) را از HTML می‌خواند، با AES-128-CBC
+  بدون padding رمزگشایی می‌کند، و درخواست را با کوکی `__test=...` دوباره
+  می‌فرستد. در برابر فروشگاه واقعی `rustshop.kesug.com` تأیید شده است.
 - **`src/abi.rs`**: ABI اکسیسم (همان الگوی `mcp`) با افزودن `host_secret`.
 
 ### پل HTTP (`crates/server/`)
@@ -67,6 +72,8 @@ curl -H "Authorization: Bearer <توکن>" -H "Content-Type: application/json" \
 
 - ✅ کد، تست‌ها و CI سبز (fmt، clippy `-D warnings`، بیلد wasm، تست سرور زنده).
 - ✅ پلاگین load می‌شود، ابزارها dispatch می‌شوند، احراز هویت پل کار می‌کند.
-- 🔶 اتصال به یک فروشگاه ووکامرس **واقعی** و تأیید نوشتن (approval gate)
-  مانده — فاز بعد.
+- ✅ اتصال به فروشگاه ووکامرس **واقعی** (`rustshop.kesug.com`): حل چالش
+  ضدربات AES (کوکی `__test`)، خواندن دسته‌بندی/سفارش/محصول، و نوشتن
+  (ایجاد و حذف محصول) از مسیر پل HTTP — همگی تست شدند.
+- 🔶 تأیید نوشتن (approval gate) هنوز مانده — فاز بعد.
 - 🔶 UI کاتلین (پوستهٔ موبایل) که به این پل وصل می‌شود — فاز بعد.
