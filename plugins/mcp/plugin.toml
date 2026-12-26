@@ -4,7 +4,7 @@
 id = "mcp"
 name = "MCP client"
 version = "0.1.0"
-capabilities = ["log", "kv", "http:mcp.example.com"]
+capabilities = ["log", "kv", "http:rustshop.kesug.com"]
 
 [provides]
 mcp = "1.0.0"

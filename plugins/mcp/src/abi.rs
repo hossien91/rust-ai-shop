@@ -114,6 +114,25 @@ impl Context for ExtismContext {
         capabilities()
     }
 
+    /// The host allowlist is operator-configured in plugin.toml (the real
+    /// MCP server host may be any domain), so the guest keeps no static
+    /// `Http` entry in [`capabilities`]: ask the host authoritatively via
+    /// `host_require`, which checks the granted capability and answers
+    /// with a typed `PermissionDenied` when the host is not granted.
+    fn require_http(&self, host: &str) -> Result<(), PluginError> {
+        let cap_str = format!("http:{host}");
+        let status = unsafe { host_require(cap_str.as_ptr() as i64, cap_str.len() as i64) };
+        if status < 0 {
+            Err(PluginError::Host {
+                operation: "http",
+                message: host_error_message()
+                    .unwrap_or_else(|| format!("capability `http:{host}` was not granted")),
+            })
+        } else {
+            Ok(())
+        }
+    }
+
     fn log(&mut self, level: LogLevel, message: &str) -> Result<(), PluginError> {
         self.require(&Capability::Log)?;
         let memory = Memory::from_bytes(message.as_bytes()).map_err(|error| PluginError::Host {
@@ -169,6 +188,7 @@ impl Context for ExtismContext {
             .url
             .split_once("://")
             .and_then(|(_, rest)| rest.split('/').next())
+            .and_then(|authority| authority.split(':').next())
             .unwrap_or(request.url);
         let cap_str = format!("http:{host}");
         let status = unsafe { host_require(cap_str.as_ptr() as i64, cap_str.len() as i64) };

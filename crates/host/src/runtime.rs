@@ -41,11 +41,13 @@
 //! offsets into linear memory.
 
 use std::collections::BTreeMap;
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex, OnceLock, RwLock},
-    time::Duration,
-};
+#[allow(unused_imports)]
+use std::io::{Read, Write};
+#[allow(unused_imports)]
+use std::net::TcpListener;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::Duration;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use extism::convert::MemoryHandle;
@@ -2533,6 +2535,294 @@ mod tests {
         assert_eq!(
             services.model_requests.lock().expect("model mutex").len(),
             2
+        );
+
+        instance.stop().expect("stop");
+    }
+
+    fn mcp_wasm_artifact() -> Option<PathBuf> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins/mcp/target/wasm32-wasip1/release/mcp.wasm");
+        path.exists().then_some(path)
+    }
+
+    /// A minimal loopback MCP server: speaks just enough Streamable HTTP
+    /// JSON-RPC for the client plugin (`initialize`,
+    /// `notifications/initialized`, `tools/list`, `tools/call`) and records
+    /// the method of every request it served *before* responding, together
+    /// with the `Mcp-Session-Id` header the request carried, so the caller
+    /// can assert the protocol sequence and the session echo. One request
+    /// per connection (`connection: close`); the loop stops after
+    /// [`MCP_MAX_REQUESTS`].
+    #[allow(clippy::type_complexity)]
+    fn mcp_loopback_server() -> (String, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+        const MCP_MAX_REQUESTS: usize = 8;
+        let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
+        let address = listener.local_addr().expect("bound address");
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_thread = seen.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(MCP_MAX_REQUESTS) {
+                let Ok(mut stream) = stream else { break };
+                // Read the request head up to the blank line.
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read(&mut byte).unwrap_or(0) == 0 {
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                let head_text = String::from_utf8_lossy(&head).into_owned();
+                let length = head_text
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                let session_header = head_text.lines().find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("mcp-session-id")
+                        .then(|| value.trim().to_string())
+                });
+                let mut body = vec![0u8; length];
+                stream.read_exact(&mut body).ok();
+                let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let method = request
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let id = request
+                    .get("id")
+                    .and_then(serde_json::Value::as_i64)
+                    .unwrap_or(0);
+
+                // Record before answering: the client only returns once the
+                // response is read, so the entry is visible by then.
+                seen_thread
+                    .lock()
+                    .expect("seen mutex")
+                    .push((method.clone(), session_header));
+
+                let (status, response_body) = match method.as_str() {
+                    "initialize" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": {
+                                "protocolVersion": "2025-11-25",
+                                "serverInfo": {"name": "loopback-mcp", "version": "0.0.1"},
+                                "capabilities": {},
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    "tools/list" => (
+                        "200 OK",
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "result": {"tools": [
+                                {"name": "echo", "description": "Echo the text back.",
+                                 "inputSchema": {"type": "object",
+                                     "properties": {"text": {"type": "string"}},
+                                     "required": ["text"]}},
+                                {"name": "add", "description": "Add two integers.",
+                                 "inputSchema": {"type": "object",
+                                     "properties": {"a": {"type": "integer"},
+                                                    "b": {"type": "integer"}},
+                                     "required": ["a", "b"]}},
+                            ]}
+                        })
+                        .to_string(),
+                    ),
+                    "tools/call" => {
+                        let params = request.get("params").cloned().unwrap_or_default();
+                        let name = params
+                            .get("name")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default();
+                        let arguments = params.get("arguments").cloned().unwrap_or_default();
+                        let text = match name {
+                            "echo" => arguments
+                                .get("text")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned(),
+                            "add" => {
+                                let a = arguments
+                                    .get("a")
+                                    .and_then(serde_json::Value::as_i64)
+                                    .unwrap_or(0);
+                                let b = arguments
+                                    .get("b")
+                                    .and_then(serde_json::Value::as_i64)
+                                    .unwrap_or(0);
+                                (a + b).to_string()
+                            }
+                            other => format!("unknown tool `{other}`"),
+                        };
+                        (
+                            "200 OK",
+                            serde_json::json!({
+                                "jsonrpc": "2.0", "id": id,
+                                "result": {
+                                    "content": [{"type": "text", "text": text}],
+                                    "isError": false,
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                    // The fire-and-forget notification: 202, no body.
+                    "notifications/initialized" => ("202 Accepted", String::new()),
+                    other => (
+                        "200 OK",
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": id,
+                            "error": {
+                                "code": -32601,
+                                "message": format!("method not found: {other}"),
+                            }
+                        })
+                        .to_string(),
+                    ),
+                };
+
+                let response = if response_body.is_empty() {
+                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                } else {
+                    format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                         content-length: {}\r\nconnection: close\r\n\r\n{response_body}",
+                        response_body.len()
+                    )
+                };
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{address}/mcp"), seen)
+    }
+
+    /// Phase 8 acceptance: the real `mcp.wasm` performs the Streamable
+    /// HTTP handshake against a loopback MCP server, lists its tools and
+    /// calls two of them — the full stack (guest ABI → `host_http` →
+    /// ureq → socket) with no internet access. This also exercises the
+    /// guest-side `require_http` fast-fail via `host_require`, which the
+    /// native unit tests cannot see.
+    #[test]
+    fn mcp_end_to_end() {
+        let Some(path) = mcp_wasm_artifact() else {
+            if std::env::var_os("CI").is_some() {
+                panic!("mcp.wasm is missing in CI; build plugins/mcp for wasm32-wasip1");
+            }
+            eprintln!("skipping mcp test: build plugins/mcp for wasm32-wasip1 first");
+            return;
+        };
+        let bytes = std::fs::read(path).expect("read mcp.wasm");
+        let (base_url, seen) = mcp_loopback_server();
+
+        // Real builtins: the ureq HTTP client and the jsonl kv store.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let registry = kernel::Registry::new();
+        let builtins = crate::builtin::install(&registry, dir.path()).expect("install builtins");
+        let services = Arc::new(BuiltinsServices::new(builtins));
+
+        let sandbox = Sandbox::new("/tmp")
+            .with_capability(Capability::Log)
+            .with_capability(Capability::Kv)
+            .with_capability(Capability::Http(vec!["127.0.0.1".to_owned()]))
+            .with_fuel(100_000_000);
+        let runtime = WasmRuntime;
+        let mut instance = runtime
+            .instantiate(
+                Module::Wasm(bytes),
+                sandbox,
+                services as Arc<dyn RuntimeServices>,
+            )
+            .expect("instantiate mcp");
+
+        let manifest = instance.manifest().expect("manifest");
+        assert_eq!(manifest.id.as_str(), "mcp");
+
+        instance.load().expect("load");
+        instance.start().expect("start");
+
+        // 1. Connect: the initialize handshake plus the initialized
+        //    notification; the session is persisted in the host kv.
+        let connect = serde_json::json!({ "url": base_url }).to_string();
+        let output = instance
+            .call("mcp.connect", connect.as_bytes())
+            .expect("mcp.connect");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("connect output");
+        assert_eq!(value["connected"], true);
+        assert_eq!(value["protocol_version"], "2025-11-25");
+
+        // 2. List the tools the server exposes.
+        let output = instance
+            .call("mcp.tools.list", b"{}")
+            .expect("mcp.tools.list");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("list output");
+        let tools = value["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["echo", "add"]);
+
+        // 3. Call two tools on the server.
+        let call =
+            serde_json::json!({"name": "echo", "arguments": {"text": "hello mcp"}}).to_string();
+        let output = instance
+            .call("mcp.tools.call", call.as_bytes())
+            .expect("mcp.tools.call echo");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("call output");
+        assert_eq!(value["isError"], false);
+        assert_eq!(value["content"][0]["text"], "hello mcp");
+
+        let call = serde_json::json!({"name": "add", "arguments": {"a": 2, "b": 40}}).to_string();
+        let output = instance
+            .call("mcp.tools.call", call.as_bytes())
+            .expect("mcp.tools.call add");
+        let value: serde_json::Value = serde_json::from_slice(&output).expect("call output");
+        assert_eq!(value["content"][0]["text"], "42");
+
+        // The server saw the protocol in the client's call order, together
+        // with the Mcp-Session-Id each request carried.
+        let sequence = seen.lock().expect("seen mutex").clone();
+        let expected: Vec<&str> = sequence
+            .iter()
+            .filter_map(|(m, _)| {
+                // notifications/initialized has no useful method name here, skip
+                if *m == "notifications/initialized" {
+                    return None;
+                }
+                Some(m.as_str())
+            })
+            .collect();
+        assert_eq!(
+            expected,
+            vec![
+                "initialize",
+                "notifications/initialized",
+                "tools/list",
+                "tools/call",
+                "tools/call"
+            ]
+        );
+        // also verify the session echo: the server should have seen
+        // a Mcp-Session-Id header on every request after initialize.
+        let has_session_on_every = sequence
+            .iter()
+            .take_while(|(m, _)| *m != "notifications/initialized")
+            .all(|(_, sid)| sid.is_some());
+        assert!(
+            has_session_on_every,
+            "expected Mcp-Session-Id on every request after init"
         );
 
         instance.stop().expect("stop");

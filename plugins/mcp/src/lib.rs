@@ -70,6 +70,10 @@ struct Session {
     session_id: Option<String>,
     /// Negotiated protocol version.
     protocol_version: String,
+    /// Extra headers the operator configured for this server
+    /// (`Authorization`, `Cookie`, ...) and that ride along on every request.
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
 }
 
 /// Unwrap a JSON-RPC response envelope: return the `result` object, or turn
@@ -94,6 +98,29 @@ fn json_rpc_result<'a>(
         operation,
         message: format!("MCP response has neither `result` nor `error`: {value}"),
     })
+}
+
+/// Headers for one MCP request: the protocol defaults, the operator-supplied
+/// extras (`Authorization`, `Cookie`, ...) and — once the server assigned
+/// one — the session id every follow-up request must echo back.
+fn mcp_headers(
+    extra: &BTreeMap<String, String>,
+    session_id: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("Content-Type".to_string(), "application/json".to_string()),
+        (
+            "Accept".to_string(),
+            "application/json, text/event-stream".to_string(),
+        ),
+    ];
+    for (name, value) in extra {
+        headers.push((name.clone(), value.clone()));
+    }
+    if let Some(session_id) = session_id {
+        headers.push(("Mcp-Session-Id".to_string(), session_id.to_string()));
+    }
+    headers
 }
 
 /// The MCP plugin: handles lifecycle and tool dispatch.
@@ -179,6 +206,19 @@ impl<C: Context> McpPlugin<C> {
             .ok_or_else(|| PluginError::invalid_input("mcp.connect", "missing `url`"))?
             .to_string();
 
+        // Optional extra headers ({"Authorization": "Basic ...", ...}) the
+        // operator configured for this server; they are sent with every
+        // request of the session.
+        let headers: BTreeMap<String, String> = match request.get("headers") {
+            None | Some(Value::Null) => BTreeMap::new(),
+            Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
+                PluginError::invalid_input(
+                    "mcp.connect",
+                    format!("`headers` must be an object of string values: {error}"),
+                )
+            })?,
+        };
+
         // If already connected to a *different* server, error.
         if self.is_connected() {
             let stored = self.read_session()?;
@@ -194,29 +234,37 @@ impl<C: Context> McpPlugin<C> {
         }
 
         // Perform the Streamable HTTP initialize handshake.
-        let session = self.perform_initialize(&url).map_err(|e| {
+        let session = self.perform_initialize(&url, &headers).map_err(|e| {
             PluginError::invalid_input("mcp.connect", format!("initialize failed: {e}"))
         })?;
 
         // Persist the session.
         self.write_session(&session)?;
 
-        // Return a JSON output the model can read.
+        // Return a JSON output the model can read. The server view is built
+        // field by field so the configured headers (credentials!) never leak
+        // into the tool output.
         let output = json!({
             "connected": true,
             "protocol_version": session.protocol_version,
-            "server": session,
+            "server": {
+                "url": session.url,
+                "session_id": session.session_id,
+                "protocol_version": session.protocol_version,
+            },
         });
         Ok(serde_json::to_string(&output).unwrap_or_default().into())
     }
 
     /// Perform the Streamable HTTP initialize request + optional `notifications/initialized`.
-    fn perform_initialize(&mut self, url: &str) -> Result<Session, PluginError> {
-        // Base headers common to every MCP request.
-        let headers: Vec<(&str, &str)> = vec![
-            ("Content-Type", "application/json"),
-            ("Accept", "application/json, text/event-stream"),
-        ];
+    fn perform_initialize(
+        &mut self,
+        url: &str,
+        extra_headers: &BTreeMap<String, String>,
+    ) -> Result<Session, PluginError> {
+        // Base headers common to every MCP request, plus the operator-supplied
+        // extras (Authorization, Cookie, ...).
+        let headers = mcp_headers(extra_headers, None);
 
         // --- 1. initialize request ---
         let init_body = json!({
@@ -234,6 +282,15 @@ impl<C: Context> McpPlugin<C> {
         });
 
         let init_response = self.send_http_request(url, &headers, &init_body)?;
+
+        // Capture the server-assigned session id, if the server sent one;
+        // every follow-up request echoes it back.
+        let session_id = init_response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("Mcp-Session-Id"))
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.is_empty());
 
         // Parse the initialize response: expect either application/json or text/event-stream.
         let init_value = self.parse_mcp_response(&init_response, Some(1))?;
@@ -253,41 +310,49 @@ impl<C: Context> McpPlugin<C> {
             // no id: pure notification
         });
         // We do not await/validate the response body; just send and ignore errors.
-        let _ = self.send_http_request(url, &headers, &init_notif_body);
+        let notif_headers = mcp_headers(extra_headers, session_id.as_deref());
+        let _ = self.send_http_request(url, &notif_headers, &init_notif_body);
 
         // Build the session state.
         let session = Session {
             url: url.to_string(),
-            session_id: Some("initialized".to_string()), // placeholder; actual id from server if needed
+            session_id,
             protocol_version,
+            headers: extra_headers.clone(),
         };
         Ok(session)
     }
 
-    /// Send a single HTTP POST to the MCP server URL with optional Mcp-Session-Id.
+    /// Send a single HTTP POST to the MCP server URL.
     fn send_http_request(
         &mut self,
         url: &str,
-        headers: &[(&str, &str)],
+        headers: &[(String, String)],
         body: &Value,
     ) -> Result<HttpResponse, PluginError> {
         // Build the host allowlist check first — if the operator didn't grant
         // http:<host> in plugin.toml, this will be denied.  The actual runtime
         // check is performed by the host/http_impl; we just guard here so the
-        // guest returns a clear error early.
+        // guest returns a clear error early.  Host matching is exact and
+        // port-less (same rule as the host's `url_host`): no scheme, no port.
         let host = url
             .split_once("://")
             .and_then(|(_, rest)| rest.split('/').next())
+            .and_then(|authority| authority.split(':').next())
             .unwrap_or(url);
         self.context.require_http(host)?; // will deny if capability not granted
 
         // Build the actual HTTP request — POST.
         // HttpRequest expects absolute URL + method + optional headers + body bytes.
         let body_bytes = body.to_string();
+        let header_refs: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
         let request = HttpRequest {
             method: HttpMethod::Post,
             url,
-            headers,
+            headers: &header_refs,
             body: body_bytes.as_bytes(),
         };
 
@@ -366,14 +431,7 @@ impl<C: Context> McpPlugin<C> {
     /// List available tools from the connected MCP server.
     fn list_tools(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let session = self.read_session()?;
-        // Build request headers with session id.
-        let mut headers: Vec<(&str, &str)> = vec![
-            ("Content-Type", "application/json"),
-            ("Accept", "application/json, text/event-stream"),
-        ];
-        if let Some(ref sid) = session.session_id {
-            headers.push(("Mcp-Session-Id", sid));
-        }
+        let headers = mcp_headers(&session.headers, session.session_id.as_deref());
 
         // MCP tools/list request (id=2).
         let list_body = json!({
@@ -421,14 +479,7 @@ impl<C: Context> McpPlugin<C> {
         let args = request.get("arguments").cloned().unwrap_or(json!({}));
 
         let session = self.read_session()?;
-        // Build headers with session id.
-        let mut headers: Vec<(&str, &str)> = vec![
-            ("Content-Type", "application/json"),
-            ("Accept", "application/json, text/event-stream"),
-        ];
-        if let Some(ref sid) = session.session_id {
-            headers.push(("Mcp-Session-Id", sid));
-        }
+        let headers = mcp_headers(&session.headers, session.session_id.as_deref());
 
         // MCP tools/call request (id=3).
         let call_body = json!({
@@ -465,7 +516,8 @@ impl<C: Context> Plugin for McpPlugin<C> {
                 Capability::Kv,
                 // The operator edits this host in plugin.toml to match their
                 // real MCP server; the host enforces it authoritatively.
-                Capability::Http(vec!["mcp.example.com".to_string()]),
+                // (RustShop: the WordPress OneMCP endpoint.)
+                Capability::Http(vec!["rustshop.kesug.com".to_string()]),
             ]),
             signature: None,
             host_min: None,
@@ -738,6 +790,7 @@ mod tests {
                 url: "https://example.com/mcp".to_string(),
                 session_id: Some("session-123".to_string()),
                 protocol_version: "2025-11-25".to_string(),
+                headers: BTreeMap::new(),
             })
             .expect("write session");
 
@@ -760,6 +813,7 @@ mod tests {
             url: "https://example.com/mcp".to_string(),
             session_id: Some("session-123".to_string()),
             protocol_version: "2025-11-25".to_string(),
+            headers: BTreeMap::new(),
         })
         .unwrap();
         ctx.kv_set(SESSION_KEY, session_json.as_bytes()).unwrap();
@@ -788,6 +842,7 @@ mod tests {
             url: "https://example.com/mcp".to_string(),
             session_id: Some("session-123".to_string()),
             protocol_version: "2025-11-25".to_string(),
+            headers: BTreeMap::new(),
         })
         .unwrap();
         ctx.kv_set(SESSION_KEY, session_json.as_bytes()).unwrap();
