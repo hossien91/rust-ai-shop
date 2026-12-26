@@ -114,9 +114,25 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - uses: android-actions/setup-android@v3
-      - name: Install NDK
-        run: sdkmanager --install "ndk;27.0.12077973"
+      - name: Set up the Android SDK and NDK
+        run: |
+          set -euo pipefail
+          # The ubuntu-latest runner ships the Android SDK; locate its
+          # sdkmanager and add the NDK plus the platform/build-tools the
+          # build needs on top of it.
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+            echo "ANDROID_NDK_HOME=$SDK/ndk/27.0.12077973"
+          } >> "$GITHUB_ENV"
       - name: Build for Android arm64
         env:
           NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
@@ -139,9 +155,25 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-apk
-      - uses: android-actions/setup-android@v3
-      - name: Install NDK and SDK packages
-        run: sdkmanager --install "ndk;27.0.12077973" "platforms;android-34" "build-tools;34.0.0" "platform-tools"
+      - name: Set up the Android SDK and NDK
+        run: |
+          set -euo pipefail
+          # The ubuntu-latest runner ships the Android SDK; locate its
+          # sdkmanager and add the NDK plus the platform/build-tools the
+          # APK needs on top of it.
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+            echo "ANDROID_NDK_HOME=$SDK/ndk/27.0.12077973"
+          } >> "$GITHUB_ENV"
       - name: Install cargo-apk
         run: cargo install cargo-apk
       - name: Build the APK
