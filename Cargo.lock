@@ -1861,6 +1861,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "server"
+version = "0.1.0"
+dependencies = [
+ "host",
+ "kernel",
+ "plugin-sdk",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
+]
+
+[[package]]
 name = "sha2"
 version = "0.10.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1961,6 +1973,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
+]
+
+[[package]]
+name = "store-woo"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "extism-pdk",
+ "kernel",
+ "plugin-sdk",
+ "semver",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]
@@ -3183,6 +3209,20 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
+]
+
+[[package]]
+name = "zenproxy"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "extism-pdk",
+ "kernel",
+ "plugin-sdk",
+ "semver",
+ "serde",
+ "serde_json",
+ "toml 0.8.23",
 ]
 
 [[package]]

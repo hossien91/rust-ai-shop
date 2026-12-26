@@ -1,6 +1,6 @@
-# WooCommerce is a plugin: it talks REST wc/v3 to the shop domain only,
-# reads consumer key/secret from the Keystore-backed secrets service, and
-# asks for approval before anything that writes.
+# WooCommerce store plugin: talks the WooCommerce REST API (wc/v3) and the
+# WordPress REST API (wp/v2) to the shop domain only. Reads the consumer
+# key/secret from the secrets service and keeps the shop base URL in KV.
 id = "store-woo"
 name = "WooCommerce store"
 version = "0.1.0"

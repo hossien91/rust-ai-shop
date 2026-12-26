@@ -4,15 +4,18 @@ members = [
     "crates/kernel",
     "crates/host",
     "crates/plugin-sdk",
+    "crates/server",
     "plugins/hello-tool",
     "plugins/model-openai",
     "plugins/agent",
     "plugins/mcp",
+    "plugins/store-woo",
     "plugins/storage-sqlite",
     "plugins/tool-fs",
     "plugins/tool-shell",
     "plugins/tool-logs",
     "plugins/tool-system",
+    "plugins/zenproxy",
 ]
 
 [workspace.package]

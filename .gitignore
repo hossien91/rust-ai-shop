@@ -1,4 +1,6 @@
 /target
+plugins/*/target/
+crates/*/target/
 .idea/
 *.iml
 local.properties

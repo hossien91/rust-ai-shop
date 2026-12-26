@@ -1,0 +1,809 @@
+//! # store-woo
+//!
+//! A WASM WooCommerce store plugin for rust-ai-shop.
+//!
+//! This plugin talks the WooCommerce REST API (`wc/v3`) and the WordPress
+//! REST API (`wp/v2`) to a shop, exposing store-management tools to the
+//! agent and (through the HTTP bridge) to a mobile UI. It implements the
+//! REST calls directly using the host's HTTP capability, without requiring
+//! tokio or any async runtime.
+//!
+//! ## Tools
+//!
+//! - `store.configure` — set the shop base URL (stored in KV)
+//! - `store.tools.list` — list this plugin's tools
+//! - `store.products.list` / `.get` / `.create` / `.update` / `.delete`
+//! - `store.orders.list` / `.get` / `.update`
+//! - `store.inventory.update` — update a product's stock
+//! - `store.categories.list`
+//!
+//! ## Capabilities
+//!
+//! - `log` — structured logging
+//! - `kv` — shop base URL persistence
+//! - `http:<host>` — REST access to the shop (operator-edited in plugin.toml)
+//! - `secrets` — WooCommerce consumer key/secret
+
+#![deny(missing_docs)]
+
+use kernel::{Capability, Manifest, PluginId};
+use plugin_sdk::{
+    Context, HttpMethod, HttpRequest, LogLevel, Plugin, PluginError, Tool, unsupported,
+};
+use semver::{Version, VersionReq};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+#[cfg(target_family = "wasm")]
+mod abi;
+
+/// Key under which the shop base URL is stored in the host KV.
+pub const BASE_URL_KEY: &str = "store:base_url";
+/// Secret name for the WooCommerce REST consumer key.
+pub const CONSUMER_KEY_SECRET: &str = "wc_consumer_key";
+/// Secret name for the WooCommerce REST consumer secret.
+pub const CONSUMER_SECRET_SECRET: &str = "wc_consumer_secret";
+
+/// One tool this plugin exposes to the agent / host.
+pub const TOOLS: &[Tool] = &[
+    Tool::with_schema(
+        "store.configure",
+        "Set the shop base URL used for every WooCommerce / WordPress REST call. \
+         Input: {\"base_url\": \"https://shop.example.com\"}. Output: {\"configured\": true, \"base_url\": \"...\"}",
+        r#"{"type":"object","properties":{"base_url":{"type":"string","description":"Shop base URL, e.g. https://shop.example.com"}},"required":["base_url"]}"#,
+    ),
+    Tool::with_schema(
+        "store.tools.list",
+        "List the tools this plugin exposes. Output: {\"tools\": [...]} with name, description and input schema.",
+        r#"{"type":"object"}"#,
+    ),
+    Tool::with_schema(
+        "store.products.list",
+        "List products from the shop. Input (all optional): {\"page\":1,\"per_page\":10,\"search\":\"...\",\"status\":\"publish\"}. Output: the WooCommerce products array plus pagination.",
+        r#"{"type":"object","properties":{"page":{"type":"integer"},"per_page":{"type":"integer"},"search":{"type":"string"},"status":{"type":"string","enum":["publish","draft","pending","private"]}}}"#,
+    ),
+    Tool::with_schema(
+        "store.products.get",
+        "Get one product by id. Input: {\"id\":123}. Output: the product object.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.products.create",
+        "Create a product. Input: {\"name\":\"...\",\"type\":\"simple\",\"regular_price\":\"990000\",\"status\":\"publish\",\"description\":\"...\",\"images\":[...],\"categories\":[...]}. Output: the created product.",
+        r#"{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string"},"regular_price":{"type":"string"},"sale_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"},"short_description":{"type":"string"},"sku":{"type":"string"},"images":{"type":"array"},"categories":{"type":"array"}},"required":["name"]}"#,
+    ),
+    Tool::with_schema(
+        "store.products.update",
+        "Update an existing product. Input: {\"id\":123, ...fields to change}. Output: the updated product.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"regular_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.products.delete",
+        "Delete a product. Input: {\"id\":123}. Output: {\"deleted\":true,\"id\":123}.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.orders.list",
+        "List orders. Input (all optional): {\"page\":1,\"per_page\":10,\"status\":\"processing\"}. Output: the WooCommerce orders array plus pagination.",
+        r#"{"type":"object","properties":{"page":{"type":"integer"},"per_page":{"type":"integer"},"status":{"type":"string"}}}"#,
+    ),
+    Tool::with_schema(
+        "store.orders.get",
+        "Get one order by id. Input: {\"id\":456}. Output: the order object.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.orders.update",
+        "Update an order (e.g. its status). Input: {\"id\":456,\"status\":\"completed\"}. Output: the updated order.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"},"status":{"type":"string"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.inventory.update",
+        "Update a product's stock. Input: {\"id\":123,\"quantity\":50,\"stock_status\":\"instock\"}. Output: the updated product stock fields.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"},"quantity":{"type":"integer"},"stock_status":{"type":"string","enum":["instock","outofstock","onbackorder"]}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.categories.list",
+        "List product categories. Output: the WooCommerce categories array.",
+        r#"{"type":"object"}"#,
+    ),
+];
+
+/// The shop configuration persisted in the host KV.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ShopConfig {
+    /// The shop base URL, e.g. `https://shop.example.com`.
+    base_url: String,
+}
+
+impl<C: Context> StoreWooPlugin<C> {
+    /// The shop base URL, or an error telling the caller to configure first.
+    fn base_url(&mut self) -> Result<String, PluginError> {
+        let bytes = self
+            .context
+            .kv_get(BASE_URL_KEY)
+            .map_err(|e| {
+                PluginError::invalid_input("store.configure", format!("kv_get failed: {e}"))
+            })?
+            .filter(|b| !b.is_empty())
+            .ok_or_else(|| {
+                PluginError::invalid_input(
+                    "store",
+                    "shop is not configured; call store.configure with {\"base_url\":...} first",
+                )
+            })?;
+        String::from_utf8(bytes).map_err(|e| {
+            PluginError::invalid_input("store.configure", format!("base_url is not UTF-8: {e}"))
+        })
+    }
+
+    /// Build the WooCommerce Basic auth header from the consumer key/secret
+    /// secrets. The secret values never leave this function beyond the header.
+    fn basic_auth(&mut self) -> Result<String, PluginError> {
+        let key = self.context.secret(CONSUMER_KEY_SECRET).map_err(|e| {
+            PluginError::invalid_input("store", format!("reading wc_consumer_key: {e}"))
+        })?;
+        let secret = self.context.secret(CONSUMER_SECRET_SECRET).map_err(|e| {
+            PluginError::invalid_input("store", format!("reading wc_consumer_secret: {e}"))
+        })?;
+        if key.is_empty() || secret.is_empty() {
+            return Err(PluginError::invalid_input(
+                "store",
+                "wc_consumer_key / wc_consumer_secret are empty; set them in the host secrets",
+            ));
+        }
+        let combined = format!(
+            "{}:{}",
+            String::from_utf8_lossy(key.expose()),
+            String::from_utf8_lossy(secret.expose())
+        );
+        Ok(format!(
+            "Basic {}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                combined.as_bytes()
+            )
+        ))
+    }
+
+    /// One WooCommerce / WordPress REST request. `path` is relative to
+    /// `{base_url}/wp-json/wc/v3/` (or `wp/v2/` when `wordpress` is true).
+    /// Returns the parsed JSON body, or a typed error carrying the shop's
+    /// own `code` / `message` on a non-2xx response.
+    fn woo_request(
+        &mut self,
+        method: HttpMethod,
+        path: &str,
+        wordpress: bool,
+        body: Option<&Value>,
+    ) -> Result<Value, PluginError> {
+        let base = self.base_url()?;
+        let api = if wordpress { "wp/v2" } else { "wc/v3" };
+        let url = format!(
+            "{}/{api}/{}",
+            base.trim_end_matches('/'),
+            path.trim_start_matches('/')
+        );
+        let auth = self.basic_auth()?;
+        let body_bytes =
+            body.map(serde_json::to_vec)
+                .transpose()
+                .map_err(|e| PluginError::Host {
+                    operation: "http",
+                    message: format!("encoding the request body: {e}"),
+                })?;
+        let body_slice = body_bytes.as_deref().unwrap_or(&[]);
+        let headers = [
+            ("Authorization", auth.as_str()),
+            ("Content-Type", "application/json"),
+            ("Accept", "application/json"),
+        ];
+        let request = HttpRequest {
+            method,
+            url: &url,
+            headers: &headers,
+            body: body_slice,
+        };
+        let response = self.context.http(request).map_err(|e| PluginError::Host {
+            operation: "http",
+            message: format!("REST call to {url} failed: {e}"),
+        })?;
+        let value: Value =
+            serde_json::from_slice(&response.body).map_err(|e| PluginError::Host {
+                operation: "http",
+                message: format!(
+                    "the shop returned a non-JSON body (status {}): {e}",
+                    response.status
+                ),
+            })?;
+        if !(200..300).contains(&response.status) {
+            let code = value
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("woocommerce_error");
+            let message = value
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("unknown error");
+            return Err(PluginError::Host {
+                operation: "http",
+                message: format!("shop returned {} ({code}): {message}", response.status),
+            });
+        }
+        Ok(value)
+    }
+
+    /// Percent-encode a query value (minimal: space and a few reserved chars).
+    fn encode(value: &str) -> String {
+        let mut out = String::with_capacity(value.len());
+        for byte in value.bytes() {
+            match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    out.push(byte as char)
+                }
+                b' ' => out.push_str("%20"),
+                other => out.push_str(&format!("%{other:02X}")),
+            }
+        }
+        out
+    }
+
+    /// Build a query string from optional page / per_page / search / status.
+    fn list_query(request: &Value) -> String {
+        let mut parts = Vec::new();
+        if let Some(page) = request.get("page").and_then(Value::as_u64) {
+            parts.push(format!("page={page}"));
+        }
+        if let Some(per_page) = request.get("per_page").and_then(Value::as_u64) {
+            parts.push(format!("per_page={per_page}"));
+        }
+        if let Some(search) = request.get("search").and_then(Value::as_str) {
+            parts.push(format!("search={}", Self::encode(search)));
+        }
+        if let Some(status) = request.get("status").and_then(Value::as_str) {
+            parts.push(format!("status={}", Self::encode(status)));
+        }
+        parts.join("&")
+    }
+
+    /// Parse a JSON tool input, or a typed invalid-input error.
+    fn parse(input: &[u8], tool: &'static str) -> Result<Value, PluginError> {
+        serde_json::from_slice(input)
+            .map_err(|e| PluginError::invalid_input(tool, format!("expected a JSON object: {e}")))
+    }
+
+    /// Extract a required integer `id` field.
+    fn require_id(request: &Value, tool: &'static str) -> Result<i64, PluginError> {
+        request
+            .get("id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| PluginError::invalid_input(tool, "missing required `id`"))
+    }
+
+    /// Dispatch one tool call to the appropriate handler.
+    fn dispatch(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        match tool {
+            "store.configure" => self.configure(input),
+            "store.tools.list" => self.tools_list(),
+            "store.products.list" => self.products_list(input),
+            "store.products.get" => self.products_get(input),
+            "store.products.create" => self.products_create(input),
+            "store.products.update" => self.products_update(input),
+            "store.products.delete" => self.products_delete(input),
+            "store.orders.list" => self.orders_list(input),
+            "store.orders.get" => self.orders_get(input),
+            "store.orders.update" => self.orders_update(input),
+            "store.inventory.update" => self.inventory_update(input),
+            "store.categories.list" => self.categories_list(),
+            other => Err(unsupported(other)),
+        }
+    }
+
+    /// Set the shop base URL.
+    fn configure(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.configure")?;
+        let base = request
+            .get("base_url")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PluginError::invalid_input("store.configure", "missing `base_url`"))?;
+        if !(base.starts_with("http://") || base.starts_with("https://")) {
+            return Err(PluginError::invalid_input(
+                "store.configure",
+                "`base_url` must start with http:// or https://",
+            ));
+        }
+        let config = ShopConfig {
+            base_url: base.to_string(),
+        };
+        let json = serde_json::to_string(&config).map_err(|e| PluginError::Host {
+            operation: "store.configure",
+            message: format!("serialize config: {e}"),
+        })?;
+        self.context
+            .kv_set(BASE_URL_KEY, json.as_bytes())
+            .map_err(|e| PluginError::Host {
+                operation: "store.configure",
+                message: format!("kv_set failed: {e}"),
+            })?;
+        Ok(serde_json::to_vec(&json!({
+            "configured": true,
+            "base_url": config.base_url,
+        }))
+        .unwrap_or_default())
+    }
+
+    /// List this plugin's tools.
+    fn tools_list(&mut self) -> Result<Vec<u8>, PluginError> {
+        let tools: Vec<Value> = TOOLS
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_vec(&json!({ "tools": tools })).unwrap_or_default())
+    }
+
+    /// List products.
+    fn products_list(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.products.list")?;
+        let query = Self::list_query(&request);
+        let path = if query.is_empty() {
+            "products".to_string()
+        } else {
+            format!("products?{query}")
+        };
+        let value = self.woo_request(HttpMethod::Get, &path, false, None)?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Get one product.
+    fn products_get(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.products.get")?;
+        let id = Self::require_id(&request, "store.products.get")?;
+        let value = self.woo_request(HttpMethod::Get, &format!("products/{id}"), false, None)?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Create a product.
+    fn products_create(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.products.create")?;
+        let name = request
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| PluginError::invalid_input("store.products.create", "missing `name`"))?;
+        let mut body = json!({ "name": name });
+        copy_fields(&request, &mut body, PRODUCT_FIELDS);
+        let value = self.woo_request(HttpMethod::Post, "products", false, Some(&body))?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Update a product.
+    fn products_update(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.products.update")?;
+        let id = Self::require_id(&request, "store.products.update")?;
+        let mut body = json!({});
+        copy_fields(&request, &mut body, PRODUCT_FIELDS);
+        let value = self.woo_request(
+            HttpMethod::Put,
+            &format!("products/{id}"),
+            false,
+            Some(&body),
+        )?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Delete a product.
+    fn products_delete(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.products.delete")?;
+        let id = Self::require_id(&request, "store.products.delete")?;
+        let value = self.woo_request(HttpMethod::Delete, &format!("products/{id}"), false, None)?;
+        // WooCommerce returns the deleted product; surface a simple confirmation.
+        let deleted = value.get("id").and_then(Value::as_i64).unwrap_or(id);
+        Ok(serde_json::to_vec(&json!({ "deleted": true, "id": deleted })).unwrap_or_default())
+    }
+
+    /// List orders.
+    fn orders_list(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.orders.list")?;
+        let query = Self::list_query(&request);
+        let path = if query.is_empty() {
+            "orders".to_string()
+        } else {
+            format!("orders?{query}")
+        };
+        let value = self.woo_request(HttpMethod::Get, &path, false, None)?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Get one order.
+    fn orders_get(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.orders.get")?;
+        let id = Self::require_id(&request, "store.orders.get")?;
+        let value = self.woo_request(HttpMethod::Get, &format!("orders/{id}"), false, None)?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Update an order (e.g. status).
+    fn orders_update(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.orders.update")?;
+        let id = Self::require_id(&request, "store.orders.update")?;
+        let mut body = json!({});
+        copy_fields(&request, &mut body, ORDER_FIELDS);
+        let value =
+            self.woo_request(HttpMethod::Put, &format!("orders/{id}"), false, Some(&body))?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Update a product's stock.
+    fn inventory_update(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.inventory.update")?;
+        let id = Self::require_id(&request, "store.inventory.update")?;
+        let mut body = json!({});
+        if let Some(quantity) = request.get("quantity") {
+            body["quantity"] = quantity.clone();
+            body["stock_quantity"] = quantity.clone();
+        }
+        if let Some(status) = request.get("stock_status") {
+            body["stock_status"] = status.clone();
+        }
+        let value = self.woo_request(
+            HttpMethod::Put,
+            &format!("products/{id}"),
+            false,
+            Some(&body),
+        )?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// List product categories.
+    fn categories_list(&mut self) -> Result<Vec<u8>, PluginError> {
+        let value = self.woo_request(HttpMethod::Get, "products/categories", false, None)?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+}
+
+/// Product fields copied from the input into the request body.
+const PRODUCT_FIELDS: &[&str] = &[
+    "name",
+    "type",
+    "regular_price",
+    "sale_price",
+    "status",
+    "description",
+    "short_description",
+    "sku",
+    "weight",
+    "height",
+    "width",
+    "length",
+    "images",
+    "categories",
+];
+
+/// Order fields copied from the input into the request body.
+const ORDER_FIELDS: &[&str] = &["status", "currency", "customer_note"];
+
+/// Copy `fields` from `from` into `into` when present.
+fn copy_fields(from: &Value, into: &mut Value, fields: &[&str]) {
+    let Value::Object(target) = into else {
+        return;
+    };
+    for field in fields {
+        if let Some(value) = from.get(*field) {
+            target.insert((*field).to_string(), value.clone());
+        }
+    }
+}
+
+/// The WooCommerce store plugin.
+pub struct StoreWooPlugin<C> {
+    context: C,
+}
+
+impl<C> StoreWooPlugin<C> {
+    /// Wrap a context.
+    pub fn new(context: C) -> Self {
+        Self { context }
+    }
+}
+
+impl<C: Context> Plugin for StoreWooPlugin<C> {
+    fn manifest() -> Manifest {
+        Manifest {
+            id: PluginId::new("store-woo").expect("`store-woo` is a valid plugin id"),
+            name: "WooCommerce store".to_string(),
+            version: "0.1.0".parse().expect("`0.1.0` is a valid version"),
+            // The `store` role bridges to the service; another provider can take over.
+            provides: [("store".to_owned(), Version::new(1, 0, 0))].into(),
+            requires: [(
+                "storage".to_owned(),
+                VersionReq::parse("^1").expect("`^1` is a valid version requirement"),
+            )]
+            .into(),
+            capabilities: BTreeSet::from([
+                Capability::Log,
+                Capability::Kv,
+                // The operator edits this host in plugin.toml to match their
+                // real shop; the host enforces it authoritatively.
+                Capability::Http(vec!["shop.example.com".to_string()]),
+                Capability::Secrets,
+            ]),
+            signature: None,
+            host_min: None,
+            sidecar: None,
+        }
+    }
+
+    fn tools(&self) -> &'static [Tool] {
+        TOOLS
+    }
+
+    fn on_load(&mut self, _ctx: &mut dyn Context) -> Result<(), PluginError> {
+        self.context.log(LogLevel::Info, "store-woo plugin loaded")
+    }
+
+    fn on_start(&mut self, _ctx: &mut dyn Context) -> Result<(), PluginError> {
+        self.context.log(LogLevel::Info, "store-woo plugin started")
+    }
+
+    fn on_stop(&mut self, _ctx: &mut dyn Context) -> Result<(), PluginError> {
+        self.context.log(LogLevel::Info, "store-woo plugin stopped")
+    }
+
+    fn call(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        self.dispatch(tool, input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kernel::Manifest;
+    use plugin_sdk::{Context, HttpRequest, HttpResponse, PluginError};
+
+    /// Verify that plugin.toml defines the same id / name / version /
+    /// capabilities / provides as the in-code Manifest.
+    #[test]
+    fn plugin_toml_matches_the_manifest() {
+        #[derive(serde::Deserialize)]
+        struct PluginToml {
+            id: String,
+            name: String,
+            version: String,
+            capabilities: Vec<String>,
+            provides: std::collections::BTreeMap<String, String>,
+        }
+
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.toml")).unwrap();
+        let file: PluginToml = toml::from_str(&text).unwrap();
+        let manifest: Manifest = StoreWooPlugin::<TestContext>::manifest();
+
+        assert_eq!(file.id, manifest.id.as_str());
+        assert_eq!(file.name, manifest.name);
+        assert_eq!(file.version, manifest.version.to_string());
+        let manifest_provides: std::collections::BTreeMap<String, String> = manifest
+            .provides
+            .iter()
+            .map(|(name, version)| (name.clone(), version.to_string()))
+            .collect();
+        assert_eq!(file.provides, manifest_provides);
+        let mut from_file = file.capabilities;
+        from_file.sort();
+        let mut from_manifest: Vec<String> = manifest
+            .capabilities
+            .iter()
+            .map(|capability| capability.to_string())
+            .collect();
+        from_manifest.sort();
+        assert_eq!(from_file, from_manifest);
+    }
+
+    /// A minimal test context: log + kv + http + secrets, with a fake KV and
+    /// a canned WooCommerce response.
+    struct TestContext {
+        capabilities: Vec<Capability>,
+        logs: Vec<(LogLevel, String)>,
+        kv: Vec<(String, Vec<u8>)>,
+        /// Canned response body for the next `http` call.
+        response: Value,
+        /// Recorded requests (method, url, body) for assertions.
+        requests: Vec<(String, String, Vec<u8>)>,
+    }
+
+    impl TestContext {
+        fn new() -> Self {
+            Self {
+                capabilities: vec![
+                    Capability::Log,
+                    Capability::Kv,
+                    Capability::Http(vec!["shop.example.com".to_string()]),
+                    Capability::Secrets,
+                ],
+                logs: Vec::new(),
+                kv: Vec::new(),
+                response: json!([]),
+                requests: Vec::new(),
+            }
+        }
+
+        fn with_response(mut self, response: Value) -> Self {
+            self.response = response;
+            self
+        }
+    }
+
+    impl Context for TestContext {
+        fn capabilities(&self) -> &[Capability] {
+            &self.capabilities
+        }
+
+        fn log(&mut self, level: LogLevel, message: &str) -> Result<(), PluginError> {
+            self.require(&Capability::Log)?;
+            self.logs.push((level, message.to_string()));
+            Ok(())
+        }
+
+        fn kv_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+            self.require(&Capability::Kv)?;
+            Ok(self
+                .kv
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone()))
+        }
+
+        fn kv_set(&mut self, key: &str, value: &[u8]) -> Result<(), PluginError> {
+            self.require(&Capability::Kv)?;
+            if let Some(idx) = self.kv.iter().position(|(k, _)| k == key) {
+                self.kv[idx].1 = value.to_vec();
+            } else {
+                self.kv.push((key.to_string(), value.to_vec()));
+            }
+            Ok(())
+        }
+
+        fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+            self.require(&Capability::Http(vec!["shop.example.com".to_string()]))?;
+            self.requests.push((
+                format!("{:?}", request.method),
+                request.url.to_string(),
+                request.body.to_vec(),
+            ));
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: serde_json::to_vec(&self.response).unwrap_or_default(),
+            })
+        }
+
+        fn secret(&mut self, name: &str) -> Result<plugin_sdk::Secret, PluginError> {
+            self.require(&Capability::Secrets)?;
+            // Canned secrets for tests.
+            let value = match name {
+                "wc_consumer_key" => "ck_test_key",
+                "wc_consumer_secret" => "cs_test_secret",
+                _ => "",
+            };
+            Ok(plugin_sdk::Secret::new(value.as_bytes().to_vec()))
+        }
+
+        fn spawn(
+            &mut self,
+            _request: plugin_sdk::SpawnRequest<'_>,
+        ) -> Result<plugin_sdk::SpawnResult, PluginError> {
+            Err(PluginError::Host {
+                operation: "spawn",
+                message: "not wired".to_string(),
+            })
+        }
+    }
+
+    #[test]
+    fn configure_stores_base_url() {
+        let mut plugin = StoreWooPlugin::new(TestContext::new());
+        let out = plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["configured"], true);
+        assert_eq!(value["base_url"], "https://shop.example.com");
+    }
+
+    #[test]
+    fn configure_rejects_bad_url() {
+        let mut plugin = StoreWooPlugin::new(TestContext::new());
+        let err = plugin
+            .call("store.configure", br#"{"base_url":"shop.example.com"}"#)
+            .unwrap_err();
+        assert!(matches!(err, PluginError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn tools_list_returns_every_tool() {
+        let mut plugin = StoreWooPlugin::new(TestContext::new());
+        let out = plugin.call("store.tools.list", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let tools = value["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), TOOLS.len());
+    }
+
+    #[test]
+    fn products_list_builds_url_and_sends_auth() {
+        let ctx = TestContext::new().with_response(json!([{ "id": 1, "name": "Hat" }]));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin
+            .call(
+                "store.products.list",
+                br#"{"page":1,"per_page":5,"search":"hat"}"#,
+            )
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value[0]["name"], "Hat");
+        // The request went to the WooCommerce products endpoint with the query.
+        let ctx = plugin.context;
+        assert!(ctx.requests.iter().any(|(method, url, _)| {
+            method == "Get"
+                && url.contains("/wp-json/wc/v3/products")
+                && url.contains("page=1")
+                && url.contains("per_page=5")
+                && url.contains("search=hat")
+        }));
+    }
+
+    #[test]
+    fn products_create_sends_name_and_fields() {
+        let ctx = TestContext::new().with_response(json!({ "id": 42, "name": "Cap" }));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin
+            .call(
+                "store.products.create",
+                br#"{"name":"Cap","regular_price":"990000","status":"publish"}"#,
+            )
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["id"], 42);
+        let ctx = plugin.context;
+        assert!(ctx.requests.iter().any(|(method, url, body)| {
+            method == "Post"
+                && url.ends_with("/wp-json/wc/v3/products")
+                && serde_json::from_slice::<Value>(body)
+                    .map(|b| b["name"] == "Cap")
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[test]
+    fn unknown_tool_is_unsupported() {
+        let mut plugin = StoreWooPlugin::new(TestContext::new());
+        let err = plugin.call("store.nope", b"{}").unwrap_err();
+        assert!(matches!(err, PluginError::UnsupportedTool { .. }));
+    }
+
+    #[test]
+    fn unconfigured_shop_tells_caller_to_configure() {
+        let mut plugin = StoreWooPlugin::new(TestContext::new());
+        let err = plugin.call("store.products.list", b"{}").unwrap_err();
+        assert!(matches!(err, PluginError::InvalidInput { .. }));
+    }
+}

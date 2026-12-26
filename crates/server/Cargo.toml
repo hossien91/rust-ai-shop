@@ -1,0 +1,21 @@
+[package]
+name = "server"
+description = "HTTP bridge exposing rust-ai-shop plugin tools to clients"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[dependencies]
+host = { path = "../host" }
+kernel = { workspace = true }
+plugin-sdk = { path = "../plugin-sdk" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+toml = { workspace = true }
+
+[[bin]]
+name = "rust-ai-shop-server"
+path = "src/main.rs"
+
+[dev-dependencies]
+serde = { workspace = true }

@@ -1,0 +1,23 @@
+[package]
+name = "store-woo"
+description = "WASM WooCommerce store plugin for rust-ai-shop"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kernel = { workspace = true }
+plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm"] }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.23"
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+extism-pdk = "1.4.1"
+
+[dev-dependencies]
+toml = { workspace = true }

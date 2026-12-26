@@ -34,6 +34,27 @@ jobs:
           (cd plugins/tool-logs && cargo build -p tool-logs --release --target wasm32-wasip1)
           (cd plugins/tool-system && cargo build -p tool-system --release --target wasm32-wasip1)
           (cd plugins/mcp && cargo build -p mcp --release --target wasm32-wasip1)
+          (cd plugins/store-woo && cargo build -p store-woo --release --target wasm32-wasip1)
+      - name: Server smoke test (HTTP bridge + store-woo plugin)
+        run: |
+          cargo build -p server
+          ./target/debug/rust-ai-shop-server --plugins plugins --data /tmp/ci-server-data --port 39321 --token citoken &
+          SRV=$!
+          ok=""
+          for i in $(seq 1 15); do
+            sleep 1
+            if curl -sf http://127.0.0.1:39321/health >/dev/null; then ok=1; break; fi
+          done
+          if [ -z "$ok" ]; then echo "server did not become healthy" >&2; kill $SRV; exit 1; fi
+          echo "--- /health ---"; curl -sf http://127.0.0.1:39321/health; echo
+          echo "--- /call store.configure ---"
+          curl -sf -H "Authorization: Bearer citoken" -H "Content-Type: application/json" \
+            -d '{"tool":"store.configure","input":{"base_url":"https://shop.example.com"}}' \
+            http://127.0.0.1:39321/call; echo
+          echo "--- /call unauthenticated (expect 401) ---"
+          code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:39321/call)
+          [ "$code" = "401" ] || { echo "expected 401, got $code" >&2; kill $SRV; exit 1; }
+          kill $SRV
       - name: Test
         run: cargo test --workspace
 
