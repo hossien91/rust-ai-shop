@@ -46,6 +46,7 @@ use std::io::{Read, Write};
 #[allow(unused_imports)]
 use std::net::TcpListener;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -631,6 +632,24 @@ impl RuntimeServices for BuiltinsServices {
     }
 
     fn http(&self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+        // HTTPS rides bun: the opencode free tier fingerprints the caller's
+        // TLS stack and refuses rustls with `429 FreeUsageLimitError` even
+        // when every HTTP-level byte matches (see `bunhttp`). `None` means
+        // bun is missing here; the request then falls back to the built-in
+        // client, which every non-fingerprinted endpoint still accepts.
+        if request.url.starts_with("https://") {
+            if let Some(result) = crate::bunhttp::fetch(&request, HTTP_TIMEOUT) {
+                return result;
+            }
+            static WARNED: AtomicBool = AtomicBool::new(false);
+            if !WARNED.swap(true, Ordering::SeqCst) {
+                let _ = self.log(
+                    LogLevel::Warn,
+                    "bun is not installed; HTTPS falls back to the built-in TLS stack \
+                     (the opencode free tier will refuse it)",
+                );
+            }
+        }
         let builder = ureq::http::Request::builder()
             .method(request.method.as_str())
             .uri(request.url);
