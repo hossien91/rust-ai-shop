@@ -12,7 +12,9 @@
 تبدیل می‌کند. فاز ۶ هم دو بخش نرم‌افزاری‌اش تمام است: `model-openai` (کلاینت
 WASM)، **پل سرویس** (`host_call_service` + `Capability::Service`) با دستور
 `call`، و پلاگین `agent` (حلقهٔ نوبت، registry ابزار، نشست در kv)؛ فقط
-`host-android` (JNI و Keystore) مانده. بقیه نقشه در انتظار است.
+`host-android` (JNI و Keystore) مانده. فاز ۷ (چهار پلاگین ابزار) انجام شد و
+فاز ۸ هم پلاگین `mcp` را با handshake و ابزارهای connect/list/call ساخته و
+در CI سبز کرده؛ فقط اتصال به یک سرور MCP واقعی مانده. بقیه نقشه در انتظار است.
 
 ---
 
@@ -144,7 +146,7 @@ rust-ai-shop/
 | ۵ | ✅ `config` + `storage-sqlite` + trait `Secrets` (اتصال Keystore در فاز ۶ با `host-android`) | دادهٔ ماندگار و کلید امن |
 | ۶ | 🔶 `model-openai` + `agent` + پل سرویس و دستور `call` انجام شد؛ `host-android` (JNI) مانده: پوسته یک نوبت واقعی اجرا می‌کند | روی شبیه‌ساز/دستگاه، پاسخ واقعی مدل |
 | ۷ | `tool-fs`، `tool-shell`، `tool-logs`، `tool-system` | هر ابزار یک پلاگین مستقل؛ نصب/حذف بدون بیلد |
-| ۸ | `mcp` | اتصال به یک سرور MCP و فراخوانی ابزار |
+| ۸ | 🔶 `mcp` (پلاگین WASM: `mcp.connect` / `mcp.tools.list` / `mcp.tools.call` روی Streamable HTTP) | کد، تست‌ها و CI سبز است؛ اتصال به یک سرور MCP واقعی و فراخوانی ابزار باقی مانده |
 | ۹ | **`store-woo` به‌صورت پلاگین:** کلاینت REST `wc/v3`، ابزارهای محصول/سفارش/مشتری/کوپن/گزارش، اعتبارنامه از Keystore، تأیید برای نوشتن | با یک فروشگاه آزمایشی واقعی: لیست و جزئیات محصول و سفارش خوانده شود؛ تغییر وضعیت سفارش و ساخت محصول با تأیید انجام شود؛ حذف پلاگین اپ را خراب نکند |
 | ۱۰ | `zenproxy` (بازنویسی WASM در Rust؛ nodejs-mobile حذف شد) | zenproxy داخل اپ بالا بیاید و `/health` جواب دهد |
 | ۱۱ | `aether` (باینری arm64 در assets) | SOCKS5 محلی روی دستگاه |
