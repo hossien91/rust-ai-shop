@@ -1,0 +1,72 @@
+# فاز ۹ — پلاگین `store-woo` و پل HTTP (`crates/server`)
+
+این سند کار انجام‌شدهٔ فاز ۹ را ثبت می‌کند: پلاگین WASM `store-woo` که به
+REST API ووکامرس (`wc/v3`) و وردپرس (`wp/v2`) یک فروشگاه وصل می‌شود و
+ابزارهای مدیریت فروشگاه را در اختیار ایجنت می‌گذارد، به‌همراه یک پل HTTP
+سبک (`crates/server`) که این ابزارها را به کلاینت‌ها (مثل UI کاتلین)
+می‌رساند — بدون tokio، فقط با `Context::http`.
+
+## ۱. تصمیم‌ها
+
+| تصمیم | انتخاب | چرا |
+|---|---|---|
+| روش ارتباط با ووکامرس | **REST `wc/v3` روی `Context::http`** با Basic Auth | استاندارد ووکامرس؛ بدون crate شبکه، هم‌راستا با `model-openai` و `mcp` |
+| اعتبارنامه | `wc_consumer_key`/`wc_consumer_secret` از سرویس `secrets` | کلید هرگز در کد یا فایل نمی‌ماند (الگوی فاز ۵) |
+| آدرس فروشگاه | کلید kv `store:base_url` که ابزار `store.configure` تنظیم می‌کند | پیکربندی یک‌بار؛ بقیهٔ ابزارها از آن می‌خوانند |
+| ابزارها | محصول (list/get/create/update/delete)، سفارش (list/get/update)، موجودی (update)، دسته‌بندی (list)، به‌علاوهٔ `store.configure` و `store.tools.list` | معیار پذیرش فاز: خواندن محصول/سفارش و نوشتن با تأیید |
+| پل HTTP | **سرور HTTP/1.1 روی `std::net`** (بدون async) که ابزارهای یک پلاگین WASM را expose می‌کند | سبک‌ترین راه؛ همان هستهٔ Rust بعداً روی VPS اوبونتو اجرا می‌شود (فاز ۱۳) |
+| احراز هویت پل | `Authorization: Bearer <token>` روی `/tools` و `/call`؛ `/health` آزاد | توکن از `--token` یا `RUST_AI_SHOP_SERVER_TOKEN` |
+| secrets پل | `EnvSecrets` (`AISHOP_SECRET_<NAME>`) | کلیدها از محیط خوانده می‌شوند، نه از کد |
+
+## ۲. اجزای اجراشده
+
+### پلاگین (`plugins/store-woo/`)
+
+- **`plugin.toml`**: `capabilities = ["log", "kv", "http:shop.example.com", "secrets"]`،
+  `provides = store = 1.0.0`، `requires = storage = ^1`. کاربر قبل از نصب
+  `http:` را به هاست واقعی فروشگاه خود تغییر می‌دهد.
+- **`src/lib.rs`** (منطق خالص، تست‌پذیر native):
+  - `woo_request`: یک درخواست REST با Basic Auth؛ آدرس
+    `{base}/wp-json/wc/v3/...` (یا `wp/v2` برای وردپرس). پاسخ غیر-JSON یا
+    غیر-2xx به `PluginError::Host` با `code`/`message` ووکامرس تبدیل می‌شود.
+  - ابزارها: `store.configure`، `store.tools.list`،
+    `store.products.list/get/create/update/delete`،
+    `store.orders.list/get/update`، `store.inventory.update`،
+    `store.categories.list`.
+- **`src/abi.rs`**: ABI اکسیسم (همان الگوی `mcp`) با افزودن `host_secret`.
+
+### پل HTTP (`crates/server/`)
+
+- **`src/lib.rs`**: trait `ToolBackend`، `WasmBridge` (بارگذاری پلاگین از طریق
+  `host::runtime::WasmRuntime`)، تابع خالص `route` و سرور `std::net`.
+- **مسیرها**: `GET /health`، `GET /tools`، `POST /call`
+  (بدنهٔ `{"tool":"...","input":{...}}` → `{"result":...}` یا `{"error":"..."}`).
+- **`src/main.rs`**: گزینه‌های `--plugins`، `--data`، `--plugin`، `--port`،
+  `--host`، `--token`.
+
+## ۳. اجرا
+
+```bash
+#_build_pلاگین
+(cd plugins/store-woo && cargo build -p store-woo --release --target wasm32-wasip1)
+
+#_secrets (کلید/کلیدواژهٔ ووکامرس)
+export AISHOP_SECRET_WC_CONSUMER_KEY=ck_...
+export AISHOP_SECRET_WC_CONSUMER_SECRET=cs_...
+
+#_اجرای پل
+cargo run -p server -- --plugins plugins --data ./data --port 8080 --token <توکن>
+
+#_نمونه فراخوانی
+curl -H "Authorization: Bearer <توکن>" -H "Content-Type: application/json" \
+  -d '{"tool":"store.products.list","input":{"per_page":5}}' \
+  http://127.0.0.1:8080/call
+```
+
+## ۴. معیار پذیرش و وضعیت
+
+- ✅ کد، تست‌ها و CI سبز (fmt، clippy `-D warnings`، بیلد wasm، تست سرور زنده).
+- ✅ پلاگین load می‌شود، ابزارها dispatch می‌شوند، احراز هویت پل کار می‌کند.
+- 🔶 اتصال به یک فروشگاه ووکامرس **واقعی** و تأیید نوشتن (approval gate)
+  مانده — فاز بعد.
+- 🔶 UI کاتلین (پوستهٔ موبایل) که به این پل وصل می‌شود — فاز بعد.
