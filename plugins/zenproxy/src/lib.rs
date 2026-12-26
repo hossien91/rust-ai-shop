@@ -87,21 +87,21 @@ pub const USER_AGENT: &str = "opencode/latest/0.0.0/cli";
 /// default) model plus free-model fallbacks.
 pub const MAX_CHAT_ATTEMPTS: usize = 3;
 
-/// The free-model catalog baked in as a last resort, mirroring upstream's
-/// `BAKED_MODELS`: the plugin still works when `models.json`/the live catalog
-/// is missing or unreachable.
+/// The free-model catalog baked in as a last resort: the plugin still serves
+/// free models when the live catalog is missing or unreachable. These are
+/// OpenCode Zen's free models (text input and output price 0), ordered with
+/// [`DEFAULT_MODEL`] first.
 pub const BAKED_MODELS: &[&str] = &[
-    "space-bunny-free",
-    "mimo-v2.6-flash-free",
     "big-pickle",
-    "muse-spark-1.3-contributor-free",
-    "muse-spark-1.2-contributor-free",
-    "nemotron-3.5-lightning-free",
-    "longcat-2.5-preview-free",
-    "step-5-preview-free",
-    "cat-jam-free",
+    "mimo-v2.6-flash-free",
     "deepseek-v4.1-flash-free",
+    "iceman-free",
     "nemotron-3.5-super-vl-free",
+    "jev-1.13-free",
+    "nemotron-3.5-lightning-free",
+    "hy4-flash-free",
+    "muse-ember-1.1-free",
+    "flint-v1.1-free",
 ];
 
 /// The opencode agent preamble the free tier expects in front of the
@@ -501,7 +501,48 @@ fn inject_preamble(messages: &[ChatMessage]) -> Vec<ChatMessage> {
     }
 }
 
-fn catalog_ids(body: &[u8]) -> Option<Vec<String>> {
+/// Collect every `price` leaf under `value`, recursing through objects and
+/// arrays. The cost shape differs per model type (text, audio, image, video),
+/// so the free check walks the whole cost tree instead of reading one path.
+fn collect_prices(value: &Value, out: &mut Vec<f64>) {
+    match value {
+        Value::Object(map) => {
+            for (key, child) in map {
+                if key == "price" {
+                    if let Some(price) = child.as_f64() {
+                        out.push(price);
+                    }
+                }
+                collect_prices(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_prices(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Whether a live catalog entry is a free model: every `price` in its cost is
+/// zero, whatever the cost shape (text, audio, image, video). A plain-string
+/// entry carries no pricing, so it is kept.
+fn is_free_model(item: &Value) -> bool {
+    if item.as_str().is_some() {
+        return true;
+    }
+    let mut prices = Vec::new();
+    if let Some(cost) = item.get("cost") {
+        collect_prices(cost, &mut prices);
+    }
+    prices.iter().all(|price| *price == 0.0)
+}
+
+/// The free model ids from a catalog body (`{"data":[...]}`,
+/// `{"models":[...]}`, or a bare array), keeping only entries whose text
+/// input and output prices are both zero. `None` when the body is not JSON.
+fn free_catalog_ids(body: &[u8]) -> Option<Vec<String>> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let items = if let Some(array) = value.get("data").and_then(Value::as_array) {
         array
@@ -512,6 +553,9 @@ fn catalog_ids(body: &[u8]) -> Option<Vec<String>> {
     };
     let mut ids = Vec::new();
     for item in items {
+        if !is_free_model(item) {
+            continue;
+        }
         match item {
             Value::String(id) => ids.push(id.clone()),
             other => {
@@ -723,7 +767,7 @@ impl<C: Context> ZenProxyPlugin<C> {
         })?;
         let live = (200..300)
             .contains(&response.status)
-            .then(|| catalog_ids(&response.body))
+            .then(|| free_catalog_ids(&response.body))
             .flatten();
         let output = match live {
             Some(ids) if !ids.is_empty() => json!({"models": ids, "source": "live"}),
@@ -753,7 +797,7 @@ impl<C: Context> ZenProxyPlugin<C> {
         })?;
         let ok = (200..300).contains(&response.status);
         let count = if ok {
-            catalog_ids(&response.body)
+            free_catalog_ids(&response.body)
                 .map(|ids| ids.len())
                 .unwrap_or(BAKED_MODELS.len())
         } else {
@@ -1197,6 +1241,17 @@ mod tests {
     }
 
     #[test]
+    fn only_free_models_are_listed() {
+        let body = br#"{"data":[
+            {"id":"big-pickle","cost":{"text":{"input":{"price":0},"output":{"price":0}}}},
+            {"id":"claude-opus-5","cost":{"text":{"input":{"price":5},"output":{"price":25}}}},
+            {"id":"iceman-free","cost":{"text":{"input":{"price":0},"output":{"price":0}}}}
+        ]}"#;
+        let ids = super::free_catalog_ids(body).unwrap();
+        assert_eq!(ids, ["big-pickle", "iceman-free"]);
+    }
+
+    #[test]
     fn models_fall_back_to_the_baked_catalog() {
         let mut plugin = ZenProxyPlugin::new(
             granted_context().with_responses(vec![response(500, b"catalog down")]),
@@ -1369,7 +1424,7 @@ mod tests {
         // The baked catalog is upstream's list, ids only.
         assert!(BAKED_MODELS.iter().all(|id| !id.is_empty()));
         // `models.json`-shaped bodies parse through `catalog_ids`.
-        let ids = super::catalog_ids(br#"{"models":["a-free","b-free"]}"#).unwrap();
+        let ids = super::free_catalog_ids(br#"{"models":["a-free","b-free"]}"#).unwrap();
         assert_eq!(ids, ["a-free", "b-free"]);
     }
 }
