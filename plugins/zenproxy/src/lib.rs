@@ -338,6 +338,7 @@ pub const TOOLS: &[Tool] = &[
         "Health check for the Zen upstream: {\"ok\":true,\"upstream\":\"...\",\"models\":N,\"source\":\"live\"|\"baked\"}.",
         r#"{"type":"object","properties":{}}"#,
     ),
+    Tool::new("model.tools.list", "List this plugin's tools."),
 ];
 
 /// One message of the conversation, modelled on the OpenAI chat shape.
@@ -820,6 +821,25 @@ impl<C: Context> ZenProxyPlugin<C> {
             message: format!("encoding the health result: {error}"),
         })
     }
+
+    /// This plugin's tool list, in the `{"tools":[...]}` shape the host's
+    /// `/tools` route and other plugins expect (the same convention as
+    /// store-woo's `store.tools.list`).
+    pub fn tools_list(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let tools: Vec<Value> = TOOLS
+            .iter()
+            .map(|tool| {
+                json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
+            })
+            .collect();
+        serde_json::to_vec(&json!({ "tools": tools })).map_err(|error| PluginError::Internal {
+            message: format!("encoding the tool list: {error}"),
+        })
+    }
 }
 
 impl<C: Context> Plugin for ZenProxyPlugin<C> {
@@ -879,6 +899,12 @@ impl<C: Context> Plugin for ZenProxyPlugin<C> {
                 let output = self.health(input)?;
                 self.context
                     .log(LogLevel::Info, "proxy.health checked the Zen upstream")?;
+                Ok(output)
+            }
+            "model.tools.list" => {
+                let output = self.tools_list(input)?;
+                self.context
+                    .log(LogLevel::Info, "model.tools.list listed the plugin tools")?;
                 Ok(output)
             }
             other => Err(unsupported(other)),
@@ -1367,13 +1393,38 @@ mod tests {
     #[test]
     fn the_tools_are_namespaced_and_schema_typed() {
         let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
-        assert_eq!(names, ["model.chat", "proxy.models", "proxy.health"]);
+        assert_eq!(
+            names,
+            [
+                "model.chat",
+                "proxy.models",
+                "proxy.health",
+                "model.tools.list"
+            ]
+        );
         let schema: Value = serde_json::from_str(TOOLS[0].input_schema.unwrap()).unwrap();
         assert_eq!(schema["required"], json!(["messages"]));
         assert_eq!(
             schema["properties"]["messages"]["items"]["properties"]["role"]["enum"],
             json!(["system", "user", "assistant", "tool"])
         );
+    }
+
+    #[test]
+    fn tools_list_returns_every_tool() {
+        let mut plugin = plugin();
+        let output = plugin.call("model.tools.list", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        let tools = value["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), TOOLS.len());
+        let names: Vec<&str> = tools
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"model.chat"));
+        assert!(names.contains(&"proxy.models"));
+        assert!(names.contains(&"proxy.health"));
+        assert!(names.contains(&"model.tools.list"));
     }
 
     #[test]

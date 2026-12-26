@@ -19,9 +19,11 @@ options:
                   /health stays open. Without one the server warns and runs open.
 
 routes:
-  GET  /health    liveness probe
-  GET  /tools     the plugin's tool list
-  POST /call      {\"tool\":\"...\",\"input\":{...}} -> {\"result\":...} | {\"error\":\"...\"}
+  GET  /health                 the plugin's health or a liveness probe
+  GET  /tools                  the plugin's tool list
+  POST /call                   {\"tool\":\"...\",\"input\":{...}} -> {\"result\":...} | {\"error\":\"...\"}
+  GET  /v1/models              OpenAI-compatible free-model list
+  POST /v1/chat/completions    OpenAI-compatible chat completion
 ";
 
 fn main() {

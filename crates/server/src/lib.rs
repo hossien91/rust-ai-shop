@@ -8,10 +8,14 @@
 //!
 //! ## Routes
 //!
-//! - `GET /health` — liveness probe, no auth.
+//! - `GET /health` — the plugin's health (`proxy.health`) or a liveness
+//!   probe, no auth.
 //! - `GET /tools` — the plugin's tool list (calls its `*.tools.list` tool).
 //! - `POST /call` — one tool call. Body: `{"tool":"...","input":{...}}`.
 //!   Response: `{"result": ...}` or `{"error": "..."}`.
+//! - `GET /v1/models` — OpenAI-compatible free-model list (`proxy.models`).
+//! - `POST /v1/chat/completions` — OpenAI-compatible chat completion
+//!   (`model.chat`).
 //!
 //! ## Auth
 //!
@@ -108,9 +112,19 @@ impl WasmBridge {
             host::runtime::WasmRuntime.instantiate(Module::Wasm(bytes), sandbox, services)?;
         instance.load()?;
         instance.start()?;
+        // The tool this plugin calls to list its tools: the first role it
+        // provides, so `store-woo` (role `store`) → `store.tools.list` and
+        // `zenproxy` (role `model`) → `model.tools.list`; the plugin id when
+        // it provides no role.
+        let tools_tool = manifest
+            .provides
+            .keys()
+            .next()
+            .map(|role| format!("{role}.tools.list"))
+            .unwrap_or_else(|| format!("{}.tools.list", manifest.id.as_str()));
         Ok(Self {
             instance: Mutex::new(instance),
-            tools_tool: String::from("store.tools.list"),
+            tools_tool,
         })
     }
 
@@ -155,7 +169,7 @@ impl ToolBackend for WasmBridge {
 /// Pure and backend-injected so it is testable without a socket or a plugin.
 pub fn route(backend: &dyn ToolBackend, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
     match (method, path) {
-        ("GET", "/health") => (200, json!({ "status": "ok" })),
+        ("GET", "/health") => health_route(backend),
         ("GET", "/tools") => (200, json!({ "tools": backend.tools() })),
         ("POST", "/call") => {
             let request: Value = match serde_json::from_slice(body) {
@@ -187,11 +201,134 @@ pub fn route(backend: &dyn ToolBackend, method: &str, path: &str, body: &[u8]) -
                 Err(error) => (502, json!({ "error": error })),
             }
         }
+        ("GET", "/v1/models") => models_route(backend),
+        ("POST", "/v1/chat/completions") => chat_route(backend, body),
         _ => (
             404,
             json!({ "error": format!("no route for {method} {path}") }),
         ),
     }
+}
+
+/// `GET /health`: the loaded plugin's health when it exposes one
+/// (`proxy.health`), otherwise a plain liveness probe. `200` when healthy,
+/// `503` when the plugin reports itself unhealthy.
+fn health_route(backend: &dyn ToolBackend) -> (u16, Value) {
+    match backend.call("proxy.health", b"{}") {
+        Ok(output) => {
+            let value = serde_json::from_slice::<Value>(&output)
+                .unwrap_or_else(|_| json!({ "status": "ok" }));
+            let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(true);
+            (if ok { 200 } else { 503 }, value)
+        }
+        // A plugin without a health tool still answers the liveness probe.
+        Err(_) => (200, json!({ "status": "ok" })),
+    }
+}
+
+/// `GET /v1/models`: the plugin's free-model catalog in OpenAI's list shape.
+fn models_route(backend: &dyn ToolBackend) -> (u16, Value) {
+    match backend.call("proxy.models", b"{}") {
+        Ok(output) => {
+            let value = serde_json::from_slice::<Value>(&output)
+                .unwrap_or_else(|_| json!({ "models": [] }));
+            (200, models_to_openai(&value))
+        }
+        Err(error) => (502, json!({ "error": error })),
+    }
+}
+
+/// A plugin's `{"models":[ids],"source":...}` → OpenAI's
+/// `{"object":"list","data":[{"id":...,"object":"model",...}]}`.
+fn models_to_openai(value: &Value) -> Value {
+    let data = value
+        .get("models")
+        .and_then(Value::as_array)
+        .map(|models| {
+            models
+                .iter()
+                .map(|model| {
+                    json!({
+                        "id": model,
+                        "object": "model",
+                        "created": 0,
+                        "owned_by": "opencode",
+                    })
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    json!({ "object": "list", "data": data })
+}
+
+/// `POST /v1/chat/completions`: an OpenAI chat completion request → the
+/// plugin's `model.chat` → an OpenAI chat completion response.
+fn chat_route(backend: &dyn ToolBackend, body: &[u8]) -> (u16, Value) {
+    let request: Value = match serde_json::from_slice(body) {
+        Ok(value) => value,
+        Err(error) => {
+            return (
+                400,
+                json!({ "error": format!("invalid JSON body: {error}") }),
+            );
+        }
+    };
+    if request.get("messages").and_then(Value::as_array).is_none() {
+        return (400, json!({ "error": "missing `messages`" }));
+    }
+    let model = request
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or("big-pickle")
+        .to_string();
+    match backend.call(
+        "model.chat",
+        &serde_json::to_vec(&request).unwrap_or_default(),
+    ) {
+        Ok(output) => {
+            let value = serde_json::from_slice::<Value>(&output).unwrap_or_else(
+                |_| json!({ "content": String::from_utf8_lossy(&output).to_string() }),
+            );
+            (200, chat_to_openai(&value, &model))
+        }
+        Err(error) => (502, json!({ "error": error })),
+    }
+}
+
+/// A plugin's `{"content","tool_calls","usage","model"}` → OpenAI's
+/// `chat.completion` object.
+fn chat_to_openai(value: &Value, requested_model: &str) -> Value {
+    let content = value.get("content").cloned().unwrap_or(Value::Null);
+    let tool_calls = value.get("tool_calls").cloned().unwrap_or(Value::Null);
+    let usage = value.get("usage").cloned().unwrap_or(Value::Null);
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .unwrap_or(requested_model);
+    let finish_reason = match &tool_calls {
+        Value::Array(calls) if !calls.is_empty() => "tool_calls",
+        _ => "stop",
+    };
+    let created = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    json!({
+        "id": format!("chatcmpl-{created}"),
+        "object": "chat.completion",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "message": {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": tool_calls,
+            },
+            "finish_reason": finish_reason,
+        }],
+        "usage": usage,
+    })
 }
 
 /// Whether an `Authorization` header value carries the expected bearer token.
@@ -342,12 +479,40 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((tool.to_string(), input.to_vec()));
-            if tool == "store.tools.list" {
-                Ok(serde_json::to_vec(&json!({ "tools": self.tools })).unwrap())
-            } else if tool == "store.products.list" {
-                Ok(serde_json::to_vec(&json!([{"id":1,"name":"Hat"}])).unwrap())
-            } else {
-                Err(format!("unknown tool {tool}"))
+            match tool {
+                "store.tools.list" | "model.tools.list" => {
+                    Ok(serde_json::to_vec(&json!({ "tools": self.tools })).unwrap())
+                }
+                "store.products.list" => {
+                    Ok(serde_json::to_vec(&json!([{"id":1,"name":"Hat"}])).unwrap())
+                }
+                "proxy.health" => Ok(serde_json::to_vec(&json!({
+                    "ok": true,
+                    "upstream": "https://opencode.ai/inference/openai/v1",
+                    "models": 10,
+                    "source": "live",
+                }))
+                .unwrap()),
+                "proxy.models" => Ok(serde_json::to_vec(&json!({
+                    "models": ["big-pickle", "iceman-free"],
+                    "source": "live",
+                }))
+                .unwrap()),
+                "model.chat" => {
+                    let request: Value = serde_json::from_slice(input).unwrap_or_default();
+                    let model = request
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or("big-pickle");
+                    Ok(serde_json::to_vec(&json!({
+                        "content": "Hello!",
+                        "tool_calls": null,
+                        "usage": { "prompt_tokens": 3, "completion_tokens": 5, "total_tokens": 8 },
+                        "model": model,
+                    }))
+                    .unwrap())
+                }
+                other => Err(format!("unknown tool {other}")),
             }
         }
 
@@ -361,7 +526,67 @@ mod tests {
         let backend = MockBackend::new();
         let (status, value) = route(&backend, "GET", "/health", b"");
         assert_eq!(status, 200);
+        assert_eq!(value["ok"], true);
+        assert_eq!(value["upstream"], "https://opencode.ai/inference/openai/v1");
+    }
+
+    #[test]
+    fn health_falls_back_to_liveness_without_a_health_tool() {
+        // A backend that only knows store tools: /health finds no
+        // `proxy.health`, so it answers the plain liveness probe.
+        struct StoreOnlyBackend;
+        impl ToolBackend for StoreOnlyBackend {
+            fn call(&self, tool: &str, _input: &[u8]) -> Result<Vec<u8>, String> {
+                if tool == "store.tools.list" {
+                    Ok(serde_json::to_vec(&json!({ "tools": [] })).unwrap())
+                } else {
+                    Err(format!("unknown tool {tool}"))
+                }
+            }
+            fn tools(&self) -> Vec<Value> {
+                Vec::new()
+            }
+        }
+        let (status, value) = route(&StoreOnlyBackend, "GET", "/health", b"");
+        assert_eq!(status, 200);
         assert_eq!(value["status"], "ok");
+    }
+
+    #[test]
+    fn models_route_returns_openai_list() {
+        let backend = MockBackend::new();
+        let (status, value) = route(&backend, "GET", "/v1/models", b"");
+        assert_eq!(status, 200);
+        assert_eq!(value["object"], "list");
+        assert_eq!(value["data"][0]["id"], "big-pickle");
+        assert_eq!(value["data"][0]["object"], "model");
+        assert_eq!(value["data"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn chat_route_returns_openai_completion() {
+        let backend = MockBackend::new();
+        let body = br#"{"model":"big-pickle","messages":[{"role":"user","content":"hi"}]}"#;
+        let (status, value) = route(&backend, "POST", "/v1/chat/completions", body);
+        assert_eq!(status, 200);
+        assert_eq!(value["object"], "chat.completion");
+        assert_eq!(value["choices"][0]["message"]["content"], "Hello!");
+        assert_eq!(value["choices"][0]["message"]["role"], "assistant");
+        assert_eq!(value["model"], "big-pickle");
+        assert_eq!(value["usage"]["total_tokens"], 8);
+    }
+
+    #[test]
+    fn chat_route_without_messages_is_bad_request() {
+        let backend = MockBackend::new();
+        let (status, value) = route(
+            &backend,
+            "POST",
+            "/v1/chat/completions",
+            br#"{"model":"big-pickle"}"#,
+        );
+        assert_eq!(status, 400);
+        assert!(value["error"].is_string());
     }
 
     #[test]
