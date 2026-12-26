@@ -16,8 +16,9 @@ serde_json.workspace = true
 ureq = "3.6.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
-android-activity = "0.6.1"
-android_logger = "0.15.1"
+# NativeActivity base class: a pure-Rust app with no Java/Kotlin code.
+android-activity = { version = "0.6", features = ["native-activity"] }
+android_logger = "0.15"
 
 [package.metadata.android]
 package = "ai.rustaishop.probe"
