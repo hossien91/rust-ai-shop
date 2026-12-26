@@ -2550,12 +2550,12 @@ mod tests {
     /// JSON-RPC for the client plugin (`initialize`,
     /// `notifications/initialized`, `tools/list`, `tools/call`) and records
     /// the method of every request it served *before* responding, together
-    /// with the `Mcp-Session-Id` header the request carried, so the caller
-    /// can assert the protocol sequence and the session echo. One request
+    /// with the request headers, so the caller can assert the protocol
+    /// sequence, custom-header forwarding and the session echo. One request
     /// per connection (`connection: close`); the loop stops after
     /// [`MCP_MAX_REQUESTS`].
     #[allow(clippy::type_complexity)]
-    fn mcp_loopback_server() -> (String, Arc<Mutex<Vec<(String, Option<String>)>>>) {
+    fn mcp_loopback_server() -> (String, Arc<Mutex<Vec<(String, Vec<(String, String)>)>>>) {
         const MCP_MAX_REQUESTS: usize = 8;
         let listener = TcpListener::bind("127.0.0.1:0").expect("loopback listener");
         let address = listener.local_addr().expect("bound address");
@@ -2582,12 +2582,14 @@ mod tests {
                             .map(|value| value.trim().parse::<usize>().unwrap_or(0))
                     })
                     .unwrap_or(0);
-                let session_header = head_text.lines().find_map(|line| {
-                    let (name, value) = line.split_once(':')?;
-                    name.trim()
-                        .eq_ignore_ascii_case("mcp-session-id")
-                        .then(|| value.trim().to_string())
-                });
+                let request_headers: Vec<(String, String)> = head_text
+                    .lines()
+                    .filter_map(|line| {
+                        // The request line has no colon; header lines do.
+                        let (name, value) = line.split_once(':')?;
+                        Some((name.trim().to_string(), value.trim().to_string()))
+                    })
+                    .collect();
                 let mut body = vec![0u8; length];
                 stream.read_exact(&mut body).ok();
                 let request: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -2606,7 +2608,7 @@ mod tests {
                 seen_thread
                     .lock()
                     .expect("seen mutex")
-                    .push((method.clone(), session_header));
+                    .push((method.clone(), request_headers));
 
                 let (status, response_body) = match method.as_str() {
                     "initialize" => (
@@ -2692,11 +2694,21 @@ mod tests {
                     ),
                 };
 
+                // The server assigns its session id on initialize; every
+                // later request must echo it back.
+                let session_line = if method == "initialize" {
+                    "mcp-session-id: loopback-1\r\n"
+                } else {
+                    ""
+                };
                 let response = if response_body.is_empty() {
-                    format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                    format!(
+                        "HTTP/1.1 {status}\r\n{session_line}content-length: 0\r\n\
+                         connection: close\r\n\r\n"
+                    )
                 } else {
                     format!(
-                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n\
+                        "HTTP/1.1 {status}\r\n{session_line}content-type: application/json\r\n\
                          content-length: {}\r\nconnection: close\r\n\r\n{response_body}",
                         response_body.len()
                     )
@@ -2754,7 +2766,12 @@ mod tests {
 
         // 1. Connect: the initialize handshake plus the initialized
         //    notification; the session is persisted in the host kv.
-        let connect = serde_json::json!({ "url": base_url }).to_string();
+        //    A custom header proves headers ride along on every request.
+        let connect = serde_json::json!({
+            "url": base_url,
+            "headers": {"X-Loopback-Test": "1"},
+        })
+        .to_string();
         let output = instance
             .call("mcp.connect", connect.as_bytes())
             .expect("mcp.connect");
@@ -2791,21 +2808,11 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&output).expect("call output");
         assert_eq!(value["content"][0]["text"], "42");
 
-        // The server saw the protocol in the client's call order, together
-        // with the Mcp-Session-Id each request carried.
+        // The server saw the protocol in the client's call order.
         let sequence = seen.lock().expect("seen mutex").clone();
-        let expected: Vec<&str> = sequence
-            .iter()
-            .filter_map(|(m, _)| {
-                // notifications/initialized has no useful method name here, skip
-                if *m == "notifications/initialized" {
-                    return None;
-                }
-                Some(m.as_str())
-            })
-            .collect();
+        let methods: Vec<&str> = sequence.iter().map(|(method, _)| method.as_str()).collect();
         assert_eq!(
-            expected,
+            methods,
             vec![
                 "initialize",
                 "notifications/initialized",
@@ -2814,15 +2821,33 @@ mod tests {
                 "tools/call"
             ]
         );
-        // also verify the session echo: the server should have seen
-        // a Mcp-Session-Id header on every request after initialize.
-        let has_session_on_every = sequence
-            .iter()
-            .take_while(|(m, _)| *m != "notifications/initialized")
-            .all(|(_, sid)| sid.is_some());
+        // The custom header configured at connect time rides along on the
+        // very first request (host_http forwards the whole header map)...
         assert!(
-            has_session_on_every,
-            "expected Mcp-Session-Id on every request after init"
+            sequence[0].1.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("x-loopback-test") && value == "1"
+            }),
+            "custom header was not forwarded: {:?}",
+            sequence[0].1
+        );
+        // ...while initialize itself carries no session id yet...
+        assert!(
+            sequence[0]
+                .1
+                .iter()
+                .all(|(name, _)| !name.eq_ignore_ascii_case("mcp-session-id")),
+            "initialize must not carry a session id yet: {:?}",
+            sequence[0].1
+        );
+        // ...and every request after it echoes the server-assigned id.
+        let echoed = sequence.iter().skip(1).all(|(_, headers)| {
+            headers.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("mcp-session-id") && value == "loopback-1"
+            })
+        });
+        assert!(
+            echoed,
+            "Mcp-Session-Id was not echoed after initialize: {sequence:?}"
         );
 
         instance.stop().expect("stop");

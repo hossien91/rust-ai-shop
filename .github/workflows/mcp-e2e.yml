@@ -17,28 +17,51 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Build mcp.wasm
+        run: |
+          rustup target add wasm32-wasip1
+          (cd plugins/mcp && cargo build -p mcp --release --target wasm32-wasip1)
+
+      # The site sits behind a JS anti-bot challenge (aes.js + `__test`
+      # cookie). Solve it with a POST — a GET can be served from the
+      # proxy's cache without the WAF recording our IP, which makes the
+      # cookie invalid — and *verify* it unlocks the endpoint before the
+      # test runs, so a rejected cookie fails loudly here instead of
+      # surfacing as a confusing parse error in the test.
       - name: Solve anti-bot JS challenge
         env:
           MCP_E2E_URL: ${{ secrets.MCP_E2E_URL }}
         run: |
           UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
-          body=$(curl -sS --max-time 60 -A "$UA" "$MCP_E2E_URL" || true)
-          if printf '%s' "$body" | grep -q 'toNumbers('; then
-            a=$(printf '%s' "$body" | grep -o 'toNumbers("[0-9a-f]*")' | sed -n '1s/^[^"]*"\([0-9a-f]*\)".*/\1/p')
-            b=$(printf '%s' "$body" | grep -o 'toNumbers("[0-9a-f]*")' | sed -n '2s/^[^"]*"\([0-9a-f]*\)".*/\1/p')
-            c=$(printf '%s' "$body" | grep -o 'toNumbers("[0-9a-f]*")' | sed -n '3s/^[^"]*"\([0-9a-f]*\)".*/\1/p')
+          INIT='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"challenge-probe","version":"0.0.1"}}}'
+          post() {
+            curl -sS --max-time 60 -A "$UA" -X POST "$MCP_E2E_URL" \
+              -H 'Content-Type: application/json' \
+              -H 'Accept: application/json, text/event-stream' \
+              "$@" -d "$INIT" || true
+          }
+          resp=$(post)
+          if printf '%s' "$resp" | grep -q 'toNumbers('; then
+            a=$(printf '%s' "$resp" | grep -o 'toNumbers("[0-9a-f]*")' | sed -n '1s/^[^"]*"\([0-9a-f]*\)".*/\1/p')
+            b=$(printf '%s' "$resp" | grep -o 'toNumbers("[0-9a-f]*")' | sed -n '2s/^[^"]*"\([0-9a-f]*\)".*/\1/p')
+            c=$(printf '%s' "$resp" | grep -o 'toNumbers("[0-9a-f]*")' | sed -n '3s/^[^"]*"\([0-9a-f]*\)".*/\1/p')
+            if [ -z "$a" ] || [ -z "$b" ] || [ -z "$c" ]; then
+              echo "could not parse the anti-bot challenge (a='$a' b='$b' c='$c')" >&2
+              exit 1
+            fi
             cookie=$(printf '%s' "$c" | xxd -r -p | openssl enc -d -aes-128-cbc -K "$a" -iv "$b" -nopad | xxd -p -c 256)
-            echo "MCP_E2E_COOKIE=__test=$cookie" >> "$GITHUB_ENV"
-            echo "solved anti-bot challenge"
+            CK="__test=$cookie"
+            verify=$(post -b "$CK")
+            if printf '%s' "$verify" | grep -q 'toNumbers('; then
+              echo "the computed anti-bot cookie was rejected by the server" >&2
+              exit 1
+            fi
+            echo "MCP_E2E_COOKIE=$CK" >> "$GITHUB_ENV"
+            echo "solved and verified anti-bot challenge"
           else
             echo "MCP_E2E_COOKIE=" >> "$GITHUB_ENV"
             echo "no challenge on this egress"
           fi
-
-      - name: Build mcp.wasm
-        run: |
-          rustup target add wasm32-wasip1
-          (cd plugins/mcp && cargo build -p mcp --release --target wasm32-wasip1)
 
       - name: Run the real-server e2e test
         env:

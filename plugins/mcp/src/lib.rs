@@ -381,8 +381,19 @@ impl<C: Context> McpPlugin<C> {
             }
         }
 
-        // Otherwise treat as Server-Sent Events (SSE): lines "data: <json>"
+        // A WAF / anti-bot challenge or an error page instead of MCP
+        // JSON-RPC: complain clearly instead of dumping the body as bytes.
         let body_text = String::from_utf8_lossy(&response.body);
+        if body_text.trim_start().starts_with('<') {
+            return Err(PluginError::invalid_input(
+                "mcp.response",
+                "the server returned an HTML page instead of MCP JSON-RPC \
+                 (likely an anti-bot challenge or error page); the Cookie / \
+                 Authorization headers may be missing, stale or rejected",
+            ));
+        }
+
+        // Otherwise treat as Server-Sent Events (SSE): lines "data: <json>"
         let mut data_lines: Vec<&str> = Vec::new();
         let mut found: Option<Value> = None;
         for line in body_text.lines() {
