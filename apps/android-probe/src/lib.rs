@@ -1,19 +1,19 @@
 //! # android-probe
 //!
 //! A minimal Rust/Android app — built with [cargo-apk] — that probes
-//! OpenCode Zen's free-tier gate and keeps the app alive so the user can
-//! see the HTTP verdict in logcat.
+//! OpenCode Zen's free-tier gate and shows the HTTP verdict **inside the
+//! app** as an on-screen Toast (no logcat needed).
 //!
 //! ## What it does
 //!
 //! On `android_main`, runs one opencode-shaped chat request to
 //! `https://opencode.ai/inference/openai/v1/chat/completions` with
 //! preamble, `tools`, and `stream: true`, plus all opencode headers.
-//! The HTTP verdict (200 or 429) is logged to logcat.
+//! The HTTP verdict (200 or 429) appears as a Toast on the device screen.
 //!
-//! The critical fix over the first attempt: after the probe we enter an
-//! `app.poll_events()` loop so the `NativeActivity` stays alive instead of
-//! returning immediately and letting the activity be destroyed.
+//! The probe runs on a background thread while the main thread keeps
+//! polling `app.poll_events()`, so the `NativeActivity` stays alive
+//! instead of returning immediately and letting the activity be destroyed.
 //!
 //! ## Building
 //!
@@ -23,9 +23,8 @@
 //!
 //! ## Checking the result
 //!
-//! ```text
-//! adb logcat | grep "android-probe"
-//! ```
+//! Open the app — a Toast appears with the verdict (e.g.
+//! `HTTP 200 (rustls) — ...` or `HTTP 429 ...`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -213,38 +212,97 @@ pub fn probe() -> String {
 #[cfg(target_os = "android")]
 use android_activity::AndroidApp;
 
-/// NativeActivity entry point (Android only): initialise logging, run the
-/// gate probe, log the verdict, then enter the event loop so the
-/// NativeActivity stays alive instead of returning and being destroyed.
+#[cfg(target_os = "android")]
+mod android_ui {
+    use super::probe;
+    use android_activity::AndroidApp;
+    use jni::{objects::JString, refs::Global};
+    use std::sync::mpsc;
+
+    jni::bind_java_type! { Context => "android.content.Context" }
+    jni::bind_java_type! {
+        Activity => "android.app.Activity",
+        type_map {
+            Context => "android.content.Context",
+        },
+        is_instance_of {
+            context: Context
+        },
+    }
+    jni::bind_java_type! {
+        Toast => "android.widget.Toast",
+        type_map {
+            Context => "android.content.Context",
+        },
+        methods {
+            static fn make_text(context: Context, text: JString, duration: i32) -> Toast,
+            fn show(),
+        }
+    }
+
+    /// Show a Toast on the Java main thread. Safe to call from any thread.
+    pub fn toast(outer_app: &AndroidApp, msg: &str) {
+        let app = outer_app.clone();
+        let msg = msg.to_owned();
+        outer_app.run_on_java_main_thread(Box::new(move || {
+            let jvm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as _) };
+            if let Err(err) = jvm.attach_current_thread(|env| -> jni::errors::Result<()> {
+                let activity: jni::sys::jobject = app.activity_as_ptr() as _;
+                let activity = unsafe { env.as_cast_raw::<Global<Activity>>(&activity)? };
+                let message = JString::new(env, &msg)?;
+                let t = Toast::make_text(env, activity.as_ref(), &message, 1i32)?;
+                t.show(env)?;
+                Ok(())
+            }) {
+                log::error!("android-probe: toast failed: {err:?}");
+            }
+        }));
+    }
+
+    /// Run the probe, show result as Toast, then keep the activity alive.
+    pub fn run(app: AndroidApp) {
+        android_logger::init_once(
+            android_logger::Config::default().with_max_level(log::LevelFilter::Info),
+        );
+        log::info!("android-probe: starting gate probe (rustls TLS)");
+        toast(&app, "Probing free-tier gate…");
+
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(probe());
+        });
+
+        // Poll events while waiting so the activity stays responsive.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let verdict = loop {
+            match rx.try_recv() {
+                Ok(v) => break v,
+                Err(mpsc::TryRecvError::Disconnected) => break "probe thread died".to_string(),
+                Err(mpsc::TryRecvError::Empty) => {
+                    app.poll_events(Some(std::time::Duration::from_millis(200)), |_| {});
+                    if std::time::Instant::now() >= deadline {
+                        break "probe timed out after 30s".to_string();
+                    }
+                }
+            }
+        };
+
+        log::info!("android-probe RESULT: {verdict}");
+        println!("android-probe RESULT: {verdict}");
+        toast(&app, &verdict);
+
+        // Keep the activity alive until the user closes it.
+        loop {
+            app.poll_events(Some(std::time::Duration::from_millis(500)), |_| {});
+        }
+    }
+}
+
+/// NativeActivity entry point (Android only).
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
-fn android_main(_app: AndroidApp) {
-    android_logger::init_once(
-        android_logger::Config::default().with_max_level(log::LevelFilter::Info),
-    );
-    log::info!("android-probe: starting gate probe (rustls TLS)");
-
-    // Run the probe in a background thread so we don't block the event
-    // loop while waiting for the network.
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = sender.send(probe());
-    });
-
-    // Wait for the probe result (up to 25s). The event loop below keeps
-    // the activity alive while we wait.
-    let verdict = receiver
-        .recv_timeout(std::time::Duration::from_secs(25))
-        .unwrap_or_else(|_| String::from("probe timed out after 25s"));
-    log::info!("android-probe RESULT: {verdict}");
-    println!("android-probe RESULT: {verdict}");
-
-    // Keep the app alive: poll events forever. The NativeActivity only
-    // terminates when the user homes or kills the process.
-    log::info!("android-probe: entering event loop to keep the activity alive");
-    loop {
-        _app.poll_events(Some(std::time::Duration::from_millis(500)), |_event| {});
-    }
+fn android_main(app: AndroidApp) {
+    android_ui::run(app);
 }
 
 #[cfg(test)]
