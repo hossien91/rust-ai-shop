@@ -105,17 +105,33 @@ fn capabilities_round_trip_as_manifest_strings() {
         Ok(Capability::Fs(vec!["/data/workspace".into()]))
     );
     assert_eq!(
+        parse("listen:127.0.0.1:8080"),
+        Ok(Capability::Listen(vec!["127.0.0.1:8080".into()]))
+    );
+    assert_eq!(
+        parse("listen:127.0.0.1:8080, 127.0.0.1:8443"),
+        Ok(Capability::Listen(vec![
+            "127.0.0.1:8080".into(),
+            "127.0.0.1:8443".into()
+        ]))
+    );
+    assert_eq!(
         parse("service:model"),
         Ok(Capability::Service("model".to_owned()))
     );
     assert!(parse("network").is_err());
     assert!(parse("http:").is_err());
     assert!(parse("service:").is_err());
+    assert!(parse("listen:").is_err());
 
     assert_eq!(Capability::Log.to_string(), "log");
     assert_eq!(
         Capability::Http(vec!["a.test".into()]).to_string(),
         "http:a.test"
+    );
+    assert_eq!(
+        Capability::Listen(vec!["127.0.0.1:8080".into()]).to_string(),
+        "listen:127.0.0.1:8080"
     );
     assert_eq!(
         Capability::Service("model".to_owned()).to_string(),

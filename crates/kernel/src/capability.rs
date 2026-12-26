@@ -9,7 +9,8 @@ use crate::KernelError;
 /// them live in the plugin runtime.
 ///
 /// Manifests write capabilities as strings: `"log"`, `"kv"`, `"process"`,
-/// `"http:api.example.com,cdn.example.com"` or `"fs:/data/workspace"`.
+/// `"http:api.example.com,cdn.example.com"`, `"fs:/data/workspace"` or
+/// `"listen:127.0.0.1:8080"`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Capability {
     /// Write to the structured log.
@@ -20,6 +21,10 @@ pub enum Capability {
     Http(Vec<String>),
     /// Read and write files under the listed roots only.
     Fs(Vec<String>),
+    /// Serve HTTP routes on the listed local endpoints only. The host owns
+    /// the sockets; the plugin registers routes and answers requests — a
+    /// WASM guest never binds a port itself.
+    Listen(Vec<String>),
     /// Read named secrets (API keys, tokens) from the host secret store. The
     /// values themselves never enter the plugin's memory beyond the call.
     Secrets,
@@ -49,6 +54,7 @@ impl Capability {
             ("process", _) => Ok(Self::Process),
             ("http", false) => Ok(Self::Http(list())),
             ("fs", false) => Ok(Self::Fs(list())),
+            ("listen", false) => Ok(Self::Listen(list())),
             ("service", false) => Ok(Self::Service(rest.trim().to_owned())),
             _ => Err(KernelError::InvalidCapability(text.to_owned())),
         }
@@ -62,6 +68,7 @@ impl fmt::Display for Capability {
             Self::Kv => f.write_str("kv"),
             Self::Http(hosts) => write!(f, "http:{}", hosts.join(",")),
             Self::Fs(roots) => write!(f, "fs:{}", roots.join(",")),
+            Self::Listen(endpoints) => write!(f, "listen:{}", endpoints.join(",")),
             Self::Secrets => f.write_str("secrets"),
             Self::Process => f.write_str("process"),
             Self::Service(name) => write!(f, "service:{name}"),
