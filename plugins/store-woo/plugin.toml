@@ -4,7 +4,7 @@
 id = "store-woo"
 name = "WooCommerce store"
 version = "0.1.0"
-capabilities = ["log", "kv", "http:shop.example.com", "secrets"]
+capabilities = ["log", "kv", "http:rustshop.kesug.com", "secrets"]
 
 [provides]
 store = "1.0.0"

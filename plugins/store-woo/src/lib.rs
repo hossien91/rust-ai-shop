@@ -35,6 +35,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+mod challenge;
+
 #[cfg(target_family = "wasm")]
 mod abi;
 
@@ -44,6 +46,13 @@ pub const BASE_URL_KEY: &str = "store:base_url";
 pub const CONSUMER_KEY_SECRET: &str = "wc_consumer_key";
 /// Secret name for the WooCommerce REST consumer secret.
 pub const CONSUMER_SECRET_SECRET: &str = "wc_consumer_secret";
+/// Default `User-Agent`: a browser identity.
+///
+/// The shop sits behind a WAF that challenges unknown bot user-agents
+/// (`ureq/…`) with an HTML page instead of the REST JSON, so the transport
+/// speaks like a browser unless the operator overrides it.
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
+                                  (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
 /// One tool this plugin exposes to the agent / host.
 pub const TOOLS: &[Tool] = &[
@@ -202,6 +211,7 @@ impl<C: Context> StoreWooPlugin<C> {
             ("Authorization", auth.as_str()),
             ("Content-Type", "application/json"),
             ("Accept", "application/json"),
+            ("User-Agent", BROWSER_USER_AGENT),
         ];
         let request = HttpRequest {
             method,
@@ -209,16 +219,54 @@ impl<C: Context> StoreWooPlugin<C> {
             headers: &headers,
             body: body_slice,
         };
-        let response = self.context.http(request).map_err(|e| PluginError::Host {
+        let mut response = self.context.http(request).map_err(|e| PluginError::Host {
             operation: "http",
             message: format!("REST call to {url} failed: {e}"),
         })?;
+
+        // Some shops sit behind a JavaScript anti-bot challenge: the first
+        // response is an HTML page instead of REST JSON. Detect it, solve the
+        // AES challenge, and replay the request with the solved __test cookie.
+        if challenge::is_anti_bot_challenge(&response.body) {
+            let html = String::from_utf8_lossy(&response.body);
+            let cookie =
+                challenge::solve_anti_bot_challenge(&html).ok_or_else(|| PluginError::Host {
+                    operation: "http",
+                    message: "the shop returned an anti-bot challenge that could not be solved"
+                        .to_string(),
+                })?;
+            let cookie_header = format!("__test={cookie}");
+            let retry_headers = [
+                ("Authorization", auth.as_str()),
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json"),
+                ("User-Agent", BROWSER_USER_AGENT),
+                ("Cookie", cookie_header.as_str()),
+            ];
+            let retry_request = HttpRequest {
+                method,
+                url: &url,
+                headers: &retry_headers,
+                body: body_slice,
+            };
+            response = self
+                .context
+                .http(retry_request)
+                .map_err(|e| PluginError::Host {
+                    operation: "http",
+                    message: format!(
+                        "REST call to {url} failed after solving the anti-bot challenge: {e}"
+                    ),
+                })?;
+        }
+
         let value: Value =
             serde_json::from_slice(&response.body).map_err(|e| PluginError::Host {
                 operation: "http",
                 message: format!(
-                    "the shop returned a non-JSON body (status {}): {e}",
-                    response.status
+                    "the shop returned a non-JSON body (status {}): {e}; body begins: {}",
+                    response.status,
+                    String::from_utf8_lossy(&response.body[..response.body.len().min(240)])
                 ),
             })?;
         if !(200..300).contains(&response.status) {
@@ -534,7 +582,7 @@ impl<C: Context> Plugin for StoreWooPlugin<C> {
                 Capability::Kv,
                 // The operator edits this host in plugin.toml to match their
                 // real shop; the host enforces it authoritatively.
-                Capability::Http(vec!["shop.example.com".to_string()]),
+                Capability::Http(vec!["rustshop.kesug.com".to_string()]),
                 Capability::Secrets,
             ]),
             signature: None,
