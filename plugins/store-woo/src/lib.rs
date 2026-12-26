@@ -181,7 +181,7 @@ impl<C: Context> StoreWooPlugin<C> {
         let base = self.base_url()?;
         let api = if wordpress { "wp/v2" } else { "wc/v3" };
         let url = format!(
-            "{}/{api}/{}",
+            "{}/wp-json/{api}/{}",
             base.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
