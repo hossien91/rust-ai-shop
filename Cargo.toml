@@ -15,6 +15,7 @@ members = [
     "plugins/tool-logs",
     "plugins/tool-system",
     "plugins/zenproxy",
+    "apps/android-probe",
 ]
 
 [workspace.package]

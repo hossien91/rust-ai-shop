@@ -1,0 +1,34 @@
+[package]
+name = "android-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Minimal Rust/Android app that probes OpenCode Zen's free-tier gate to verify the Android TLS path"
+
+[lib]
+# cargo-apk packages a shared library into the APK.
+crate-type = ["cdylib"]
+
+[dependencies]
+log = "0.4.35"
+serde_json.workspace = true
+ureq = "3.6.0"
+
+[target.'cfg(target_os = "android")'.dependencies]
+android-activity = "0.6.1"
+android_logger = "0.15.1"
+
+[package.metadata.android]
+package = "ai.rustaishop.probe"
+label = "AI Shop Probe"
+# Only build the arm64 slice for now; add armv7/x86_64 later if needed.
+build_targets = ["aarch64-linux-android"]
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 34
+
+# Network access for the gate probe.
+[[package.metadata.android.uses_permission]]
+name = "android.permission.INTERNET"
