@@ -52,6 +52,18 @@ jobs:
           curl -sf -H "Authorization: Bearer citoken" -H "Content-Type: application/json" \
             -d '{"tool":"store.configure","input":{"base_url":"https://shop.example.com"}}' \
             http://127.0.0.1:39321/call; echo
+          echo "--- /call write without approval (expect requires_approval) ---"
+          resp=$(curl -sf -H "Authorization: Bearer citoken" -H "Content-Type: application/json" \
+            -d '{"tool":"store.products.create","input":{"name":"CI Probe"}}' \
+            http://127.0.0.1:39321/call)
+          echo "$resp"
+          echo "$resp" | grep -q '"requires_approval":true' || { echo "expected requires_approval" >&2; kill $SRV; exit 1; }
+          echo "$resp" | grep -q '"approval"' || { echo "expected an approval token" >&2; kill $SRV; exit 1; }
+          echo "--- /call write with a wrong approval (expect 403) ---"
+          code=$(curl -s -o /dev/null -w "%{http_code}" -H "Authorization: Bearer citoken" -H "Content-Type: application/json" \
+            -d '{"tool":"store.products.create","input":{"name":"CI Probe"},"approval":"deadbeefdeadbeef"}' \
+            http://127.0.0.1:39321/call)
+          [ "$code" = "403" ] || { echo "expected 403, got $code" >&2; kill $SRV; exit 1; }
           echo "--- /call unauthenticated (expect 401) ---"
           code=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:39321/call)
           [ "$code" = "401" ] || { echo "expected 401, got $code" >&2; kill $SRV; exit 1; }

@@ -6,6 +6,17 @@ name = "WooCommerce store"
 version = "0.1.0"
 capabilities = ["log", "kv", "http:rustshop.kesug.com", "secrets"]
 
+# Tools that change the shop. The HTTP bridge refuses to run them without a
+# two-step approval: the first call mints a short-lived token, the confirmed
+# call carries it back (read tools are never gated).
+write_tools = [
+    "store.products.create",
+    "store.products.update",
+    "store.products.delete",
+    "store.orders.update",
+    "store.inventory.update",
+]
+
 [provides]
 store = "1.0.0"
 

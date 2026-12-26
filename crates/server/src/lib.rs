@@ -10,9 +10,15 @@
 //!
 //! - `GET /health` — the plugin's health (`proxy.health`) or a liveness
 //!   probe, no auth.
-//! - `GET /tools` — the plugin's tool list (calls its `*.tools.list` tool).
+//! - `GET /tools` — the plugin's tool list (calls its `*.tools.list` tool);
+//!   mutating tools carry `"writes": true`.
 //! - `POST /call` — one tool call. Body: `{"tool":"...","input":{...}}`.
 //!   Response: `{"result": ...}` or `{"error": "..."}`.
+//!   Write tools (the manifest's `write_tools`) are gated: the first call
+//!   returns `{"requires_approval": true, "approval": "<token>", ...}` and
+//!   runs nothing; resending the same call with `"approval": "<token>"`
+//!   executes it exactly once (single-use, 10-minute expiry, `403` on a
+//!   wrong or expired token).
 //! - `GET /v1/models` — OpenAI-compatible free-model list (`proxy.models`).
 //! - `POST /v1/chat/completions` — OpenAI-compatible chat completion
 //!   (`model.chat`).
@@ -30,10 +36,14 @@
 //! secret source: `AISHOP_SECRET_<NAME>` (see
 //! [`plugin_sdk::secrets::EnvSecrets`]).
 
+use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use kernel::Manifest;
 use plugin_sdk::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox};
@@ -49,6 +59,89 @@ pub trait ToolBackend: Send + Sync {
     /// The tools the backend exposes, as JSON values (name, description,
     /// input schema).
     fn tools(&self) -> Vec<Value>;
+    /// Whether `tool` mutates external state (the shop, a file, a model) and
+    /// therefore goes through the bridge's two-step approval gate. Read-only
+    /// by default; [`WasmBridge`] implements it from the manifest's
+    /// `write_tools` list.
+    fn is_write(&self, _tool: &str) -> bool {
+        false
+    }
+}
+
+/// How long an approval token stays valid.
+const APPROVAL_TTL: Duration = Duration::from_secs(600);
+
+/// Two-step approval state for write tools.
+///
+/// A gated call *without* an `approval` field runs nothing: it mints a
+/// single-use token bound to the exact `(tool, input)` pair. The client
+/// confirms by resending the same call with `"approval": "<token>"`; the
+/// token is consumed on first use and expires after [`APPROVAL_TTL`].
+pub struct Approvals {
+    pending: Mutex<HashMap<String, Pending>>,
+}
+
+/// One minted, not-yet-confirmed call.
+struct Pending {
+    tool: String,
+    input: Vec<u8>,
+    expires: Instant,
+}
+
+impl Approvals {
+    /// An empty approval store (one per server process).
+    pub fn new() -> Self {
+        Self {
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Mint a token for `(tool, input)`, pruning expired entries first.
+    pub fn mint(&self, tool: &str, input: &[u8]) -> String {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        pending.retain(|_, entry| entry.expires > Instant::now());
+        let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        // RandomState is seeded from the OS, so tokens are not guessable.
+        let token =
+            std::collections::hash_map::RandomState::new().hash_one((tool, input, counter, nanos));
+        pending.insert(
+            format!("{token:016x}"),
+            Pending {
+                tool: tool.to_string(),
+                input: input.to_vec(),
+                expires: Instant::now() + APPROVAL_TTL,
+            },
+        );
+        format!("{token:016x}")
+    }
+
+    /// Validate and consume a token for `(tool, input)`.
+    ///
+    /// The error string is the client-facing message for `403`.
+    pub fn consume(&self, token: &str, tool: &str, input: &[u8]) -> Result<(), String> {
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = pending.remove(token) else {
+            return Err("approval token is unknown; request approval again".to_string());
+        };
+        if entry.expires <= Instant::now() {
+            return Err("approval token expired; request approval again".to_string());
+        }
+        if entry.tool != tool || entry.input != input {
+            return Err("approval token does not match this call".to_string());
+        }
+        Ok(())
+    }
+}
+
+impl Default for Approvals {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A [`ToolBackend`] backed by one loaded WASM plugin instance.
@@ -56,6 +149,9 @@ pub struct WasmBridge {
     instance: Mutex<Box<dyn PluginInstance>>,
     /// The tool this bridge calls to list its tools (a plugin convention).
     tools_tool: String,
+    /// Tools the manifest marks as mutating (`write_tools` in plugin.toml);
+    /// these go through the approval gate.
+    write_tools: Vec<String>,
 }
 
 impl WasmBridge {
@@ -69,6 +165,20 @@ impl WasmBridge {
     pub fn load(plugin_dir: &Path, data_dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
         let manifest_text = std::fs::read_to_string(plugin_dir.join("plugin.toml"))?;
         let manifest: Manifest = toml::from_str(&manifest_text)?;
+        // Bridge-level manifest field the kernel does not model: which tools
+        // mutate the shop and need the two-step approval gate.
+        let doc: toml::Value = toml::from_str(&manifest_text)?;
+        let write_tools = doc
+            .get("write_tools")
+            .and_then(toml::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
 
         // Built-in services (log, storage, secrets) under `data_dir`. Secrets
         // come from the environment (`AISHOP_SECRET_<NAME>`) so a real store's
@@ -125,6 +235,7 @@ impl WasmBridge {
         Ok(Self {
             instance: Mutex::new(instance),
             tools_tool,
+            write_tools,
         })
     }
 
@@ -133,7 +244,15 @@ impl WasmBridge {
         Self {
             instance: Mutex::new(instance),
             tools_tool: tools_tool.into(),
+            write_tools: Vec::new(),
         }
+    }
+
+    /// Declare the mutating tools this bridge must gate (test helper; the
+    /// loaded bridge reads them from `plugin.toml`).
+    pub fn with_write_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.write_tools = tools.into_iter().map(Into::into).collect();
+        self
     }
 }
 
@@ -162,15 +281,43 @@ impl ToolBackend for WasmBridge {
             .cloned()
             .unwrap_or_default()
     }
+
+    fn is_write(&self, tool: &str) -> bool {
+        self.write_tools.iter().any(|write| write == tool)
+    }
 }
 
 /// Route one request: `(method, path, body)` → `(status, json body)`.
 ///
 /// Pure and backend-injected so it is testable without a socket or a plugin.
-pub fn route(backend: &dyn ToolBackend, method: &str, path: &str, body: &[u8]) -> (u16, Value) {
+/// `approvals` holds the two-step approval state for write tools: a gated
+/// call without `"approval"` only mints a token (nothing runs), the
+/// confirmed call carries it back and is executed exactly once.
+pub fn route(
+    backend: &dyn ToolBackend,
+    approvals: &Approvals,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> (u16, Value) {
     match (method, path) {
         ("GET", "/health") => health_route(backend),
-        ("GET", "/tools") => (200, json!({ "tools": backend.tools() })),
+        ("GET", "/tools") => {
+            let tools: Vec<Value> = backend
+                .tools()
+                .into_iter()
+                .map(|mut tool| {
+                    let name = tool.get("name").and_then(Value::as_str).map(str::to_string);
+                    if let Some(name) = name
+                        && backend.is_write(&name)
+                    {
+                        tool["writes"] = json!(true);
+                    }
+                    tool
+                })
+                .collect();
+            (200, json!({ "tools": tools }))
+        }
         ("POST", "/call") => {
             let request: Value = match serde_json::from_slice(body) {
                 Ok(value) => value,
@@ -190,6 +337,35 @@ pub fn route(backend: &dyn ToolBackend, method: &str, path: &str, body: &[u8]) -
             }
             let input = request.get("input").cloned().unwrap_or(Value::Null);
             let input_bytes = serde_json::to_vec(&input).unwrap_or_default();
+
+            // The approval gate: write tools run only with a matching,
+            // unexpired, single-use token for this exact call.
+            if backend.is_write(tool) {
+                match request.get("approval") {
+                    None => {
+                        let token = approvals.mint(tool, &input_bytes);
+                        return (
+                            200,
+                            json!({
+                                "requires_approval": true,
+                                "approval": token,
+                                "tool": tool,
+                                "input": input,
+                                "expires_in": APPROVAL_TTL.as_secs(),
+                            }),
+                        );
+                    }
+                    Some(Value::String(token)) => {
+                        if let Err(error) = approvals.consume(token, tool, &input_bytes) {
+                            return (403, json!({ "error": error }));
+                        }
+                    }
+                    Some(_) => {
+                        return (400, json!({ "error": "`approval` must be a string token" }));
+                    }
+                }
+            }
+
             match backend.call(tool, &input_bytes) {
                 Ok(output) => {
                     // Surface the tool's JSON output when it is JSON, else the
@@ -343,6 +519,7 @@ fn http_response(status: u16, value: &Value) -> Vec<u8> {
         200 => "OK",
         400 => "Bad Request",
         401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         502 => "Bad Gateway",
         500 => "Internal Server Error",
@@ -361,12 +538,17 @@ fn http_response(status: u16, value: &Value) -> Vec<u8> {
 pub struct Server {
     backend: Arc<dyn ToolBackend>,
     token: Option<String>,
+    approvals: Arc<Approvals>,
 }
 
 impl Server {
     /// A server dispatching to `backend`, requiring `token` (except `/health`).
     pub fn new(backend: Arc<dyn ToolBackend>, token: Option<String>) -> Self {
-        Self { backend, token }
+        Self {
+            backend,
+            token,
+            approvals: Arc::new(Approvals::new()),
+        }
     }
 
     /// Bind `addr` (e.g. `127.0.0.1:8080`) and serve until the process ends.
@@ -379,8 +561,14 @@ impl Server {
                 Ok(stream) => {
                     let backend = self.backend.clone();
                     let token = self.token.clone();
+                    let approvals = self.approvals.clone();
                     std::thread::spawn(move || {
-                        let _ = serve_connection(&stream, backend.as_ref(), token.as_deref());
+                        let _ = serve_connection(
+                            &stream,
+                            backend.as_ref(),
+                            token.as_deref(),
+                            &approvals,
+                        );
                     });
                 }
                 Err(error) => eprintln!("server: accept failed: {error}"),
@@ -395,6 +583,7 @@ fn serve_connection(
     stream: &TcpStream,
     backend: &dyn ToolBackend,
     token: Option<&str>,
+    approvals: &Approvals,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
 
@@ -446,7 +635,7 @@ fn serve_connection(
         }
     }
 
-    let (status, value) = route(backend, &method, &path, &body);
+    let (status, value) = route(backend, approvals, &method, &path, &body);
     let response = http_response(status, &value);
     let mut stream = stream.try_clone()?;
     stream.write_all(&response)?;
@@ -468,7 +657,10 @@ mod tests {
         fn new() -> Self {
             Self {
                 calls: Mutex::new(Vec::new()),
-                tools: vec![json!({ "name": "store.products.list" })],
+                tools: vec![
+                    json!({ "name": "store.products.list" }),
+                    json!({ "name": "store.products.create" }),
+                ],
             }
         }
     }
@@ -485,6 +677,9 @@ mod tests {
                 }
                 "store.products.list" => {
                     Ok(serde_json::to_vec(&json!([{"id":1,"name":"Hat"}])).unwrap())
+                }
+                "store.products.create" => {
+                    Ok(serde_json::to_vec(&json!({"id": 99, "created": true})).unwrap())
                 }
                 "proxy.health" => Ok(serde_json::to_vec(&json!({
                     "ok": true,
@@ -519,12 +714,17 @@ mod tests {
         fn tools(&self) -> Vec<Value> {
             self.tools.clone()
         }
+
+        fn is_write(&self, tool: &str) -> bool {
+            tool == "store.products.create"
+        }
     }
 
     #[test]
     fn health_needs_no_body() {
         let backend = MockBackend::new();
-        let (status, value) = route(&backend, "GET", "/health", b"");
+        let approvals = Approvals::new();
+        let (status, value) = route(&backend, &approvals, "GET", "/health", b"");
         assert_eq!(status, 200);
         assert_eq!(value["ok"], true);
         assert_eq!(value["upstream"], "https://opencode.ai/inference/openai/v1");
@@ -547,7 +747,8 @@ mod tests {
                 Vec::new()
             }
         }
-        let (status, value) = route(&StoreOnlyBackend, "GET", "/health", b"");
+        let approvals = Approvals::new();
+        let (status, value) = route(&StoreOnlyBackend, &approvals, "GET", "/health", b"");
         assert_eq!(status, 200);
         assert_eq!(value["status"], "ok");
     }
@@ -555,7 +756,8 @@ mod tests {
     #[test]
     fn models_route_returns_openai_list() {
         let backend = MockBackend::new();
-        let (status, value) = route(&backend, "GET", "/v1/models", b"");
+        let approvals = Approvals::new();
+        let (status, value) = route(&backend, &approvals, "GET", "/v1/models", b"");
         assert_eq!(status, 200);
         assert_eq!(value["object"], "list");
         assert_eq!(value["data"][0]["id"], "big-pickle");
@@ -566,8 +768,9 @@ mod tests {
     #[test]
     fn chat_route_returns_openai_completion() {
         let backend = MockBackend::new();
+        let approvals = Approvals::new();
         let body = br#"{"model":"big-pickle","messages":[{"role":"user","content":"hi"}]}"#;
-        let (status, value) = route(&backend, "POST", "/v1/chat/completions", body);
+        let (status, value) = route(&backend, &approvals, "POST", "/v1/chat/completions", body);
         assert_eq!(status, 200);
         assert_eq!(value["object"], "chat.completion");
         assert_eq!(value["choices"][0]["message"]["content"], "Hello!");
@@ -579,8 +782,10 @@ mod tests {
     #[test]
     fn chat_route_without_messages_is_bad_request() {
         let backend = MockBackend::new();
+        let approvals = Approvals::new();
         let (status, value) = route(
             &backend,
+            &approvals,
             "POST",
             "/v1/chat/completions",
             br#"{"model":"big-pickle"}"#,
@@ -592,7 +797,8 @@ mod tests {
     #[test]
     fn tools_lists_backend_tools() {
         let backend = MockBackend::new();
-        let (status, value) = route(&backend, "GET", "/tools", b"");
+        let approvals = Approvals::new();
+        let (status, value) = route(&backend, &approvals, "GET", "/tools", b"");
         assert_eq!(status, 200);
         assert_eq!(value["tools"][0]["name"], "store.products.list");
     }
@@ -600,8 +806,9 @@ mod tests {
     #[test]
     fn call_dispatches_and_wraps_result() {
         let backend = MockBackend::new();
+        let approvals = Approvals::new();
         let body = br#"{"tool":"store.products.list","input":{"page":1}}"#;
-        let (status, value) = route(&backend, "POST", "/call", body);
+        let (status, value) = route(&backend, &approvals, "POST", "/call", body);
         assert_eq!(status, 200);
         assert_eq!(value["result"][0]["name"], "Hat");
         let calls = backend.calls.lock().unwrap();
@@ -612,7 +819,8 @@ mod tests {
     #[test]
     fn call_without_tool_is_bad_request() {
         let backend = MockBackend::new();
-        let (status, value) = route(&backend, "POST", "/call", br#"{"input":{}}"#);
+        let approvals = Approvals::new();
+        let (status, value) = route(&backend, &approvals, "POST", "/call", br#"{"input":{}}"#);
         assert_eq!(status, 400);
         assert!(value["error"].is_string());
     }
@@ -620,22 +828,26 @@ mod tests {
     #[test]
     fn call_with_bad_json_is_bad_request() {
         let backend = MockBackend::new();
-        let (status, _) = route(&backend, "POST", "/call", b"not json");
+        let approvals = Approvals::new();
+        let (status, _) = route(&backend, &approvals, "POST", "/call", b"not json");
         assert_eq!(status, 400);
     }
 
     #[test]
     fn unknown_route_is_not_found() {
         let backend = MockBackend::new();
-        let (status, _) = route(&backend, "GET", "/nope", b"");
+        let approvals = Approvals::new();
+        let (status, _) = route(&backend, &approvals, "GET", "/nope", b"");
         assert_eq!(status, 404);
     }
 
     #[test]
     fn call_error_becomes_bad_gateway() {
         let backend = MockBackend::new();
+        let approvals = Approvals::new();
         let (status, value) = route(
             &backend,
+            &approvals,
             "POST",
             "/call",
             br#"{"tool":"store.nope","input":{}}"#,
@@ -650,5 +862,146 @@ mod tests {
         assert!(!authorized("Bearer wrong", "secret123"));
         assert!(!authorized("Basic secret123", "secret123"));
         assert!(authorized("  Bearer secret123  ", "secret123"));
+    }
+
+    #[test]
+    fn write_tool_without_approval_only_mints_a_token() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let body = br#"{"tool":"store.products.create","input":{"name":"Hat"}}"#;
+        let (status, value) = route(&backend, &approvals, "POST", "/call", body);
+        assert_eq!(status, 200);
+        assert_eq!(value["requires_approval"], true);
+        let token = value["approval"].as_str().unwrap();
+        assert_eq!(token.len(), 16);
+        assert_eq!(value["tool"], "store.products.create");
+        assert_eq!(value["input"]["name"], "Hat");
+        assert_eq!(value["expires_in"], 600);
+        // Nothing ran: the gate mints, the backend never saw the call.
+        assert!(backend.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn approved_write_runs_once_and_the_token_is_single_use() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let body = br#"{"tool":"store.products.create","input":{"name":"Hat"}}"#;
+        let (_, minted) = route(&backend, &approvals, "POST", "/call", body);
+        let token = minted["approval"].as_str().unwrap();
+        let confirmed = format!(
+            r#"{{"tool":"store.products.create","input":{{"name":"Hat"}},"approval":"{token}"}}"#
+        );
+
+        let (status, value) = route(&backend, &approvals, "POST", "/call", confirmed.as_bytes());
+        assert_eq!(status, 200);
+        assert_eq!(value["result"]["id"], 99);
+        assert_eq!(backend.calls.lock().unwrap().len(), 1);
+
+        // Single use: the same token cannot run the call again.
+        let (status, value) = route(&backend, &approvals, "POST", "/call", confirmed.as_bytes());
+        assert_eq!(status, 403);
+        assert!(value["error"].as_str().unwrap().contains("unknown"));
+        assert_eq!(backend.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn approval_token_is_bound_to_the_exact_call() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let (_, minted) = route(
+            &backend,
+            &approvals,
+            "POST",
+            "/call",
+            br#"{"tool":"store.products.create","input":{"name":"Hat"}}"#,
+        );
+        let token = minted["approval"].as_str().unwrap();
+
+        // Same token, different input → rejected, nothing ran.
+        let confirmed = format!(
+            r#"{{"tool":"store.products.create","input":{{"name":"Scarf"}},"approval":"{token}"}}"#
+        );
+        let (status, value) = route(&backend, &approvals, "POST", "/call", confirmed.as_bytes());
+        assert_eq!(status, 403);
+        assert!(value["error"].as_str().unwrap().contains("does not match"));
+        assert!(backend.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unknown_approval_token_is_rejected() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let body = br#"{"tool":"store.products.create","input":{"name":"Hat"},"approval":"deadbeefdeadbeef"}"#;
+        let (status, value) = route(&backend, &approvals, "POST", "/call", body);
+        assert_eq!(status, 403);
+        assert!(value["error"].as_str().unwrap().contains("unknown"));
+        assert!(backend.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn non_string_approval_is_bad_request() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let body = br#"{"tool":"store.products.create","input":{},"approval":42}"#;
+        let (status, _) = route(&backend, &approvals, "POST", "/call", body);
+        assert_eq!(status, 400);
+        assert!(backend.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn read_tools_are_never_gated() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let body = br#"{"tool":"store.products.list","input":{"page":1}}"#;
+        let (status, value) = route(&backend, &approvals, "POST", "/call", body);
+        assert_eq!(status, 200);
+        assert_eq!(value["result"][0]["name"], "Hat");
+        assert!(value.get("requires_approval").is_none());
+        assert_eq!(backend.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn expired_approval_token_is_rejected() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let (_, minted) = route(
+            &backend,
+            &approvals,
+            "POST",
+            "/call",
+            br#"{"tool":"store.products.create","input":{}}"#,
+        );
+        let token = minted["approval"].as_str().unwrap().to_string();
+
+        // Age the token past its TTL, as time passing would.
+        {
+            let mut pending = approvals.pending.lock().unwrap();
+            pending.get_mut(&token).unwrap().expires = Instant::now() - Duration::from_secs(1);
+        }
+        let confirmed =
+            format!(r#"{{"tool":"store.products.create","input":{{}},"approval":"{token}"}}"#);
+        let (status, value) = route(&backend, &approvals, "POST", "/call", confirmed.as_bytes());
+        assert_eq!(status, 403);
+        assert!(value["error"].as_str().unwrap().contains("expired"));
+        assert!(backend.calls.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn tools_mark_write_tools() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let (status, value) = route(&backend, &approvals, "GET", "/tools", b"");
+        assert_eq!(status, 200);
+        let tools = value["tools"].as_array().unwrap();
+        let list = tools
+            .iter()
+            .find(|t| t["name"] == "store.products.list")
+            .unwrap();
+        let create = tools
+            .iter()
+            .find(|t| t["name"] == "store.products.create")
+            .unwrap();
+        assert!(list.get("writes").is_none());
+        assert_eq!(create["writes"], true);
     }
 }

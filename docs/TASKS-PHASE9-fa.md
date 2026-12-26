@@ -44,6 +44,12 @@ REST API ووکامرس (`wc/v3`) و وردپرس (`wp/v2`) یک فروشگاه 
 
 - **`src/lib.rs`**: trait `ToolBackend`، `WasmBridge` (بارگذاری پلاگین از طریق
   `host::runtime::WasmRuntime`)، تابع خالص `route` و سرور `std::net`.
+- **گیت تأیید نوشتن** (`Approvals`): ابزارهای فهرست‌شده در `write_tools`
+  (plugin.toml) بدون تأیید اجرا نمی‌شوند. اولین فراخوانی فقط توکن یک‌بارمصرف
+  (۱۰ دقیقه اعتبار، متصل به همان `tool`+`input`) برمی‌گرداند و هیچ کاری
+  اجرا نمی‌شود؛ فراخوانی دوم با `"approval": "<توکن>"` اجرا می‌کند. توکن
+  غلط/منقضی → `403`. پاسخ `GET /tools` هم برای ابزارهای نوشتنی
+  `"writes": true` دارد تا UI دکمهٔ تأیید نشان دهد.
 - **مسیرها**: `GET /health`، `GET /tools`، `POST /call`
   (بدنهٔ `{"tool":"...","input":{...}}` → `{"result":...}` یا `{"error":"..."}`).
 - **`src/main.rs`**: گزینه‌های `--plugins`، `--data`، `--plugin`، `--port`،
@@ -62,9 +68,16 @@ export AISHOP_SECRET_WC_CONSUMER_SECRET=cs_...
 #_اجرای پل
 cargo run -p server -- --plugins plugins --data ./data --port 8080 --token <توکن>
 
-#_نمونه فراخوانی
+#_نمونه فراخوانی (خواندن — بدون تأیید)
 curl -H "Authorization: Bearer <توکن>" -H "Content-Type: application/json" \
   -d '{"tool":"store.products.list","input":{"per_page":5}}' \
+  http://127.0.0.1:8080/call
+
+#_نمونه فراخوانی (نوشتن — دو مرحله)
+# ۱) بدون approval → پاسخ requires_approval + توکن (هیچ کاری اجرا نمی‌شود)
+# ۲) همان درخواست + "approval":"<توکن>" → اجرا
+curl -H "Authorization: Bearer <توکن>" -H "Content-Type: application/json" \
+  -d '{"tool":"store.products.create","input":{"name":"X"},"approval":"<توکن>"}' \
   http://127.0.0.1:8080/call
 ```
 
@@ -76,6 +89,10 @@ curl -H "Authorization: Bearer <توکن>" -H "Content-Type: application/json" \
   ضدربات AES (کوکی `__test`)، خواندن لیست و جزئیات محصول و سفارش، ساخت
   محصول، و **تغییر وضعیت سفارش** (`pending` → `processing`) از مسیر پل
   HTTP — همگی تست شدند و دادهٔ آزمایشی پاک شد.
-- 🔶 تأیید نوشتن (approval gate) و ابزارهای مشتری/کوپن/گزارش — فاز بعد.
+- ✅ **گیت تأیید نوشتن**: بدون توکن فقط `requires_approval` برمی‌گردد و
+  هیچ نوشتنی انجام نمی‌شود؛ توکن غلط/تک‌بارمصرف/منقضی → `403`؛ با تأیید،
+  ساخت و حذف محصول روی فروشگاه واقعی انجام شد. (تست‌های واحد + دود CI
+  بدون شبکه + e2e زنده.)
+- 🔶 ابزارهای مشتری/کوپن/گزارش — فاز بعد.
 - 🔶 UI کاتلین (پوستهٔ موبایل) که به این پل وصل می‌شود — فاز بعد.
   (بند «حذف پلاگین اپ را خراب نکند» منوط به وجود اپ است.)
