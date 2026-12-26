@@ -15,7 +15,7 @@ pub mod installer;
 pub mod ops;
 pub mod runtime;
 pub mod secrets;
-pub mod serve; // ← added
+pub mod serve;
 pub mod sidecar;
 pub mod signing;
 pub mod tool_fs;

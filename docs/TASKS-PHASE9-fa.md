@@ -1,10 +1,10 @@
-# فاز ۹ — پلاگین `store-woo` و پل HTTP (`crates/server`)
+# فاز ۹ — پلاگین `store-woo` و پل HTTP (`host::serve`)
 
 این سند کار انجام‌شدهٔ فاز ۹ را ثبت می‌کند: پلاگین WASM `store-woo` که به
 REST API ووکامرس (`wc/v3`) و وردپرس (`wp/v2`) یک فروشگاه وصل می‌شود و
 ابزارهای مدیریت فروشگاه را در اختیار ایجنت می‌گذارد، به‌همراه یک پل HTTP
-سبک (`crates/server`) که این ابزارها را به کلاینت‌ها (مثل UI کاتلین)
-می‌رساند — بدون tokio، فقط با `Context::http`.
+سبک (`host::serve`، با دستور `rust-ai-shop serve`) که این ابزارها را
+به کلاینت‌ها (مثل UI کاتلین) می‌رساند — بدون tokio، فقط با `Context::http`.
 
 ## ۱. تصمیم‌ها
 
@@ -40,10 +40,12 @@ REST API ووکامرس (`wc/v3`) و وردپرس (`wp/v2`) یک فروشگاه 
   می‌فرستد. در برابر فروشگاه واقعی `rustshop.kesug.com` تأیید شده است.
 - **`src/abi.rs`**: ABI اکسیسم (همان الگوی `mcp`) با افزودن `host_secret`.
 
-### پل HTTP (`crates/server/`)
+### پل HTTP (`crates/host/src/serve.rs`)
 
-- **`src/lib.rs`**: trait `ToolBackend`، `WasmBridge` (بارگذاری پلاگین از طریق
+- **`src/serve.rs`**: trait `ToolBackend`، `WasmBridge` (بارگذاری پلاگین از طریق
   `host::runtime::WasmRuntime`)، تابع خالص `route` و سرور `std::net`.
+  (قبلاً `crates/server` جداگانه بود؛ حالا در host ادغام شده و دستور
+  `rust-ai-shop serve` آن را اجرا می‌کند.)
 - **گیت تأیید نوشتن** (`Approvals`): ابزارهای فهرست‌شده در `write_tools`
   (plugin.toml) بدون تأیید اجرا نمی‌شوند. اولین فراخوانی فقط توکن یک‌بارمصرف
   (۱۰ دقیقه اعتبار، متصل به همان `tool`+`input`) برمی‌گرداند و هیچ کاری
@@ -66,7 +68,7 @@ export AISHOP_SECRET_WC_CONSUMER_KEY=ck_...
 export AISHOP_SECRET_WC_CONSUMER_SECRET=cs_...
 
 #_اجرای پل
-cargo run -p server -- --plugins plugins --data ./data --port 8080 --token <توکن>
+cargo run -p host -- serve --plugins plugins --data ./data --port 8080 --token <توکن>
 
 #_نمونه فراخوانی (خواندن — بدون تأیید)
 curl -H "Authorization: Bearer <توکن>" -H "Content-Type: application/json" \
