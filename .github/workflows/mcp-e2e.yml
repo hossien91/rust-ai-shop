@@ -1,0 +1,47 @@
+name: MCP E2E (real WordPress server)
+
+on:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  real-server:
+    name: mcp.wasm -> rustshop.kesug.com
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Solve anti-bot JS challenge
+        env:
+          MCP_E2E_URL: ${{ secrets.MCP_E2E_URL }}
+        run: |
+          UA='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36'
+          body=$(curl -sS --max-time 60 -A "$UA" "$MCP_E2E_URL" || true)
+          if printf '%s' "$body" | grep -q 'toNumbers('; then
+            a=$(printf '%s' "$body" | grep -o 'toNumbers("[0-9a-f]*")' | sed -n '1s/^[^"]*"\([0-9a-f]*\)".*/\1/p')
+            b=$(printf '%s' "$body" | grep -o 'toNumbers("[0-9a-f]*")' | sed -n '2s/^[^"]*"\([0-9a-f]*\)".*/\1/p')
+            c=$(printf '%s' "$body" | grep -o 'toNumbers("[0-9a-f]*")' | sed -n '3s/^[^"]*"\([0-9a-f]*\)".*/\1/p')
+            cookie=$(printf '%s' "$c" | xxd -r -p | openssl enc -d -aes-128-cbc -K "$a" -iv "$b" -nopad | xxd -p -c 256)
+            echo "MCP_E2E_COOKIE=__test=$cookie" >> "$GITHUB_ENV"
+            echo "solved anti-bot challenge"
+          else
+            echo "MCP_E2E_COOKIE=" >> "$GITHUB_ENV"
+            echo "no challenge on this egress"
+          fi
+
+      - name: Build mcp.wasm
+        run: |
+          rustup target add wasm32-wasip1
+          (cd plugins/mcp && cargo build -p mcp --release --target wasm32-wasip1)
+
+      - name: Run the real-server e2e test
+        env:
+          MCP_E2E_URL: ${{ secrets.MCP_E2E_URL }}
+          MCP_E2E_HEADERS: ${{ secrets.MCP_E2E_HEADERS }}
+        run: cargo test -p host mcp_real_server -- --nocapture
