@@ -417,7 +417,14 @@ pub fn plugin_stop() -> FnResult<()> {
 pub fn plugin_call() -> FnResult<Vec<u8>> {
     let input = extism_pdk::input_bytes();
     match dispatch(&input) {
-        Ok(output) => Ok(output),
+        Ok(output) => {
+            // A swallowed host error — the optional BYOK secret falling back
+            // to the anonymous key — leaves its message in Extism's error
+            // slot, and extism treats a non-empty slot as a failed call even
+            // when the export returns 0. Clear it before reporting success.
+            unsafe { extism_pdk::extism::error_set(0) };
+            Ok(output)
+        }
         Err(error) => {
             let status = Status::from_result(&Err(error.clone()));
             Err(WithReturnCode::new(error.into(), status as i32))

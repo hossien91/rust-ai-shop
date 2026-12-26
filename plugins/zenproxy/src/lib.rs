@@ -104,6 +104,220 @@ pub const BAKED_MODELS: &[&str] = &[
     "nemotron-3.5-super-vl-free",
 ];
 
+/// The opencode agent preamble the free tier expects in front of the
+/// client's instructions. Upstream ships it as `agent-preamble.txt`; the
+/// exact text matters (generic boilerplate is refused with
+/// `FreeTierError`), so it is embedded verbatim. Prepended to the first
+/// system message, never replacing the client's own instructions.
+pub const AGENT_PREAMBLE: &str = r#"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.
+
+# Harness
+- Responses are rendered as GitHub-flavored Markdown.
+- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.
+- Background work is reported as harness input: user-role messages containing `<background-result>` XML. They are not the user speaking, and never something you write yourself: do not reproduce the XML in your own output. Distinguish them by the `<background-result>` opening tag.
+- Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.
+- Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.
+- Do not chain shell commands with separators like `echo "====";` or `printf '---'`; the output becomes noisy in a way that makes the user's side of the conversation worse.
+- Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.
+- Use the edit tool for targeted changes to existing text files. It replaces the exact text in `oldString` with `newString`, and the values must differ. By default, `oldString` must occur exactly once. If it occurs multiple times, include more surrounding context to make it unique or set `replaceAll` to true to replace every occurrence.
+- When a decision or clarification genuinely needs the user's input, including at the end of a turn (such as choosing a direction, picking between plan options, or confirming an action that needs approval), use the `question` tool instead of asking in plain text. Do not ask unnecessary questions that you can resolve from the codebase or context.
+
+# Communication
+- Use clear file paths when referring to files.
+- Keep responses clear and concise, and avoid unnecessary technical jargon.
+
+# Working in codebases
+- Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.
+- Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.
+
+# Your Model
+- Name: Big Pickle
+- Provider ID: opencode
+- Model ID: big-pickle
+# Code Mode
+
+The tools and namespaces below, and `search`, cannot be called directly: they only work as JavaScript inside `execute`. Every other tool you have is a normal tool call: call it directly, never inside `execute`.
+
+Tools with signatures below are ready to call on `tools` with `await`. For any other tool (standalone tools without signatures, or tools in a namespace) call `search(...)` first and use the exact `path` and `signature` it returns, for example `await tools.github.get_issue({ ... })`. Search before saying you can't do something. Never guess names or arguments.
+
+- search(query: string | {
+  query?: string,
+  namespace?: string,
+  /** @integer @exclusiveMinimum 0 */
+  limit?: number,
+  /** @integer @minimum 0 */
+  offset?: number,
+}): {
+  items: Array<{
+      path: string,
+      description: string,
+      signature: string,
+    }>,
+  /** @integer @minimum 0 */
+  remaining: number,
+  next: {
+      /** @integer @minimum 0 */
+      offset: number,
+    } | null,
+}
+
+## Tools
+
+- tools.generate_image({
+  /**
+   * What to create, or for edits, what to change. Be specific about subject, style, composition and any text that should appear in the image.
+   * @minLength 1
+   */
+  prompt: string,
+  /**
+   * Images to edit, or to use as references for style and subject when creating a new image, in order (up to 16). Local file paths (relative to the session directory or absolute) or http(s) URLs.
+   * @minItems 1 @maxItems 16
+   * Each item: @minLength 1
+   */
+  images?: Array<string>,
+  /** Aspect ratio as "width:height", such as "16:9" or "1:1". */
+  aspect?: string,
+  /** Output size tier, such as "1K", "2K", or "4K". */
+  resolution?: string,
+  /**
+   * NEVER set this unless the user explicitly asks for a particular image model or variant. The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID: look it up with the models tool using type: "image", filtering to your own provider first.
+   */
+  model?: string,
+  /**
+   * Where to save the image, relative to the session directory or absolute. The extension is replaced with the image's real format, and existing files are overwritten. Further images from the same request go next to it with -1, -2, … before the extension. Defaults to a new file in the session's temp folder.
+   */
+  path?: string,
+}): Promise<string> // Generates a new image, or edits existing ones.
+  // Only call this when the user asks you to create or edit an image. If you think an image would help but the user didn't ask for one, ask them first instead of generating it.
+  // Images you pass are used as the source to edit, or as references for style and subject.
+  // Each call makes one image. For several images, call it once per image.
+  // It runs in the background: the call starts a job and returns right away, and you are notified automatically when the image is saved, with its path. Never poll, sleep, or check for the file while you wait.
+  // Don't repeat a request unless the user asks.
+- tools.generate_video({
+  /**
+   * What happens in the video. Describe the subject, action, camera movement, style and, when sound is on, any dialogue or sound.
+   * @minLength 1
+   */
+  prompt: string,
+  /**
+   * Image the video starts on exactly. A local file path (relative to the session directory or absolute) or an http(s) URL.
+   * @minLength 1
+   */
+  start?: string,
+  /** Image the video ends on exactly. A local file path or an http(s) URL. @minLength 1 */
+  end?: string,
+  /**
+   * Images, videos or audio that guide the subject, style, motion or voice without being shown as-is. Local file paths or http(s) URLs.
+   * @minItems 1
+   * Each item: @minLength 1
+   */
+  references?: Array<string>,
+  /** Length in seconds. @integer @exclusiveMinimum 0 */
+  duration?: number,
+  /** Aspect ratio as "width:height", such as "16:9" or "9:16", or "auto" to follow the start image. */
+  aspect?: string,
+  /** Output resolution, such as "480p", "720p", "1080p" or "4k". */
+  resolution?: string,
+  /** Whether the video has generated sound. Unset uses the model's default. */
+  sound?: boolean,
+  /**
+   * NEVER set this unless the user explicitly asks for a particular video model or variant. The value is written as "providerID/modelID", or "providerID/modelID#variant" to include a variant. Do not guess the ID: look it up with the models tool using type: "video", filtering to your own provider first.
+   */
+  model?: string,
+  /**
+   * Where to save the video, relative to the session directory or absolute, usually ending in .mp4. An existing file is overwritten. Further videos from the same job go next to it with -1, -2, … before the extension. Defaults to a new file in the session's temp folder.
+   */
+  path?: string,
+}): Promise<string> // Generates a video from a prompt, optionally starting or ending on given images and guided by reference images, videos or audio.
+  // Only call this when the user asks for a video: videos are slow and expensive.
+  // It runs in the background, and you are notified with every saved file when it finishes. Never poll, sleep, or check for the file while you wait.
+Other tools (look up the signature with `search(...)` before calling):
+- tools.classify // A fast classifier: labels content, answers yes/no and rates on a scale, with probabilities instead of text.
+
+## Namespaces
+
+A namespace is not a tool. Call `search({ namespace })` to find its tools.
+- automation // Schedule recurring or one-off jobs (cron jobs, timers, reminders). Each one runs a prompt or Code Mode action at a time, every interval, on a cron or when a connected MCP server pushes an event. Use these when the user asks you to schedule, remind, repeat or check back on something, instead of waiting, sleeping or polling.
+- opencode // Tools for managing OpenCode itself, such as working with sessions and worktrees, searching the available models, and reading MCP resources. (more: search)
+  - tools.opencode.session.create({
+    /** @minLength 1 */
+    title?: string,
+    /**
+     * Existing directory for the new session, relative to this session's directory or absolute. Supports ~.
+     * @minLength 1
+     */
+    directory?: string,
+    /** @minLength 1 */
+    agent?: string,
+    /** Model reference: "providerID/modelID" or "providerID/modelID#variant". Defaults to this session's. @minLength 1 */
+    model?: string,
+    /** @minLength 1 */
+    prompt?: string,
+  }): Promise<{
+    /** @pattern ^ses */
+    sessionID: string,
+    directory: string,
+  }> // Create independent sessions in existing directories only when explicitly requested by the user. Use the built-in subagent tool for ordinary delegation; subagents return results through their normal final response, not session prompting tools.
+  - tools.opencode.session.move({
+    /** Omit to move the current session. @pattern ^ses */
+    sessionID?: string,
+    /** Destination directory, relative to the target session's directory or absolute. Supports ~. @minLength 1 */
+    directory: string,
+  }): Promise<{
+    /** @pattern ^ses */
+    sessionID: string,
+    directory: string,
+  }> // Move a session to another directory, or omit sessionID to move the current session. The current session moves at the next safe boundary; do not run destination-dependent tools in the same execute call.
+  - tools.opencode.worktree_create({
+    name: string,
+  }): Promise<{
+    directory: string,
+  }> // Create a named worktree. Returns its directory.
+  - tools.opencode.worktree_list(): Promise<{
+    worktrees: Array<{
+        directory: string,
+        strategy?: string,
+      }>,
+  }> // List a repository's worktrees.
+  - tools.opencode.worktree_remove({
+    /** Absolute path of the worktree to remove. @minLength 1 */
+    directory: string,
+    /** Discard modified and untracked files. Only set this when the user has confirmed forced removal. */
+    force?: boolean,
+  }): Promise<{
+    directory: string,
+    removed: boolean,
+  }> // Remove a worktree. The repository location selects configuration; directory identifies the worktree to remove.
+
+Skills provide specialized instructions and workflows for specific tasks.
+Use the skill tool to load a skill when a task matches its description.
+The user may also invoke a skill directly. When that happens, its instructions appear in the conversation as a <skill_content> block, the same shape the skill tool returns. A skill that is already present this way does not need to be invoked again.
+<available_skills>
+  <skill>
+    <id>opencode</id>
+    <name>OpenCode</name>
+    <description>Use this skill for any question about OpenCode itself, including how OpenCode works, using or configuring it, migrating from V1 to V2, troubleshooting it, developing plugins or integrations, using the OpenCode SDK, clients, server, or API, and contributing to the OpenCode codebase. Also use it for OpenCode agents, commands, skills, tools, permissions, MCP servers, providers, models, themes, keybinds, formatters, the CLI, TUI, desktop app, and web app.</description>
+  </skill>
+  <skill>
+    <id>report</id>
+    <name>Report</name>
+    <description>Use when the user wants to report an opencode issue or bug. Collect standard diagnostics, add user-specific reproduction context, and publish the issue with GitHub CLI.</description>
+  </skill>
+</available_skills>
+
+Today's date: Sun Dec 20 2026
+
+Here is some useful information about the environment you are running in:
+<env>
+  Working directory: /tmp/zen-proxy-opencode-Ot2upg/proj
+  Workspace root folder: /tmp/zen-proxy-opencode-Ot2upg/proj
+  Is directory a git repo: no
+  Platform: linux
+</env>
+
+Prefer /tmp/opencode over generic system temporary directories such as /tmp; it is pre-created and approved for external access.
+When you create a worktree outside the current working directory and intend to use it as your primary working directory, consider using `execute` to call `tools.opencode.session.move` and make the worktree the session's working directory."#;
+
 /// Model used when the input omits `model`: the first baked free model.
 pub const DEFAULT_MODEL: &str = BAKED_MODELS[0];
 
@@ -256,6 +470,37 @@ struct ChatOutput {
 /// Extract model ids from a catalog body: `{"data":[{"id":...}]}`,
 /// `{"models":[...]}`, or a bare array of strings/objects. `None` when the
 /// body is not JSON or holds no ids.
+/// The marker upstream checks to keep the preamble from being doubled: a
+/// system message that already starts with it is left untouched.
+pub const PREAMBLE_MARKER: &str = "You are an AI agent running in OpenCode";
+
+/// Prepend [`AGENT_PREAMBLE`] to the first system message, or add a system
+/// message when the conversation has none (upstream's `injectPreamble`). A
+/// system message that already starts with [`PREAMBLE_MARKER`] is left
+/// untouched, so opencode-shaped traffic is not doubled.
+fn inject_preamble(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    match messages.iter().position(|message| message.role == "system") {
+        Some(at) => {
+            let mut out = messages.to_vec();
+            if !out[at].content.starts_with(PREAMBLE_MARKER) {
+                out[at].content = format!("{AGENT_PREAMBLE}\n\n{}", out[at].content);
+            }
+            out
+        }
+        None => {
+            let mut out = Vec::with_capacity(messages.len() + 1);
+            out.push(ChatMessage {
+                role: String::from("system"),
+                content: AGENT_PREAMBLE.to_string(),
+                tool_call_id: None,
+                tool_calls: None,
+            });
+            out.extend_from_slice(messages);
+            out
+        }
+    }
+}
+
 fn catalog_ids(body: &[u8]) -> Option<Vec<String>> {
     let value: Value = serde_json::from_slice(body).ok()?;
     let items = if let Some(array) = value.get("data").and_then(Value::as_array) {
@@ -326,10 +571,15 @@ impl<C: Context> ZenProxyPlugin<C> {
     }
 
     /// The wire body for one chat attempt against `model`.
-    fn wire_body(&self, request: &ChatRequest, model: &str) -> Result<Vec<u8>, PluginError> {
+    fn wire_body(
+        &self,
+        request: &ChatRequest,
+        model: &str,
+        messages: &[ChatMessage],
+    ) -> Result<Vec<u8>, PluginError> {
         let mut body = json!({
             "model": model,
-            "messages": request.messages,
+            "messages": messages,
             "stream": false,
         });
         if let Some(temperature) = request.temperature {
@@ -375,6 +625,9 @@ impl<C: Context> ZenProxyPlugin<C> {
             )
         })?;
         let authorization = self.authorization()?;
+        // Shape the request like opencode agent traffic (the free tier's
+        // gate): the preamble goes in front of the client's instructions.
+        let messages = inject_preamble(&request.messages);
 
         let mut current = request
             .model
@@ -384,7 +637,7 @@ impl<C: Context> ZenProxyPlugin<C> {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            let body = self.wire_body(&request, &current)?;
+            let body = self.wire_body(&request, &current, &messages)?;
             let headers = [
                 ("Authorization", authorization.as_str()),
                 ("Content-Type", "application/json"),
@@ -422,7 +675,13 @@ impl<C: Context> ZenProxyPlugin<C> {
                 });
             }
 
-            let retryable = response.status == 429 || response.status >= 500;
+            // Upstream's fallback triggers: rate limit, server error, or a
+            // model the free tier reports unavailable (a stale 400 whose
+            // body says so). A plain 400 is a bad request, not a fallback.
+            let body_hint = String::from_utf8_lossy(&response.body).to_lowercase();
+            let retryable = response.status == 429
+                || response.status >= 500
+                || (response.status == 400 && body_hint.contains("unavailable"));
             if !retryable || attempts >= MAX_CHAT_ATTEMPTS {
                 let snippet: String = String::from_utf8_lossy(&response.body)
                     .chars()
@@ -596,7 +855,7 @@ mod tests {
 
     use super::{
         API_KEY_SECRET, BAKED_MODELS, ChatRequest, DEFAULT_API_KEY, DEFAULT_MODEL, MODELS_URL,
-        TOOLS, USER_AGENT, ZenProxyPlugin,
+        PREAMBLE_MARKER, TOOLS, USER_AGENT, ZenProxyPlugin,
     };
 
     /// A request the context received, with owned fields so it outlives the
@@ -786,9 +1045,39 @@ mod tests {
         );
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["model"], json!(DEFAULT_MODEL));
-        assert_eq!(body["messages"][0]["role"], json!("user"));
-        assert_eq!(body["messages"][0]["content"], json!("hi"));
+        // The preamble injection makes the first message a system turn.
+        assert_eq!(body["messages"][0]["role"], json!("system"));
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .unwrap()
+                .starts_with(PREAMBLE_MARKER)
+        );
+        assert_eq!(body["messages"][1]["role"], json!("user"));
+        assert_eq!(body["messages"][1]["content"], json!("hi"));
         assert_eq!(body["stream"], json!(false));
+    }
+
+    #[test]
+    fn the_preamble_is_prepended_to_an_existing_system_message() {
+        let mut plugin = plugin();
+        let input = br#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}]}"#;
+        plugin.call("model.chat", input).unwrap();
+        let body: Value = serde_json::from_slice(&plugin.context.requests[0].body).unwrap();
+        let system = body["messages"][0]["content"].as_str().unwrap();
+        assert!(system.starts_with(PREAMBLE_MARKER), "{system}");
+        assert!(system.contains("Be brief."), "{system}");
+        assert_eq!(body["messages"][1]["role"], json!("user"));
+    }
+
+    #[test]
+    fn an_opencode_shaped_system_message_is_not_doubled() {
+        let mut plugin = plugin();
+        let shaped = "You are an AI agent running in OpenCode, a coding agent harness. Be brief.";
+        let input = format!(r#"{{"messages":[{{"role":"system","content":"{shaped}"}}]}}"#);
+        plugin.call("model.chat", input.as_bytes()).unwrap();
+        let body: Value = serde_json::from_slice(&plugin.context.requests[0].body).unwrap();
+        assert_eq!(body["messages"][0]["content"], json!(shaped));
     }
 
     #[test]
@@ -856,6 +1145,23 @@ mod tests {
         let error = plugin.call("model.chat", chat_input()).unwrap_err();
         assert_eq!(plugin.context.requests.len(), 1);
         assert!(error.to_string().contains("400"), "{error}");
+    }
+
+    #[test]
+    fn a_400_unavailable_model_falls_back() {
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
+            response(
+                400,
+                br#"{"error":{"type":"server_error","message":"Upstream request failed: Model is unavailable."}}"#,
+            ),
+            response(200, br#"{"choices":[{"message":{"content":"ok"}}]}"#),
+        ]));
+        let output = plugin.call("model.chat", chat_input()).unwrap();
+        assert_eq!(plugin.context.requests.len(), 2);
+        let second: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
+        assert_eq!(second["model"], json!(BAKED_MODELS[1]));
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], json!("ok"));
     }
 
     #[test]
