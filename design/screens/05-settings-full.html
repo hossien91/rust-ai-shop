@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>تنظیمات کامل — rust-ai-shop</title>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --blue:#2563EB; --blue-d:#1D4ED8; --blue-l:#60A5FA; --bg:#EEF4FB; --ink:#1E293B;
+    --muted:#64748B; --line:#D7E0EA; --card:#fff; --amber:#B26A00; --red:#B3261E;
+    --chip:#E3ECFB; --grad:linear-gradient(135deg,#1D4ED8 0%,#3B82F6 60%,#38BDF8 100%);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Vazirmatn',Tahoma,sans-serif;background:var(--bg);color:var(--ink);padding:26px 30px 44px}
+  h1{font-size:24px;font-weight:800;color:var(--blue-d);margin-bottom:4px}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:22px}
+  .wrap{display:flex;gap:22px;flex-wrap:wrap;align-items:flex-start}
+  .frame{width:392px}
+  .cap{font-size:13px;font-weight:800;color:var(--blue-d);margin-bottom:8px}
+  .cap small{display:block;font-weight:400;color:var(--muted);font-size:11px;margin-top:2px}
+  .phone{background:#fff;border:1px solid var(--line);border-radius:26px;box-shadow:0 6px 18px rgba(37,99,235,.12);overflow:hidden;display:flex;flex-direction:column;min-height:640px}
+  .hdr{background:var(--grad);color:#fff;padding:8px 10px;display:flex;align-items:center;gap:8px}
+  .icobtn{width:34px;height:34px;border-radius:10px;background:rgba(255,255,255,.16);border:none;color:#fff;font-size:16px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
+  .tabs{flex:1;display:flex;background:rgba(255,255,255,.14);border-radius:12px;padding:3px;gap:3px}
+  .tab{flex:1;text-align:center;font-size:12px;font-weight:700;padding:7px 4px;border-radius:9px;color:#EAF2FF}
+  .tab.on{background:#fff;color:var(--blue-d)}
+  .pad{display:flex;flex-direction:column;gap:10px;padding:14px;flex:1}
+  .back{display:flex;align-items:center;gap:6px;font-size:12px;font-weight:800;color:var(--blue-d);cursor:pointer}
+  .search{border:1.5px solid var(--line);border-radius:14px;padding:10px 12px;font-size:12px;color:var(--muted);background:#FBFDFF}
+  .sec{font-size:12px;font-weight:800;color:var(--blue-d);display:flex;justify-content:space-between;align-items:center}
+  .sec .more{font-size:10px;font-weight:700;color:var(--blue);cursor:pointer}
+  .stack{display:flex;flex-direction:column;gap:8px}
+  .setrow{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:12px;padding:10px;background:#fff;cursor:pointer}
+  .setrow .e{width:34px;height:34px;border-radius:10px;background:var(--chip);display:inline-flex;align-items:center;justify-content:center;font-size:16px;flex:none}
+  .setrow .grow{flex:1;min-width:0}
+  .setrow .t1{font-size:12px;font-weight:700}
+  .setrow .t2{font-size:10px;color:var(--muted)}
+  .setrow .c{color:var(--muted);font-size:14px}
+  .field{border:1.5px solid var(--line);border-radius:12px;padding:9px 11px;font-size:11.5px;background:#FBFDFF}
+  .field .fl{font-size:10px;color:var(--muted);margin-bottom:2px}
+  .field .fv{font-weight:700}
+  .kv{display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px dashed var(--line);font-size:11px}
+  .kv:last-child{border-bottom:none}
+  .kv .l{color:var(--muted)}
+  .kv .v{font-weight:700}
+  .seg{display:flex;gap:6px}
+  .seg button{flex:1;border:1.5px solid var(--line);background:#fff;color:var(--muted);border-radius:12px;padding:8px 4px;font-size:10.5px;font-weight:700;font-family:inherit;cursor:pointer}
+  .seg button.on{background:var(--blue);border-color:var(--blue);color:#fff}
+  .menu{border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 8px 20px rgba(30,41,59,.12);padding:4px;font-size:10.5px}
+  .mi{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:7px;cursor:pointer;font-size:10.5px}
+  .mi:hover{background:var(--chip)}
+  .mi .e{width:22px;text-align:center}
+  .mi small{margin-inline-start:auto;color:var(--muted);font-size:9px}
+  .mi.on{background:var(--chip);font-weight:700;color:var(--blue-d)}
+  .btnp{width:100%;background:var(--grad);color:#fff;border:none;border-radius:12px;padding:11px;font-size:12px;font-weight:800;font-family:inherit;cursor:pointer}
+  .btno{width:100%;background:#fff;border:1.5px solid var(--blue);color:var(--blue-d);border-radius:12px;padding:10px;font-size:12px;font-weight:800;font-family:inherit;cursor:pointer}
+  .badge{background:#E3F5E9;color:#15803D;border-radius:999px;padding:2px 8px;font-size:10px;font-weight:700}
+  .badge-off{background:var(--chip);color:var(--blue-d)}
+  .note{background:#FFF6E8;border:1px solid #F0D9AE;color:var(--amber);font-size:10.5px;border-radius:12px;padding:8px 10px;line-height:1.9}
+  .preview{border:1px dashed var(--line);border-radius:12px;padding:10px 12px;background:#F6F9FF;font-size:12.5px;line-height:1.9}
+  .legend{margin-top:24px;font-size:12px;color:var(--muted);display:flex;gap:16px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+
+<h1>تنظیمات کامل — rust-ai-shop</h1>
+<div class="sub">از دکمهٔ «تنظیمات» کشوی همبرگر باز می‌شود: خانهٔ تنظیمات + پنج زیرصفحه (§۴ الف تا هـ) — کلیدها فقط در Android Keystore</div>
+
+<div class="wrap">
+
+  <!-- A: settings home -->
+  <div class="frame">
+    <div class="cap">A — خانهٔ تنظیمات<small>جستجو + پنج دستهٔ تنظیمات کامل</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        <div class="search">🔍 جستجو در تنظیمات…</div>
+        <div class="stack">
+          <div class="setrow"><span class="e">🛒</span><div class="grow"><div class="t1">فروشگاه</div><div class="t2">آدرس ووکامرس · پروفایل چندفروشگاهی</div></div><span class="c">‹</span></div>
+          <div class="setrow"><span class="e">🤖</span><div class="grow"><div class="t1">Provider مدل</div><div class="t2">۲ provider · qwen4-35b فعال</div></div><span class="c">‹</span></div>
+          <div class="setrow"><span class="e">🧠</span><div class="grow"><div class="t1">رفتار ایجنت</div><div class="t2">دسترسی کامل · سیاست تأیید روشن</div></div><span class="c">‹</span></div>
+          <div class="setrow"><span class="e">🗄️</span><div class="grow"><div class="t1">داده و حریم خصوصی</div><div class="t2">SQLite · audit · پشتیبان خاموش</div></div><span class="c">‹</span></div>
+          <div class="setrow"><span class="e">🎨</span><div class="grow"><div class="t1">ظاهر</div><div class="t2">روشن · متن متوسط · وزیرمتن</div></div><span class="c">‹</span></div>
+        </div>
+        <div class="kv"><span class="l">نسخهٔ هارنس</span><span class="v">۰.۱ · پوسته اندروید</span></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- B: store settings -->
+  <div class="frame">
+    <div class="cap">B — فروشگاه (§۴ الف)<small>اتصال ووکامرس + تست اتصال؛ کلیدها فقط Keystore</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab">چت</div><div class="tab on">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        <div class="back">› تنظیمات</div>
+        <div class="field"><div class="fl">آدرس سایت (فقط HTTPS)</div><div class="fv" dir="ltr" style="text-align:right">https://mizanshop.ir</div></div>
+        <div class="field"><div class="fl">Consumer Key</div><div class="fv">•••••••• <span style="color:var(--muted);font-weight:400">(فقط Android Keystore)</span></div></div>
+        <div class="field"><div class="fl">Consumer Secret</div><div class="fv">•••••••• <span style="color:var(--muted);font-weight:400">(فقط Android Keystore)</span></div></div>
+        <div>
+          <div class="kv"><span class="l">نسخهٔ API</span><span class="v">wc/v3</span></div>
+          <div class="kv"><span class="l">Timeout / تلاش مجدد</span><span class="v">۳۰ ثانیه · ۳ بار</span></div>
+          <div class="kv"><span class="l">پروفایل فروشگاه</span><span class="v">میزان (پروفایل ۱ از ۲) ▾</span></div>
+        </div>
+        <button class="btnp">تست اتصال</button>
+        <button class="btno">ذخیره</button>
+        <div class="note">🔐 ترافیک HTTP مسدود است (فقط HTTPS). هر پروفایل فروشگاه secret جدا دارد که فقط در Keystore می‌ماند.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- C: provider settings -->
+  <div class="frame">
+    <div class="cap">C — Provider مدل (§۴ ب)<small>مدل پیش‌فرض per-session و پارامترهای Turn؛ لیست در تنظیمات سریع</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        <div class="back">› تنظیمات</div>
+        <div class="sec">مدل پیش‌فرض این نشست<span class="more">از /v1/models</span></div>
+        <div class="menu">
+          <div class="mi on"><span class="e">🤖</span> qwen4-35b-a3b <small>فعلی</small></div>
+          <div class="mi"><span class="e">🤖</span> gpt-4o-mini</div>
+          <div class="mi"><span class="e">🤖</span> claude-sonnet</div>
+        </div>
+        <div class="sec">پارامترهای Turn</div>
+        <div>
+          <div class="kv"><span class="l">دما (temperature)</span><span class="v">۰.۷</span></div>
+          <div class="kv"><span class="l">حد توکن پاسخ</span><span class="v">۴٬۰۹۶</span></div>
+        </div>
+        <div class="note">لیست Providerها و افزودن Provider جدید در «تنظیمات سریع» کشوی همبرگر است؛ اینجا فقط پیش‌فرض نشست و پارامترها تنظیم می‌شود.</div>
+        <button class="btnp">ذخیره</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- D: agent behavior -->
+  <div class="frame">
+    <div class="cap">D — رفتار ایجنت (§۴ ج)<small>سطح دسترسی + سیاست تأیید + حافظهٔ نشست</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        <div class="back">› تنظیمات</div>
+        <div class="sec">حالت دسترسی</div>
+        <div class="seg">
+          <button class="on">🔓 کامل</button>
+          <button>👁️ فقط‌خواندنی</button>
+          <button>❓ بپرس</button>
+        </div>
+        <div class="sec">سیاست تأیید</div>
+        <div>
+          <div class="kv"><span class="l">High / Critical</span><span class="v">همیشه تأیید</span></div>
+          <div class="kv"><span class="l">Low — auto-approve</span><span class="v"><span class="badge">روشن</span></span></div>
+        </div>
+        <div class="note">تأیید با هش آرگومان انجام می‌شود (<span dir="ltr">POST /call</span>)؛ اگر آرگومان بین نمایش و اجرا عوض شود، اجرا متوقف می‌شود.</div>
+        <button class="btno">پاک‌کردن حافظهٔ نشست</button>
+        <button class="btnp">ذخیره تنظیمات دسترسی</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- E: data & privacy -->
+  <div class="frame">
+    <div class="cap">E — داده و حریم خصوصی (§۴ د)<small>SQLite + retain لاگ/audit؛ پشتیبان خاموش</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        <div class="back">› تنظیمات</div>
+        <div>
+          <div class="kv"><span class="l">ذخیره‌سازی</span><span class="v">SQLite · storage-sqlite</span></div>
+          <div class="kv"><span class="l">نگه‌داری لاگ‌ها</span><span class="v">۷ روز</span></div>
+          <div class="kv"><span class="l">خروجی audit</span><span class="v">Room / JSONL</span></div>
+          <div class="kv"><span class="l">پشتیبان‌گیری ابری</span><span class="v"><span class="badge badge-off">خاموش</span></span></div>
+        </div>
+        <button class="btno">خروجی audit (JSON/CSV)</button>
+        <button class="btno">پاک‌کردن لاگ‌های قدیمی</button>
+        <div class="note">پشتیبان ابری طبق طراحی خاموش است؛ داده فقط روی دستگاه می‌ماند.</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- F: appearance -->
+  <div class="frame">
+    <div class="cap">F — ظاهر (§۴ هـ)<small>تم + اندازهٔ متن؛ وزیرمتن و RTL ثابت</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        <div class="back">› تنظیمات</div>
+        <div class="sec">تم</div>
+        <div class="seg">
+          <button class="on">روشن</button>
+          <button>تیره</button>
+          <button>سیستم</button>
+        </div>
+        <div class="sec">اندازهٔ متن</div>
+        <div class="seg">
+          <button>کوچک</button>
+          <button class="on">متوسط</button>
+          <button>بزرگ</button>
+        </div>
+        <div class="preview">پیش‌نمایش: سفارش #1044 — ۶۸۰٬۰۰۰ تومان — در حال رسیدگی</div>
+        <div>
+          <div class="kv"><span class="l">فونت</span><span class="v">وزیرمتن <span class="badge">ثابت</span></span></div>
+          <div class="kv"><span class="l">جهت رابط</span><span class="v">راست‌به‌چپ <span class="badge">ثابت</span></span></div>
+        </div>
+        <button class="btnp">ذخیره ظاهر</button>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<div class="legend">
+  <span> آبی = انتخاب فعال</span>
+  <span>کلیدها ← فقط Android Keystore</span>
+  <span>داده ← SQLite روی دستگاه؛ پشتیبان خاموش</span>
+</div>
+
+</body>
+</html>

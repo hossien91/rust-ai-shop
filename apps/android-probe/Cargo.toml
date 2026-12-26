@@ -19,6 +19,8 @@ ureq = "3.6.0"
 # NativeActivity base class: a pure-Rust app with no Java/Kotlin code.
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
+# JNI: used only to show a Toast with the probe verdict on screen.
+jni = "0.22"
 
 [package.metadata.android]
 package = "ai.rustaishop.probe"

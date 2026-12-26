@@ -1,0 +1,9 @@
+{
+  "plugins": {
+    "model-openai": {
+      "version": "0.1.0",
+      "manifest_hash": "e18aae077f43f65042b98b5f359db46e400dd721314d935bf469fb2ba8c3a21a",
+      "enabled": false
+    }
+  }
+}

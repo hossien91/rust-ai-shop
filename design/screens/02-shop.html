@@ -1,0 +1,263 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>تب فروشگاه — rust-ai-shop</title>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --blue:#2563EB; --blue-d:#1D4ED8; --blue-l:#60A5FA; --bg:#EEF4FB; --ink:#1E293B;
+    --muted:#64748B; --line:#D7E0EA; --card:#fff; --amber:#B26A00; --red:#B3261E;
+    --chip:#E3ECFB; --grad:linear-gradient(135deg,#1D4ED8 0%,#3B82F6 60%,#38BDF8 100%);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Vazirmatn',Tahoma,sans-serif;background:var(--bg);color:var(--ink);padding:26px 30px 44px}
+  h1{font-size:24px;font-weight:800;color:var(--blue-d);margin-bottom:4px}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:22px}
+  .wrap{display:flex;gap:22px;flex-wrap:wrap;align-items:flex-start}
+  .frame{width:392px}
+  .cap{font-size:13px;font-weight:800;color:var(--blue-d);margin-bottom:8px}
+  .cap small{display:block;font-weight:400;color:var(--muted);font-size:11px;margin-top:2px}
+  .phone{background:#fff;border:1px solid var(--line);border-radius:26px;box-shadow:0 6px 18px rgba(37,99,235,.12);overflow:hidden;display:flex;flex-direction:column;min-height:640px}
+  .hdr{background:var(--grad);color:#fff;padding:8px 10px;display:flex;align-items:center;gap:8px}
+  .icobtn{width:34px;height:34px;border-radius:10px;background:rgba(255,255,255,.16);border:none;color:#fff;font-size:16px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
+  .tabs{flex:1;display:flex;background:rgba(255,255,255,.14);border-radius:12px;padding:3px;gap:3px}
+  .tab{flex:1;text-align:center;font-size:12px;font-weight:700;padding:7px 4px;border-radius:9px;color:#EAF2FF}
+  .tab.on{background:#fff;color:var(--blue-d)}
+  .pad{display:flex;flex-direction:column;gap:10px;padding:14px;flex:1}
+  .stack{display:flex;flex-direction:column;gap:8px}
+  .sec{font-size:12px;font-weight:800;color:var(--blue-d);display:flex;justify-content:space-between;align-items:center}
+  .sec .more{font-size:10px;font-weight:700;color:var(--blue);cursor:pointer}
+  .refreshwrap{padding:2px 12px 12px;background:#fff}.uprefresh{width:100%;background:#22C55E;color:#fff;border:none;border-radius:12px;padding:6px;font-size:11px;font-weight:800;font-family:inherit;cursor:pointer;line-height:1.4}
+  .kgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .kpi{border:1px solid var(--line);border-radius:14px;padding:10px;background:#F6F9FF}
+  .kpi .l{font-size:10.5px;color:var(--muted)}
+  .kpi .n{font-size:17px;font-weight:800;color:var(--blue-d);margin:2px 0}
+  .kpi .d{font-size:10px}
+  .up{color:#15803D}
+  .item{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:12px;padding:8px 10px;background:#fff}
+  .thumb{width:36px;height:36px;border-radius:10px;background:var(--chip);display:inline-flex;align-items:center;justify-content:center;font-size:16px;flex:none}
+  .item .grow{flex:1;min-width:0}
+  .item .t1{font-size:12px;font-weight:700}
+  .item .t2{font-size:10px;color:var(--muted)}
+  .amount{font-weight:800;color:var(--blue-d);font-size:11.5px;white-space:nowrap}
+  .st{font-size:9.5px;border-radius:999px;padding:2px 8px;font-weight:700;white-space:nowrap}
+  .st-pend{background:#FFF3D6;color:var(--amber)}
+  .st-prog{background:var(--chip);color:var(--blue-d)}
+  .st-done{background:#E3F5E9;color:#15803D}
+  .st-cancel{background:#FDECEA;color:var(--red)}
+  .filters{display:flex;gap:6px;flex-wrap:wrap}
+  .fchip{border:1px solid var(--line);background:#fff;color:var(--muted);border-radius:999px;padding:5px 12px;font-size:10.5px;font-weight:700;font-family:inherit;cursor:pointer}
+  .fchip.on{background:var(--blue);border-color:var(--blue);color:#fff}
+  .search{border:1.5px solid var(--line);border-radius:14px;padding:10px 12px;font-size:12px;color:var(--muted);background:#FBFDFF}
+  .kv{display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px dashed var(--line);font-size:11px}
+  .kv:last-child{border-bottom:none}
+  .kv .l{color:var(--muted)}
+  .kv .v{font-weight:700}
+  .dotok{width:9px;height:9px;border-radius:50%;background:#22C55E;display:inline-block}
+  .btnp{width:100%;background:var(--grad);color:#fff;border:none;border-radius:12px;padding:11px;font-size:12px;font-weight:800;font-family:inherit;cursor:pointer}
+  .btno{width:100%;background:#fff;border:1.5px solid var(--blue);color:var(--blue-d);border-radius:12px;padding:10px;font-size:12px;font-weight:800;font-family:inherit;cursor:pointer}
+  .note{background:#FFF6E8;border:1px solid #F0D9AE;color:var(--amber);font-size:10.5px;border-radius:12px;padding:8px 10px;line-height:1.9}
+  .bar{height:6px;border-radius:999px;background:var(--chip);overflow:hidden;margin-top:5px}
+  .bar i{display:block;height:100%}
+  /* نوار منوی فروشگاه — پایینِ داخل گوشی، دکمه‌ها جدا جدا و گرد */
+  .shopbar{display:flex;gap:6px;padding:10px 12px 4px;border-top:1px solid var(--line);background:#fff;margin-top:auto}
+  .shopbar button{flex:1;border:1.5px solid var(--line);background:#F6F9FF;color:var(--muted);border-radius:12px;padding:7px 2px;font-size:10px;font-weight:700;font-family:inherit;cursor:pointer;display:flex;flex-direction:column;align-items:center;gap:2px}
+  .shopbar button.on{background:var(--blue);border-color:var(--blue);color:#fff}
+  .legend{margin-top:24px;font-size:12px;color:var(--muted);display:flex;gap:16px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+
+<h1>تب فروشگاه — rust-ai-shop (پلاگین store-woo)</h1>
+<div class="sub">فروشگاه یکی از پلاگین‌های هارنس است: نوار پنج‌تایی **پایینِ داخل صفحه گوشی** (داشبورد/محصولات/سفارشات/موجودی/تنظیمات) + KPI و سفارش/محصول/مشتری از ووکامرس — هر عملیات نوشتاری از گیت تأیید هارنس عبور می‌کند</div>
+
+<div class="wrap">
+
+  <!-- A: dashboard -->
+  <div class="frame">
+    <div class="cap">A — داشبورد<small>شاخص‌های امروز + آخرین سفارش‌ها</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab">چت</div><div class="tab on">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        
+        <div class="kgrid">
+          <div class="kpi"><div class="l">فروش امروز</div><div class="n">۱۲٬۴۳۰٬۰۰۰ <span style="font-size:10px;font-weight:400;color:var(--muted)">تومان</span></div><div class="d up">▲ ۸٪ نسبت به دیروز</div></div>
+          <div class="kpi"><div class="l">سفارش‌های امروز</div><div class="n">۳</div><div class="d" style="color:var(--muted)">۱ در انتظار · ۲ در حال رسیدگی</div></div>
+          <div class="kpi"><div class="l">محصولات فعال</div><div class="n">۱۴۸</div><div class="d up">▲ ۶ محصول این هفته</div></div>
+          <div class="kpi"><div class="l">مشتریان</div><div class="n">۹۲۶</div><div class="d up">▲ ۱۲ مشتری جدید</div></div>
+        </div>
+        <div class="sec">آخرین سفارش‌ها<span class="more">مشاهده همه</span></div>
+        <div class="stack">
+          <div class="item"><span class="thumb">🛒</span><div class="grow"><div class="t1">سفارش #1044</div><div class="t2">سارا محمدی · امروز ۱۰:۲۴</div></div><span class="amount">۶۸۰٬۰۰۰ تومان</span><span class="st st-prog">در حال رسیدگی</span></div>
+          <div class="item"><span class="thumb">🛒</span><div class="grow"><div class="t1">سفارش #1042</div><div class="t2">علی رضایی · امروز ۰۹:۴۱</div></div><span class="amount">۴۵۰٬۰۰۰ تومان</span><span class="st st-prog">در حال رسیدگی</span></div>
+          <div class="item"><span class="thumb">🛒</span><div class="grow"><div class="t1">سفارش #1043</div><div class="t2">مهدی کریمی · امروز ۰۸:۱۵</div></div><span class="amount">۱۲۰٬۰۰۰ تومان</span><span class="st st-done">تکمیل‌شده</span></div>
+        </div>
+      </div>
+      <div class="shopbar">
+        <button class="on"><span>📊</span>داشبورد</button>
+        <button><span>📦</span>محصولات</button>
+        <button><span>🧾</span>سفارشات</button>
+        <button><span>🗂️</span>موجودی</button>
+        <button><span>⚙️</span>تنظیمات</button>
+      </div>
+        <div class="refreshwrap"><button class="uprefresh" onclick="window.location.reload()">🔄 بروز‌رسانی</button></div>
+    </div>
+  </div>
+
+  <!-- B: orders -->
+  <div class="frame">
+    <div class="cap">B — سفارشات<small>فیلتر وضعیت · از store.orders.list</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab">چت</div><div class="tab on">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        
+        <div class="search">🔍 جستجوی سفارش…</div>
+        <div class="sec">سفارش‌ها<span class="more">۵ سفارش</span></div>
+        <div class="filters">
+          <button class="fchip on">همه</button>
+          <button class="fchip">در انتظار</button>
+          <button class="fchip">در حال رسیدگی</button>
+          <button class="fchip">تکمیل‌شده</button>
+          <button class="fchip">لغوشده</button>
+        </div>
+        <div class="stack">
+          <div class="item"><span class="thumb">🟧</span><div class="grow"><div class="t1">#1045 — نرگس احمدی</div><div class="t2">۲ قلم · امروز ۱۱:۰۲</div></div><span class="amount">۲۹۵٬۰۰۰ تومان</span><span class="st st-pend">در انتظار</span></div>
+          <div class="item"><span class="thumb">🛒</span><div class="grow"><div class="t1">#1044 — سارا محمدی</div><div class="t2">۱ قلم · امروز ۱۰:۲۴</div></div><span class="amount">۶۸۰٬۰۰۰ تومان</span><span class="st st-prog">در حال رسیدگی</span></div>
+          <div class="item"><span class="thumb">🛒</span><div class="grow"><div class="t1">#1042 — علی رضایی</div><div class="t2">۳ قلم · امروز ۰۹:۴۱</div></div><span class="amount">۴۵۰٬۰۰۰ تومان</span><span class="st st-prog">در حال رسیدگی</span></div>
+          <div class="item"><span class="thumb">✅</span><div class="grow"><div class="t1">#1043 — مهدی کریمی</div><div class="t2">۱ قلم · امروز ۰۸:۱۵</div></div><span class="amount">۱۲۰٬۰۰۰ تومان</span><span class="st st-done">تکمیل‌شده</span></div>
+          <div class="item"><span class="thumb">✕</span><div class="grow"><div class="t1">#1039 — رضا صادقی</div><div class="t2">دیروز ۱۹:۳۷</div></div><span class="amount">۸۹۰٬۰۰۰ تومان</span><span class="st st-cancel">لغوشده</span></div>
+        </div>
+        <div class="note">تغییر وضعیت سفارش عملیات نوشتاری است؛ قبل از اجرا، کارت تأیید هارنس نمایش داده می‌شود.</div>
+      </div>
+      <div class="shopbar">
+        <button><span>📊</span>داشبورد</button>
+        <button><span>📦</span>محصولات</button>
+        <button class="on"><span>🧾</span>سفارشات</button>
+        <button><span>🗂️</span>موجودی</button>
+        <button><span>⚙️</span>تنظیمات</button>
+      </div>
+        <div class="refreshwrap"><button class="uprefresh" onclick="window.location.reload()">🔄 بروز‌رسانی</button></div>
+    </div>
+  </div>
+
+  <!-- C: products -->
+  <div class="frame">
+    <div class="cap">C — محصولات<small>جستجو + موجودی · از store.products.list</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab">چت</div><div class="tab on">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        
+        <div class="search">🔍 جستجوی محصول…</div>
+        <div class="stack">
+          <div class="item"><span class="thumb">☕</span><div class="grow"><div class="t1">قهوهٔ عربیکا ۲۵۰ گرم</div><div class="t2">موجودی: ۳۲ عدد</div></div><span class="amount">۳۸۵٬۰۰۰ تومان</span></div>
+          <div class="item"><span class="thumb">🍵</span><div class="grow"><div class="t1">چای سبز ارگانیک</div><div class="t2" style="color:var(--amber);font-weight:700">موجودی کم: ۴ عدد</div></div><span class="amount">۲۱۰٬۰۰۰ تومان</span></div>
+          <div class="item"><span class="thumb">🍯</span><div class="grow"><div class="t1">عسل طبیعی ۵۰۰ گرم</div><div class="t2">موجودی: ۵۸ عدد</div></div><span class="amount">۴۲۰٬۰۰۰ تومان</span></div>
+          <div class="item"><span class="thumb">🌰</span><div class="grow"><div class="t1">مغز پسته اکبری ۵۰۰ گرم</div><div class="t2">ناموجود</div></div><span class="amount">۹۶۰٬۰۰۰ تومان</span><span class="st st-cancel">ناموجود</span></div>
+        </div>
+        <button class="btnp">＋ محصول جدید</button>
+        <button class="btno">ویرایش گروهی قیمت‌ها</button>
+      </div>
+      <div class="shopbar">
+        <button><span>📊</span>داشبورد</button>
+        <button class="on"><span>📦</span>محصولات</button>
+        <button><span>🧾</span>سفارشات</button>
+        <button><span>🗂️</span>موجودی</button>
+        <button><span>⚙️</span>تنظیمات</button>
+      </div>
+        <div class="refreshwrap"><button class="uprefresh" onclick="window.location.reload()">🔄 بروز‌رسانی</button></div>
+    </div>
+  </div>
+
+  <!-- D: inventory -->
+  <div class="frame">
+    <div class="cap">D — موجودی<small>سطح موجودی و هشدار کمبود · store.inventory</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab">چت</div><div class="tab on">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        
+        <div class="search">🔍 جستجوی کالا…</div>
+        <div class="sec">هشدارهای موجودی<span class="more">۲ مورد</span></div>
+        <div class="stack">
+          <div class="item"><span class="thumb">🍵</span><div class="grow"><div class="t1">چای سبز ارگانیک</div><div class="t2" style="color:var(--amber);font-weight:700">موجودی کم: ۴ عدد</div><div class="bar"><i style="width:15%;background:var(--amber)"></i></div></div><span class="amount">۲۱۰٬۰۰۰ تومان</span></div>
+          <div class="item"><span class="thumb">🌰</span><div class="grow"><div class="t1">مغز پسته اکبری ۵۰۰ گرم</div><div class="t2" style="color:var(--red);font-weight:700">ناموجود</div><div class="bar"><i style="width:0%"></i></div></div><span class="amount">۹۶۰٬۰۰۰ تومان</span></div>
+          <div class="item"><span class="thumb">☕</span><div class="grow"><div class="t1">قهوهٔ عربیکا ۲۵۰ گرم</div><div class="t2">موجودی: ۳۲ عدد</div><div class="bar"><i style="width:64%;background:var(--grad)"></i></div></div><span class="amount">۳۸۵٬۰۰۰ تومان</span></div>
+          <div class="item"><span class="thumb">🍯</span><div class="grow"><div class="t1">عسل طبیعی ۵۰۰ گرم</div><div class="t2">موجودی: ۵۸ عدد</div><div class="bar"><i style="width:85%;background:var(--grad)"></i></div></div><span class="amount">۴۲۰٬۰۰۰ تومان</span></div>
+        </div>
+        <button class="btnp">＋ ثبت ورود کالا</button>
+        <div class="note">تغییر موجودی عملیات نوشتاری است و بعد از تأیید شما در ووکامرس ثبت می‌شود.</div>
+      </div>
+      <div class="shopbar">
+        <button><span>📊</span>داشبورد</button>
+        <button><span>📦</span>محصولات</button>
+        <button><span>🧾</span>سفارشات</button>
+        <button class="on"><span>🗂️</span>موجودی</button>
+        <button><span>⚙️</span>تنظیمات</button>
+      </div>
+        <div class="refreshwrap"><button class="uprefresh" onclick="window.location.reload()">🔄 بروز‌رسانی</button></div>
+    </div>
+  </div>
+
+  <!-- E: settings -->
+  <div class="frame">
+    <div class="cap">E — تنظیمات فروشگاه<small>اتصال store-woo و پروفایل فروشگاه</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab">چت</div><div class="tab on">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="pad">
+        
+        <div class="sec">اتصال ووکامرس</div>
+        <div>
+          <div class="kv"><span class="l">وضعیت</span><span class="v"><span class="dotok"></span> متصل</span></div>
+          <div class="kv"><span class="l">آدرس سایت</span><span class="v" dir="ltr">mizanshop.ir</span></div>
+          <div class="kv"><span class="l">کلید مصرف‌کننده</span><span class="v">••••••••</span></div>
+          <div class="kv"><span class="l">آخرین همگام‌سازی</span><span class="v">امروز ۰۹:۱۲</span></div>
+          <div class="kv"><span class="l">پروفایل فروشگاه</span><span class="v">فروشگاه میزان ▾</span></div>
+        </div>
+        <button class="btnp">🔄 همگام‌سازی حالا</button>
+        <button class="btno">تغییر اتصال</button>
+        <button class="btno">وضعیت و همگام‌سازی پلاگین‌ها</button>
+        <div class="note">🔐 Consumer Key/Secret فقط داخل Android Keystore ذخیره می‌شود (trait <span dir="ltr">Secrets</span>)؛ هیچ‌وقت در فایل یا داخل APK قرار نمی‌گیرد.</div>
+      </div>
+      <div class="shopbar">
+        <button><span>📊</span>داشبورد</button>
+        <button><span>📦</span>محصولات</button>
+        <button><span>🧾</span>سفارشات</button>
+        <button><span>🗂️</span>موجودی</button>
+        <button class="on"><span>⚙️</span>تنظیمات</button>
+      </div>
+        <div class="refreshwrap"><button class="uprefresh" onclick="window.location.reload()">🔄 بروز‌رسانی</button></div>
+    </div>
+  </div>
+
+</div>
+
+<div class="legend">
+  <span> آبی = برند/عملیات اصلی</span>
+  <span>🟧 کهربایی = در انتظار / موجودی کم</span>
+  <span>عملیات نوشتاری ← کارت تأیید هارنس</span>
+  <span>کلیدها ← فقط Android Keystore</span>
+</div>
+
+</body>
+</html>

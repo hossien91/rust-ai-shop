@@ -1,0 +1,20 @@
+[package]
+name = "mcp-server"
+description = "WASM MCP server plugin for rust-ai-shop - connects external MCP clients"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+kernel = { workspace = true }
+plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm"] }
+mcp-core = { path = "../crates/mcp-core" }
+
+[target.'cfg(target_family = "wasm")'.dependencies]
+extism-pdk = "1.4.1"
+
+[dev-dependencies]
+toml = { workspace = true }

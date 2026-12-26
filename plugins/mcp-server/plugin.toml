@@ -1,0 +1,13 @@
+# MCP server: enables external MCP clients (like Claude) to connect to this project
+# via the WASM plugin. The plugin registers itself as an MCP server provider
+# and exposes its tools to the host.
+id = "mcp-server"
+name = "MCP server"
+version = "0.1.0"
+capabilities = ["log", "kv"]
+
+[provides]
+mcp-server = "1.0.0"
+
+[requires]
+storage = "^1"

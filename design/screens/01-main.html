@@ -1,0 +1,397 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>صفحهٔ اصلی — rust-ai-shop</title>
+<link href="https://fonts.googleapis.com/css2?family=Vazirmatn:wght@400;500;700;800&display=swap" rel="stylesheet">
+<style>
+  :root{
+    --blue:#2563EB; --blue-d:#1D4ED8; --blue-l:#60A5FA; --bg:#EEF4FB; --ink:#1E293B;
+    --muted:#64748B; --line:#D7E0EA; --card:#fff; --amber:#B26A00; --red:#B3261E;
+    --chip:#E3ECFB; --grad:linear-gradient(135deg,#1D4ED8 0%,#3B82F6 60%,#38BDF8 100%);
+  }
+  *{box-sizing:border-box;margin:0;padding:0}
+  body{font-family:'Vazirmatn',Tahoma,sans-serif;background:var(--bg);color:var(--ink);padding:26px 30px 44px}
+  h1{font-size:24px;font-weight:800;color:var(--blue-d);margin-bottom:4px}
+  .sub{color:var(--muted);font-size:13px;margin-bottom:22px}
+  .wrap{display:flex;gap:22px;flex-wrap:wrap;align-items:flex-start}
+  .frame{width:392px}
+  .cap{font-size:13px;font-weight:800;color:var(--blue-d);margin-bottom:8px}
+  .cap small{display:block;font-weight:400;color:var(--muted);font-size:11px;margin-top:2px}
+  .phone{background:#fff;border:1px solid var(--line);border-radius:26px;box-shadow:0 6px 18px rgba(37,99,235,.12);overflow:hidden;display:flex;flex-direction:column;min-height:640px}
+
+  /* header */
+  .hdr{background:var(--grad);color:#fff;padding:8px 10px;display:flex;align-items:center;gap:8px}
+  .icobtn{width:34px;height:34px;border-radius:10px;background:rgba(255,255,255,.16);border:none;color:#fff;font-size:16px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer;flex:none}
+  .tabs{flex:1;display:flex;background:rgba(255,255,255,.14);border-radius:12px;padding:3px;gap:3px}
+  .tab{flex:1;text-align:center;font-size:12px;font-weight:700;padding:7px 4px;border-radius:9px;color:#EAF2FF}
+  .tab.on{background:#fff;color:var(--blue-d)}
+
+  /* conversation */
+  .conv{padding:14px;display:flex;flex-direction:column;gap:10px;flex:1}
+  .bubble{border-radius:14px;padding:10px 12px;font-size:12.5px;line-height:1.9;max-width:88%}
+  .b-user{background:var(--blue);color:#fff;align-self:flex-start;border-start-start-radius:4px}
+  .b-agent{background:var(--chip);align-self:flex-end;border-start-end-radius:4px}
+  .stepchip{align-self:flex-end;background:#fff;border:1px solid var(--line);border-radius:999px;padding:4px 12px;font-size:11px;color:var(--muted)}
+  .stepchip b{color:var(--blue-d)}
+  .approve{align-self:flex-end;width:100%;background:#FFF6E8;border:1.5px solid var(--amber);border-radius:14px;padding:10px 12px;font-size:12px}
+  .approve .h{font-weight:800;color:var(--amber);margin-bottom:4px}
+  .approve .row{display:flex;gap:8px;margin-top:8px}
+  .btn{border-radius:999px;padding:5px 16px;font-size:12px;font-weight:700;border:none;font-family:inherit}
+  .btn-ok{background:var(--blue);color:#fff}
+  .btn-no{background:#fff;border:1px solid var(--line);color:var(--ink)}
+
+  /* composer */
+  .comp{border-top:1px solid var(--line);padding:10px 12px 12px;background:#fff;display:flex;flex-direction:column;gap:8px}
+  .ta{border:1.5px solid var(--line);border-radius:14px;padding:10px 12px;font-size:12.5px;color:var(--muted);background:#FBFDFF}
+  .row2{display:flex;gap:6px;align-items:center}
+  .send{width:38px;height:38px;border-radius:12px;background:var(--grad);color:#fff;border:none;font-size:16px;display:inline-flex;align-items:center;justify-content:center;flex:none}
+  .row2{display:flex;gap:8px;align-items:center;position:relative}
+  .ghost{position:relative;flex:none;width:36px;height:32px;border:1.5px solid var(--line);background:#fff;border-radius:10px;padding:0;font-size:12px;color:var(--ink);display:inline-flex;align-items:center;justify-content:center;font-family:inherit;cursor:pointer}
+  .ghost-model{flex:1;width:auto;font-size:10.5px;font-weight:700;padding:0 8px;white-space:nowrap}
+  .popover-adj{position:absolute;bottom:42px;width:200px;border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 8px 20px rgba(30,41,59,.12);padding:6px;z-index:10;font-size:10.5px}
+  .row3{display:flex;gap:6px;position:relative}
+  .pop-up{position:absolute;bottom:calc(100% + 6px);border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 8px 20px rgba(30,41,59,.12);padding:6px 8px;z-index:12;font-size:10px;width:190px}
+  .stat{flex:1;border:1px solid var(--line);background:#F6F9FF;border-radius:10px;padding:6px 9px;font-size:10.5px;display:flex;align-items:center;gap:6px;cursor:pointer}
+  .stat b{color:var(--blue-d);font-size:11px}
+  .stat .c{margin-inline-start:auto;color:var(--muted)}
+
+  /* popovers / menus */
+  .pop{border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 8px 20px rgba(30,41,59,.12);padding:6px 8px;font-size:10px}
+  .pop .t{font-weight:800;color:var(--blue-d);font-size:10.5px;margin-bottom:4px;display:flex;justify-content:space-between}
+  .kv{display:flex;justify-content:space-between;padding:2px 0;border-bottom:1px dashed var(--line)}
+  .kv:last-child{border-bottom:none}
+  .kv .l{color:var(--muted)}
+  .kv .v{font-weight:700}
+  .bar{height:6px;border-radius:999px;background:var(--chip);overflow:hidden;margin:6px 0 2px}
+  .bar i{display:block;height:100%;background:var(--grad)}
+  .menu{border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 8px 20px rgba(30,41,59,.12);padding:4px;font-size:10.5px}
+  .mi{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:7px;cursor:pointer;font-size:10.5px}
+  .mi:hover{background:var(--chip)}
+  .mi .e{width:22px;text-align:center}
+  .mi small{margin-inline-start:auto;color:var(--muted);font-size:9px}
+  .mi.on{background:var(--chip);font-weight:700;color:var(--blue-d)}
+  .sep{height:1px;background:var(--line);margin:5px 4px}
+  .drawer{position:relative;flex:1;background:rgba(30,41,59,.35);min-height:430px}
+  .drawer .panel{position:absolute;inset-inline-start:0;top:0;bottom:0;width:80%;background:#fff;border-inline-end:1px solid var(--line);box-shadow:8px 0 24px rgba(30,41,59,.18);display:flex;flex-direction:column}
+  .drawer .panel.left{inset-inline-start:auto;inset-inline-end:0;border-inline-end:none;border-inline-start:1px solid var(--line);box-shadow:-8px 0 24px rgba(30,41,59,.18)}
+  .dhead{background:var(--grad);color:#fff;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;font-weight:800;font-size:14px}
+  .dhead .x{background:rgba(255,255,255,.16);border:none;color:#fff;width:28px;height:28px;border-radius:9px;font-size:14px;cursor:pointer}
+  .dlabel{padding:12px 16px 4px;font-size:11px;font-weight:800;color:var(--muted)}
+  .ditem{display:flex;align-items:center;gap:10px;padding:11px 16px;font-size:12.5px;font-weight:700;cursor:pointer}
+  .ditem:hover{background:var(--chip)}
+  .ditem .e{width:26px;height:26px;border-radius:8px;background:var(--chip);display:inline-flex;align-items:center;justify-content:center;font-size:13px;flex:none}
+  .ditem small{display:block;font-weight:400;color:var(--muted);font-size:10.5px;margin-top:1px}
+  .ditem .c{margin-inline-start:auto;color:var(--muted);font-size:11px}
+  .dbottom{margin-top:auto;padding:12px 14px;border-top:1px solid var(--line)}
+  .dbtn{width:100%;border:1.5px solid var(--blue);background:#F6F9FF;color:var(--blue-d);border-radius:12px;padding:10px;font-size:12.5px;font-weight:800;font-family:inherit;cursor:pointer;display:flex;align-items:center;justify-content:center;gap:6px}
+  
+  .proxybtn{width:calc(100% - 24px);margin:12px 12px 4px;background:var(--grad);color:#fff;border:none;border-radius:12px;padding:10px 12px;font-size:12px;font-weight:800;font-family:inherit;cursor:pointer;display:flex;align-items:center;gap:8px}
+  .proxybtn .proxy-state{font-size:10px;font-weight:500;opacity:.92}
+  .proxybtn .proxy-dot{margin-inline-start:auto;width:10px;height:10px;border-radius:50%;background:#fff;flex:none}
+  .proxybtn.connecting{animation:proxyPulse .7s ease-in-out infinite}
+  .proxybtn.connected{background:#16A34A}
+  .proxybtn.failed{background:var(--red)}
+  .proxy-ico{display:inline-block}
+  .proxy-ico.spin{animation:proxySpin .8s linear infinite}
+  @keyframes proxyPulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.72;transform:scale(.985)}}
+  @keyframes proxySpin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+  
+  /* دکمه کپی پیام */
+  .bubblewrap{position:relative}
+  .copybtn{position:absolute;top:6px;inset-inline-end:8px;border:none;background:rgba(255,255,255,.85);color:var(--blue-d);border-radius:8px;padding:3px 8px;font-size:10px;font-weight:700;font-family:inherit;cursor:pointer;box-shadow:0 1px 4px rgba(30,41,59,.15)}
+  .copybtn:active{background:var(--chip)}
+  .copybtn.ok{background:#16A34A;color:#fff}
+  
+  /* صفحات لاگ و MCP (داخل .pad) */
+  .pad{display:flex;flex-direction:column;gap:10px;padding:14px;flex:1}
+  .back{font-size:12px;font-weight:800;color:var(--blue-d);cursor:pointer}
+  .search{border:1.5px solid var(--line);border-radius:14px;padding:10px 12px;font-size:12px;color:var(--muted);background:#FBFDFF}
+  .sec{font-size:12px;font-weight:800;color:var(--blue-d);display:flex;justify-content:space-between;align-items:center}
+  .sec .more{font-size:10px;font-weight:700;color:var(--blue);cursor:pointer}
+  .stack{display:flex;flex-direction:column;gap:8px}
+  .item{display:flex;align-items:center;gap:10px;border:1px solid var(--line);border-radius:12px;padding:8px 10px;background:#fff}
+  .item .grow{flex:1;min-width:0}
+  .item .t1{font-size:12px;font-weight:700}
+  .item .t2{font-size:10px;color:var(--muted)}
+  .thumb{width:34px;height:34px;border-radius:10px;background:var(--chip);display:inline-flex;align-items:center;justify-content:center;font-size:15px;flex:none}
+  .st{font-size:9.5px;border-radius:999px;padding:2px 8px;font-weight:700;white-space:nowrap}
+  .st-ok{background:#E3F5E9;color:#15803D}
+  .st-off{background:var(--chip);color:var(--blue-d)}
+  .st-amber{background:#FFF3D6;color:var(--amber)}
+  .st-red{background:#FDECEA;color:var(--red)}
+  .btnp{width:100%;background:var(--grad);color:#fff;border:none;border-radius:12px;padding:11px;font-size:12px;font-weight:800;font-family:inherit;cursor:pointer}
+  .btno{width:100%;background:#fff;border:1.5px solid var(--blue);color:var(--blue-d);border-radius:12px;padding:10px;font-size:12px;font-weight:800;font-family:inherit;cursor:pointer}
+  .note{background:#FFF6E8;border:1px solid #F0D9AE;color:var(--amber);font-size:10.5px;border-radius:12px;padding:8px 10px;line-height:1.9}
+  .logline{display:flex;gap:8px;font-size:10.5px;padding:5px 6px;border-bottom:1px dashed var(--line);text-align:right}
+  .logline .lt{color:var(--muted);white-space:nowrap;font-weight:700}
+  .logline .lm{color:var(--ink)}
+  .legend{margin-top:24px;font-size:12px;color:var(--muted);display:flex;gap:16px;flex-wrap:wrap}
+</style>
+</head>
+<body>
+
+<h1>صفحهٔ اصلی — rust-ai-shop (هارنس‌محور)</h1>
+<div class="sub">هدر: همبرگر (راست) · ۳ تب (چت/فروشگاه/دستیار) · ۳ نقطه (چپ) — کمپوزر: متن، ردیف اکشن‌ها (ارسال/مدل/دسترسی/فایل)، ردیف وضعیت (توکن/کانتکس) · پاپ‌اورهای مدل/دسترسی/فایل کنار دکمه خودشان باز می‌شوند</div>
+
+<div class="wrap">
+
+  <!-- A: default -->
+  <div class="frame">
+    <div class="cap">A — حالت عادی (تب «چت» فعال)<small>همبرگر راست · تب‌ها وسط · ۳ نقطه چپ</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs">
+          <div class="tab on">چت</div>
+          <div class="tab">فروشگاه</div>
+          <div class="tab">دستیار</div>
+        </div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="conv">
+        <div class="bubblewrap"><div class="bubble b-user">سفارش‌های امروز رو نشون بده</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
+        <div class="stepchip">🔧 <b>store.orders.list</b> — اجرا شد ✓</div>
+        <div class="bubblewrap"><div class="bubble b-agent">امروز ۳ سفارش داری:<br>#1042 — ۴۵۰٬۰۰۰ تومان — در حال رسیدگی<br>#1043 — ۱۲۰٬۰۰۰ تومان — تکمیل‌شده<br>#1044 — ۶۸۰٬۰۰۰ تومان — در حال رسیدگی</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
+        <div class="approve">
+          <div class="h">✋ تأیید لازم است — store.orders.update_status</div>
+          سفارش #1042 ← وضعیت «تکمیل‌شده» · هش 9f3a…c21d
+          <div class="row"><button class="btn btn-ok">تأیید</button><button class="btn btn-no">رد</button></div>
+        </div>
+      </div>
+      <div class="comp">
+        <div class="ta">چه کاری انجام بشه؟ / دستور، @فایل…</div>
+        <div class="row2">
+          <button class="send">➤</button>
+          <button class="ghost ghost-model" aria-label="انتخاب مدل">🤖 qwen4-35b ▾</button>
+          <button class="ghost" aria-label="سطح دسترسی">🔓 ▾</button>
+          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
+        </div>
+        <div class="row3">
+          <div class="stat">⚡ <b>توکن</b> 10,162,221 tok <span class="c">▾</span></div>
+          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▾</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- B: token + context popovers -->
+  <div class="frame">
+    <div class="cap">B — پاپ‌اور توکن و کانتکس باز<small>chipها با کلیک جزئیات را باز می‌کنند</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="conv">
+        <div class="bubblewrap"><div class="bubble b-user">سفارش‌های امروز رو نشون بده</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
+        <div class="bubblewrap"><div class="bubble b-agent">امروز ۳ سفارش داری…</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
+      </div>
+      <div class="comp">
+        <div class="ta">چه کاری انجام بشه؟</div>
+        <div class="row2">
+          <button class="send">➤</button>
+          <button class="ghost ghost-model" aria-label="انتخاب مدل">🤖 qwen4-35b ▾</button>
+          <button class="ghost" aria-label="سطح دسترسی">🔓 ▾</button>
+          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
+        </div>
+        <div class="row3">
+          <div class="stat">⚡ <b>توکن</b> 10.1M <span class="c">▴</span></div>
+          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▴</span></div>
+          <div class="pop pop-up" style="inset-inline-start:0">
+            <div class="t">⚡ مصرف توکن <span style="color:var(--muted);font-weight:400">10,162,221 tok</span></div>
+            <div class="kv"><span class="l">Cache hit</span><span class="v">78%</span></div>
+            <div class="kv"><span class="l">Uncached input</span><span class="v">2,179,542 tok</span></div>
+            <div class="kv"><span class="l">Cached input</span><span class="v">7,949,044 tok</span></div>
+            <div class="kv"><span class="l">Output</span><span class="v">33,635 tok</span></div>
+          </div>
+          <div class="pop pop-up" style="inset-inline-end:0">
+            <div class="t">🧠 پنجرهٔ کانتکس <span style="color:var(--muted);font-weight:400">24% · ~251K / 1M</span></div>
+            <div class="bar"><i style="width:24%"></i></div>
+            <div class="kv"><span class="l">System prompt</span><span class="v">~2.2K</span></div>
+            <div class="kv"><span class="l">Tool definitions</span><span class="v">~133K</span></div>
+            <div class="kv"><span class="l">Messages</span><span class="v">~70K</span></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- C: model picker -->
+  <div class="frame">
+    <div class="cap">C — منوی کشویی انتخاب مدل<small>لیست از /v1/models</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="conv">
+        <div class="bubblewrap"><div class="bubble b-agent">امروز ۳ سفارش داری…</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
+      </div>
+      <div class="comp">
+        <div class="ta">چه کاری انجام بشه؟</div>
+        <div class="row2">
+          <button class="send">➤</button>
+          <button class="ghost ghost-model" style="border-color:var(--blue)" aria-label="انتخاب مدل">🤖 qwen4-35b ▴</button>
+          <button class="ghost" aria-label="سطح دسترسی">🔓 ▾</button>
+          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
+          <div class="popover-adj" style="inset-inline-end:88px">
+            <div class="mi on"><span class="e">🤖</span> qwen4-35b-a3b <small>فعلی</small></div>
+            <div class="mi"><span class="e">🤖</span> gpt-4o-mini</div>
+            <div class="mi"><span class="e">🤖</span> claude-sonnet</div>
+            <div class="sep"></div>
+            <div class="mi"><span class="e">⚙️</span> Providerها… <small>تنظیمات</small></div>
+          </div>
+        </div>
+        <div class="row3">
+          <div class="stat">⚡ <b>توکن</b> 10.1M <span class="c">▾</span></div>
+          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▾</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- D: access level -->
+  <div class="frame">
+    <div class="cap">D — منوی کشویی سطح دسترسی<small>به گیت تأیید (Approval) گره می‌خورد</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="conv">
+        <div class="bubblewrap"><div class="bubble b-agent">امروز ۳ سفارش داری…</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
+      </div>
+      <div class="comp">
+        <div class="ta">چه کاری انجام بشه؟</div>
+        <div class="row2">
+          <button class="send">➤</button>
+          <button class="ghost ghost-model" aria-label="انتخاب مدل">🤖 qwen4-35b ▾</button>
+          <button class="ghost" style="border-color:var(--blue)" aria-label="سطح دسترسی">🔓 ▴</button>
+          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
+          <div class="popover-adj" style="inset-inline-end:44px">
+            <div class="mi on"><span class="e">🔓</span> دسترسی کامل <small>همهٔ ابزارها</small></div>
+            <div class="mi"><span class="e">👁️</span> فقط‌خواندنی <small>بدون نوشتن</small></div>
+            <div class="mi"><span class="e">❓</span> بپرس <small>تأیید هر عملیات</small></div>
+          </div>
+        </div>
+        <div class="row3">
+          <div class="stat">⚡ <b>توکن</b> 10.1M <span class="c">▾</span></div>
+          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▾</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- E: three-dot menu -->
+  <div class="frame">
+    <div class="cap">E — منوی ۳ نقطه: پروکسی + سشن‌ها<small>دکمه پروکسی آبی است؛ با زدنش انیمیشن اتصال شروع می‌شود، وصل شد سبز و وصل نشد قرمز · مثل همبرگر ولی از چپ باز می‌شه</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn" style="background:#fff;color:var(--blue-d)">⋮</button>
+      </div>
+      <div class="drawer">
+        <div class="panel left">
+          <div class="dhead"><span>⋮ منو</span><button class="x">✕</button></div>
+          <button type="button" id="proxyBtn" class="proxybtn" aria-live="polite"><span id="proxyIco" class="proxy-ico">🔗</span><span>پروکسی</span><span id="proxyState" class="proxy-state">برای اتصال بزنید</span><span class="proxy-dot"></span></button>
+          <div class="dlabel">سشن‌ها</div>
+          <div class="ditem"><span class="e">🟢</span><span>گفتگوی امروز — فروشگاه<small>۱۲ دقیقه پیش</small></span><span class="c">‹</span></div>
+          <div class="ditem"><span class="e">⚪</span><span>موجودی هفتهٔ گذشته<small>دیروز</small></span><span class="c">‹</span></div>
+          <div class="ditem"><span class="e">🆕</span><span>نشست جدید<small>شروع مکالمهٔ تازه</small></span><span class="c">‹</span></div>
+        </div>
+      </div>
+      <div class="comp">
+        <div class="ta">چه کاری انجام بشه؟</div>
+        <div class="row2">
+          <button class="send">➤</button>
+          <button class="ghost ghost-model" aria-label="انتخاب مدل">🤖 qwen4-35b ▾</button>
+          <button class="ghost" aria-label="سطح دسترسی">🔓 ▾</button>
+          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
+        </div>
+        <div class="row3">
+          <div class="stat">⚡ <b>توکن</b> 10.1M <span class="c">▾</span></div>
+          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▾</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- F: hamburger drawer -->
+  <div class="frame">
+    <div class="cap">F — کشوی همبرگر «تنظیمات سریع»<small>ارائه‌دهندگان ← پلاگین‌ها ← اسکیل‌ها · پایین: دکمهٔ تنظیمات</small></div>
+    <div class="phone">
+      <div class="hdr">
+        <button class="icobtn" style="background:#fff;color:var(--blue-d)">☰</button>
+        <div class="tabs"><div class="tab on">چت</div><div class="tab">فروشگاه</div><div class="tab">دستیار</div></div>
+        <button class="icobtn">⋮</button>
+      </div>
+      <div class="drawer">
+        <div class="panel">
+          <div class="dhead"><span>🌀 هارنس فروشگاه</span><button class="x">✕</button></div>
+          <div class="dlabel">تنظیمات سریع</div>
+          <div class="ditem"><span class="e">🤖</span><span>ارائه‌دهندگان<small>۲ provider · qwen4-35b فعال</small></span><span class="c">‹</span></div>
+          <div class="ditem"><span class="e">🔌</span><span>پلاگین‌ها<small>۹ پلاگین · ۶ فعال</small></span><span class="c">‹</span></div>
+          <div class="ditem"><span class="e">⚡</span><span>اسکیل‌ها<small>۴ اسکیل نصب‌شده</small></span><span class="c">‹</span></div>
+                    <div class="ditem"><span class="e">📜</span><span>لاگ‌ها<small>رخدادهای هارنس و پلاگین‌ها · GET /tools</small></span><span class="c">‹</span></div>
+          <div class="ditem"><span class="e">🔌</span><span>MCP<small>سرورها و ابزارهای خارجی · mcp / mcp-server</small></span><span class="c">‹</span></div>
+          <div class="dbottom">
+            <button class="dbtn">⚙️ تنظیمات</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+</div>
+
+<div class="legend">
+  <span> آبی = برند/عملیات اصلی</span>
+  <span>🟧 کهربایی = تأیید انسانی</span>
+  <span>chipهای توکن/کانتکس = کلیک → پاپ‌اور</span>
+  <span>ردیف ۲ (راست→چپ): ارسال · مدل · دسترسی · فایل</span>
+</div>
+
+
+<script>
+(function(){
+  var btn=document.getElementById('proxyBtn'); if(!btn) return;
+  var state=document.getElementById('proxyState');
+  var ico=document.getElementById('proxyIco');
+  var connected=false, busy=false;
+  btn.addEventListener('click', function(){
+    if(busy) return; busy=true;
+    btn.classList.remove('connected','failed');
+    btn.classList.add('connecting');
+    ico.classList.add('spin');
+    state.textContent='در حال اتصال به پروکسی…';
+    setTimeout(function(){
+      ico.classList.remove('spin');
+      btn.classList.remove('connecting');
+      busy=false;
+      connected=!connected;
+      if(connected){ btn.classList.add('connected'); state.textContent='متصل شد ✓'; }
+      else { btn.classList.add('failed'); state.textContent='متصل نشد ✕'; }
+    },1200);
+  });
+})();
+</script>
+
+<script>
+document.querySelectorAll('.copybtn').forEach(function(b){
+  b.addEventListener('click', function(e){
+    e.stopPropagation();
+    var wrap=b.closest('.bubblewrap'); if(!wrap) return;
+    var text=wrap.querySelector('.bubble').textContent.trim();
+    function done(){ var t=b.textContent; b.textContent='کپی شد ✓'; b.classList.add('ok'); setTimeout(function(){ b.textContent=t; b.classList.remove('ok'); },1200); }
+    if(navigator.clipboard && navigator.clipboard.writeText){ navigator.clipboard.writeText(text).then(done).catch(done); } else { done(); }
+  });
+});
+</script>
+</body>
+</html>
