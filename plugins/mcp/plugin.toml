@@ -1,0 +1,13 @@
+# MCP client: connects to one MCP server over Streamable HTTP and
+# exposes its tools. The operator edits `http:<host>` to the real server
+# host before installing — this is the capability decision.
+id = "mcp"
+name = "MCP client"
+version = "0.1.0"
+capabilities = ["log", "kv", "http:mcp.example.com"]
+
+[provides]
+mcp = "1.0.0"
+
+[requires]
+storage = "^1"
