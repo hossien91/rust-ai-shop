@@ -121,7 +121,7 @@ impl Context for ExtismContext {
     /// with a typed `PermissionDenied` when the host is not granted.
     fn require_http(&self, host: &str) -> Result<(), PluginError> {
         let cap_str = format!("http:{host}");
-        let status = unsafe { host_require(cap_str.as_ptr() as i64, cap_str.len() as i64) };
+        let status = host_require_capability(&cap_str)?;
         if status < 0 {
             Err(PluginError::Host {
                 operation: "http",
@@ -168,15 +168,43 @@ impl Context for ExtismContext {
 
     fn kv_set(&mut self, key: &str, value: &[u8]) -> Result<(), PluginError> {
         self.require(&Capability::Kv)?;
-        let _ = unsafe {
+        // The host only accepts pointers that describe an extism PDK
+        // allocation (`Memory` contract), never raw guest heap pointers.
+        let key_memory = Memory::from_bytes(key.as_bytes()).map_err(|error| PluginError::Host {
+            operation: "kv_set",
+            message: format!("allocating the kv key: {error}"),
+        })?;
+        let value_memory = Memory::from_bytes(value).map_err(|error| PluginError::Host {
+            operation: "kv_set",
+            message: format!("allocating the kv value: {error}"),
+        })?;
+        let rc = unsafe {
             host_kv_set(
-                key.as_ptr() as i64,
-                key.len() as i64,
-                value.as_ptr() as i64,
-                value.len() as i64,
+                key_memory.offset() as i64,
+                key_memory.len() as i64,
+                value_memory.offset() as i64,
+                value_memory.len() as i64,
             )
         };
-        Ok(())
+        key_memory.free();
+        value_memory.free();
+        if rc >= 0 {
+            return Ok(());
+        }
+        // `host_kv_set` has no out pair, so a capacity hint cannot come
+        // from a well-behaved host; either way the write failed and the
+        // reason lives in Extism's error slot.
+        let magnitude = rc.unsigned_abs();
+        let message = if magnitude > MAX_HOST_STATUS as u64 {
+            format!("host kv_set returned an unexpected capacity hint {magnitude}")
+        } else {
+            host_error_message()
+                .unwrap_or_else(|| format!("host function returned status {magnitude}"))
+        };
+        Err(PluginError::Host {
+            operation: "kv_set",
+            message,
+        })
     }
 
     fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
@@ -191,7 +219,7 @@ impl Context for ExtismContext {
             .and_then(|authority| authority.split(':').next())
             .unwrap_or(request.url);
         let cap_str = format!("http:{host}");
-        let status = unsafe { host_require(cap_str.as_ptr() as i64, cap_str.len() as i64) };
+        let status = host_require_capability(&cap_str)?;
         if status < 0 {
             return Err(PluginError::Host {
                 operation: "http",
@@ -384,6 +412,22 @@ fn read_out_pair(out: MemoryHandle, rc: i64) -> Vec<u8> {
     let bytes = memory_bytes(handle);
     memory_free(handle);
     bytes
+}
+
+/// Ask the host whether a capability string (e.g. `http:host`) is granted.
+///
+/// The string must travel through an extism [`Memory`] allocation: the
+/// host's `read_guest_bytes` only accepts pointers describing a PDK
+/// allocation (the `Memory` contract), never raw guest heap pointers.
+/// Returns the host's status code (`0` = granted, negative = denied).
+fn host_require_capability(capability: &str) -> Result<i64, PluginError> {
+    let memory = Memory::from_bytes(capability.as_bytes()).map_err(|error| PluginError::Host {
+        operation: "require",
+        message: format!("allocating the capability string: {error}"),
+    })?;
+    let status = unsafe { host_require(memory.offset() as i64, memory.len() as i64) };
+    memory.free();
+    Ok(status)
 }
 
 /// The message Extism's error slot holds after a failed host call, so the
