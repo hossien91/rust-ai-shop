@@ -2830,6 +2830,16 @@ mod tests {
             "custom header was not forwarded: {:?}",
             sequence[0].1
         );
+        // ...and so does the browser User-Agent: real MCP servers sit
+        // behind WAFs that challenge known bot UAs (`ureq/3.x`) even
+        // when the anti-bot cookie is valid.
+        assert!(
+            sequence[0].1.iter().any(|(name, value)| {
+                name.eq_ignore_ascii_case("user-agent") && value.contains("Mozilla/5.0")
+            }),
+            "browser User-Agent was not forwarded: {:?}",
+            sequence[0].1
+        );
         // ...while initialize itself carries no session id yet...
         assert!(
             sequence[0]
