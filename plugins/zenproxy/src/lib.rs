@@ -52,7 +52,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use kernel::{Capability, Manifest, PluginId};
 use plugin_sdk::{
-    Context, HttpMethod, HttpRequest, LogLevel, Plugin, PluginError, Tool, unsupported,
+    Context, HttpMethod, HttpRequest, HttpResponse, LogLevel, Plugin, PluginError, Tool,
+    unsupported,
 };
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -72,6 +73,62 @@ pub const MODELS_URL: &str = "https://opencode.ai/inference/v1/models";
 /// The inference upstream reported by [`proxy.health`](ZenProxyPlugin::health).
 pub const UPSTREAM_BASE: &str = "https://opencode.ai/inference/openai/v1";
 
+/// The local zen-proxy gateway (the bun-run process), the preferred route to
+/// the free tier.
+///
+/// Measured against the live gateway: the free tier fingerprints the client's
+/// transport, and only bun's stack is accepted — the *same* request (full
+/// body, every injected header, a real UA version) gets `200` from bun and
+/// `429 FreeUsageLimitError` from node, curl, python and this host's
+/// ureq/rustls. A WASM plugin cannot choose its TLS stack (the host owns the
+/// socket), so it never talks to `opencode.ai` directly while the local
+/// gateway is up; it asks the gateway, which already speaks bun.
+pub const GATEWAY_BASE: &str = "http://127.0.0.1:8787/v1";
+
+/// Chat completions on the local gateway.
+pub const GATEWAY_CHAT_URL: &str = "http://127.0.0.1:8787/v1/chat/completions";
+
+/// The live free-model catalog on the local gateway.
+pub const GATEWAY_MODELS_URL: &str = "http://127.0.0.1:8787/v1/models";
+
+/// Which upstream a request goes to: the local gateway first, `opencode.ai`
+/// as the fallback when the gateway is not running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Upstream {
+    /// The bun-run gateway on [`GATEWAY_BASE`] — the only stack the free
+    /// tier accepts.
+    Gateway,
+    /// OpenCode's own inference API, reached with the host's TLS stack (the
+    /// free tier usually refuses it with `429 FreeUsageLimitError`).
+    Direct,
+}
+
+impl Upstream {
+    /// The chat completions URL for this upstream.
+    pub const fn chat_url(self) -> &'static str {
+        match self {
+            Self::Gateway => GATEWAY_CHAT_URL,
+            Self::Direct => CHAT_COMPLETIONS_URL,
+        }
+    }
+
+    /// The free-model catalog URL for this upstream.
+    pub const fn models_url(self) -> &'static str {
+        match self {
+            Self::Gateway => GATEWAY_MODELS_URL,
+            Self::Direct => MODELS_URL,
+        }
+    }
+
+    /// The inference base, as reported by [`proxy.health`].
+    pub const fn base(self) -> &'static str {
+        match self {
+            Self::Gateway => GATEWAY_BASE,
+            Self::Direct => UPSTREAM_BASE,
+        }
+    }
+}
+
 /// Bearer used when no BYOK secret is granted or present: upstream's
 /// anonymous public key.
 pub const DEFAULT_API_KEY: &str = "public";
@@ -80,8 +137,9 @@ pub const DEFAULT_API_KEY: &str = "public";
 /// anonymous access works without it.
 pub const API_KEY_SECRET: &str = "zen_api_key";
 
-/// User-Agent the free tier expects: managed opencode-shaped UA.
-pub const USER_AGENT: &str = "opencode/latest/0.0.0/cli";
+/// User-Agent the free tier expects: managed opencode-shaped UA. The version
+/// has to be a real one — `0.0.0` is refused with `426 UpgradeRequired`.
+pub const USER_AGENT: &str = "opencode/latest/2.6.7/cli";
 
 /// How many chat completions to try before giving up: the requested (or
 /// default) model plus free-model fallbacks.
@@ -670,9 +728,6 @@ impl<C: Context> ZenProxyPlugin<C> {
             )
         })?;
         let authorization = self.authorization()?;
-        // Shape the request like opencode agent traffic (the free tier's
-        // gate): the preamble goes in front of the client's instructions.
-        let messages = inject_preamble(&request.messages);
 
         let mut current = request
             .model
@@ -680,8 +735,15 @@ impl<C: Context> ZenProxyPlugin<C> {
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
         let mut tried: Vec<String> = Vec::new();
         let mut attempts = 0;
+        // The gateway injects the opencode preamble and tool manifest itself,
+        // so the client's messages go over untouched; only the direct route
+        // has to shape them like agent traffic.
+        let mut upstream = Upstream::Gateway;
         loop {
-            attempts += 1;
+            let messages = match upstream {
+                Upstream::Gateway => request.messages.clone(),
+                Upstream::Direct => inject_preamble(&request.messages),
+            };
             let body = self.wire_body(&request, &current, &messages)?;
             let headers = [
                 ("Authorization", authorization.as_str()),
@@ -689,12 +751,30 @@ impl<C: Context> ZenProxyPlugin<C> {
                 ("User-Agent", USER_AGENT),
                 ("Accept", "application/json"),
             ];
-            let response = self.context.http(HttpRequest {
+            let response = match self.context.http(HttpRequest {
                 method: HttpMethod::Post,
-                url: CHAT_COMPLETIONS_URL,
+                url: upstream.chat_url(),
                 headers: &headers,
                 body: &body,
-            })?;
+            }) {
+                Ok(response) => response,
+                // Only a transport failure moves on: an answered request (any
+                // status) is the upstream's verdict. The gateway being down
+                // costs no attempt — the same try is repeated directly.
+                Err(error) if upstream == Upstream::Gateway => {
+                    upstream = Upstream::Direct;
+                    self.context.log(
+                        LogLevel::Warn,
+                        &format!(
+                            "local zen-proxy gateway unreachable ({error}); talking to opencode.ai \
+                             directly — the free tier only accepts bun's stack"
+                        ),
+                    )?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            attempts += 1;
             tried.push(current.clone());
 
             if (200..300).contains(&response.status) {
@@ -750,22 +830,48 @@ impl<C: Context> ZenProxyPlugin<C> {
         }
     }
 
-    /// GET the live free-model catalog from [`MODELS_URL`]; fall back to
+    /// GET the free-model catalog: the local gateway first, `opencode.ai`
+    /// when the gateway is unreachable. Returns the response and the
+    /// upstream that answered it.
+    fn catalog(&mut self, authorization: &str) -> Result<(HttpResponse, Upstream), PluginError> {
+        let headers = [
+            ("Authorization", authorization),
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/json"),
+        ];
+        let gateway = self.context.http(HttpRequest {
+            method: HttpMethod::Get,
+            url: Upstream::Gateway.models_url(),
+            headers: &headers,
+            body: &[],
+        });
+        match gateway {
+            Ok(response) => Ok((response, Upstream::Gateway)),
+            Err(error) => {
+                self.context.log(
+                    LogLevel::Warn,
+                    &format!(
+                        "local zen-proxy gateway unreachable ({error}); talking to opencode.ai \
+                         directly — the free tier only accepts bun's stack"
+                    ),
+                )?;
+                let response = self.context.http(HttpRequest {
+                    method: HttpMethod::Get,
+                    url: Upstream::Direct.models_url(),
+                    headers: &headers,
+                    body: &[],
+                })?;
+                Ok((response, Upstream::Direct))
+            }
+        }
+    }
+
+    /// GET the live free-model catalog (see [`Self::catalog`]); fall back to
     /// [`BAKED_MODELS`] when upstream is unreachable or the body does not
     /// parse. Output: `{"models":[...],"source":"live"|"baked"}`.
     pub fn models(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let authorization = self.authorization()?;
-        let headers = [
-            ("Authorization", authorization.as_str()),
-            ("User-Agent", USER_AGENT),
-            ("Accept", "application/json"),
-        ];
-        let response = self.context.http(HttpRequest {
-            method: HttpMethod::Get,
-            url: MODELS_URL,
-            headers: &headers,
-            body: &[],
-        })?;
+        let (response, _via) = self.catalog(&authorization)?;
         let live = (200..300)
             .contains(&response.status)
             .then(|| free_catalog_ids(&response.body))
@@ -779,23 +885,32 @@ impl<C: Context> ZenProxyPlugin<C> {
         })
     }
 
-    /// The `/health` contract, answered from inside the app: GET
-    /// [`MODELS_URL`] and report whether the upstream answered. The body is
-    /// always returned (an unhealthy upstream is a result, not an error):
-    /// `{"ok":bool,"upstream":"...","models":N,"source":"live"|"baked"[,"error":...]}`.
+    /// The `/health` contract, answered from inside the app: GET the
+    /// free-model catalog (see [`Self::catalog`]) and report whether the
+    /// upstream answered. The body is always returned — an unreachable
+    /// upstream is a result, not an error:
+    /// `{"ok":bool,"upstream":"...","via":"gateway"|"opencode.ai","models":N,
+    ///   "source":"live"|"baked"[,"error":...]}`.
     pub fn health(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let authorization = self.authorization()?;
-        let headers = [
-            ("Authorization", authorization.as_str()),
-            ("User-Agent", USER_AGENT),
-            ("Accept", "application/json"),
-        ];
-        let response = self.context.http(HttpRequest {
-            method: HttpMethod::Get,
-            url: MODELS_URL,
-            headers: &headers,
-            body: &[],
-        })?;
+        let (response, via) = match self.catalog(&authorization) {
+            Ok(pair) => pair,
+            // Neither upstream answered: report it instead of failing the
+            // health probe, so `/health` still has a body to return.
+            Err(error) => {
+                let output = json!({
+                    "ok": false,
+                    "upstream": Upstream::Gateway.base(),
+                    "via": "gateway",
+                    "models": BAKED_MODELS.len(),
+                    "source": "baked",
+                    "error": error.to_string(),
+                });
+                return serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
+                    message: format!("encoding the health result: {error}"),
+                });
+            }
+        };
         let ok = (200..300).contains(&response.status);
         let count = if ok {
             free_catalog_ids(&response.body)
@@ -806,7 +921,11 @@ impl<C: Context> ZenProxyPlugin<C> {
         };
         let mut output = json!({
             "ok": ok,
-            "upstream": UPSTREAM_BASE,
+            "upstream": via.base(),
+            "via": match via {
+                Upstream::Gateway => "gateway",
+                Upstream::Direct => "opencode.ai",
+            },
             "models": count,
             "source": if ok { "live" } else { "baked" },
         });
@@ -855,7 +974,7 @@ impl<C: Context> Plugin for ZenProxyPlugin<C> {
             capabilities: BTreeSet::from([
                 Capability::Log,
                 Capability::Secrets,
-                Capability::Http(vec!["opencode.ai".to_string()]),
+                Capability::Http(vec!["127.0.0.1".to_string(), "opencode.ai".to_string()]),
             ]),
             signature: None,
             host_min: None,
@@ -924,7 +1043,8 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        API_KEY_SECRET, BAKED_MODELS, ChatRequest, DEFAULT_API_KEY, DEFAULT_MODEL, MODELS_URL,
+        API_KEY_SECRET, BAKED_MODELS, CHAT_COMPLETIONS_URL, ChatRequest, DEFAULT_API_KEY,
+        DEFAULT_MODEL, GATEWAY_BASE, GATEWAY_CHAT_URL, GATEWAY_MODELS_URL, MODELS_URL,
         PREAMBLE_MARKER, TOOLS, USER_AGENT, ZenProxyPlugin,
     };
 
@@ -949,6 +1069,9 @@ mod tests {
         /// Responses popped in order; the last one is reused when the queue
         /// runs dry, so a test only queues what it asserts about.
         responses: VecDeque<HttpResponse>,
+        /// When set, requests to the loopback gateway fail with a connection
+        /// error, so the direct-route fallback can be tested.
+        gateway_down: bool,
     }
 
     impl RecordingContext {
@@ -963,6 +1086,7 @@ mod tests {
                     headers: Vec::new(),
                     body: br#"{"choices":[]}"#.to_vec(),
                 }]),
+                gateway_down: false,
             }
         }
 
@@ -975,6 +1099,20 @@ mod tests {
             self.responses = VecDeque::from(responses);
             self
         }
+
+        fn with_gateway_down(mut self) -> Self {
+            self.gateway_down = true;
+            self
+        }
+    }
+
+    /// The host of an absolute URL without port — the same rule the ABI's
+    /// `host_of` and the host's `url_host` use.
+    fn host_of_url(url: &str) -> &str {
+        let authority = url.split("://").nth(1).unwrap_or(url);
+        let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
+        let authority = authority.rsplit('@').next().unwrap_or(authority);
+        authority.split(':').next().unwrap_or(authority)
     }
 
     impl Context for RecordingContext {
@@ -998,12 +1136,17 @@ mod tests {
         }
 
         fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
-            let host = request
-                .url
-                .split_once("://")
-                .and_then(|(_, rest)| rest.split('/').next())
-                .unwrap_or(request.url);
+            let host = host_of_url(request.url);
             self.require_http(host)?;
+            // Simulate a gateway that is not running: only the loopback
+            // upstream fails, the direct route still answers.
+            if self.gateway_down && host == "127.0.0.1" {
+                return Err(PluginError::Host {
+                    operation: "http",
+                    message: "connection refused (local zen-proxy gateway is not running)"
+                        .to_string(),
+                });
+            }
             self.requests.push(CapturedRequest {
                 method: request.method,
                 url: request.url.to_string(),
@@ -1044,13 +1187,19 @@ mod tests {
         RecordingContext::with(vec![
             Capability::Log,
             Capability::Secrets,
-            Capability::Http(vec!["opencode.ai".to_string()]),
+            Capability::Http(vec!["127.0.0.1".to_string(), "opencode.ai".to_string()]),
         ])
         .with_secret("zen-test-key")
     }
 
     fn plugin() -> ZenProxyPlugin<RecordingContext> {
         ZenProxyPlugin::new(granted_context())
+    }
+
+    /// A context whose gateway is down, so requests take the direct route —
+    /// the only one that shapes the messages itself.
+    fn direct_plugin() -> ZenProxyPlugin<RecordingContext> {
+        ZenProxyPlugin::new(granted_context().with_gateway_down())
     }
 
     fn response(status: u16, body: &[u8]) -> HttpResponse {
@@ -1083,16 +1232,13 @@ mod tests {
         let mut plugin = ZenProxyPlugin::new(RecordingContext::with(vec![
             Capability::Log,
             Capability::Secrets,
-            Capability::Http(vec!["opencode.ai".to_string()]),
+            Capability::Http(vec!["127.0.0.1".to_string(), "opencode.ai".to_string()]),
         ]));
         plugin.call("model.chat", chat_input()).unwrap();
         assert_eq!(plugin.context.requests.len(), 1);
         let request = &plugin.context.requests[0];
         assert_eq!(request.method, HttpMethod::Post);
-        assert_eq!(
-            request.url,
-            "https://opencode.ai/inference/openai/v1/chat/completions"
-        );
+        assert_eq!(request.url, GATEWAY_CHAT_URL, "the gateway route first");
         let authorization = &request
             .headers
             .iter()
@@ -1115,22 +1261,17 @@ mod tests {
         );
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["model"], json!(DEFAULT_MODEL));
-        // The preamble injection makes the first message a system turn.
-        assert_eq!(body["messages"][0]["role"], json!("system"));
-        assert!(
-            body["messages"][0]["content"]
-                .as_str()
-                .unwrap()
-                .starts_with(PREAMBLE_MARKER)
-        );
-        assert_eq!(body["messages"][1]["role"], json!("user"));
-        assert_eq!(body["messages"][1]["content"], json!("hi"));
+        // The gateway route leaves the client's messages alone: the gateway
+        // injects the opencode preamble and tool manifest itself.
+        assert_eq!(body["messages"], json!([{"role": "user", "content": "hi"}]));
         assert_eq!(body["stream"], json!(false));
     }
 
     #[test]
     fn the_preamble_is_prepended_to_an_existing_system_message() {
-        let mut plugin = plugin();
+        // The gateway injects its own preamble, so only the direct route
+        // rewrites the client's messages.
+        let mut plugin = direct_plugin();
         let input = br#"{"messages":[{"role":"system","content":"Be brief."},{"role":"user","content":"hi"}]}"#;
         plugin.call("model.chat", input).unwrap();
         let body: Value = serde_json::from_slice(&plugin.context.requests[0].body).unwrap();
@@ -1142,12 +1283,85 @@ mod tests {
 
     #[test]
     fn an_opencode_shaped_system_message_is_not_doubled() {
-        let mut plugin = plugin();
+        let mut plugin = direct_plugin();
         let shaped = "You are an AI agent running in OpenCode, a coding agent harness. Be brief.";
         let input = format!(r#"{{"messages":[{{"role":"system","content":"{shaped}"}}]}}"#);
         plugin.call("model.chat", input.as_bytes()).unwrap();
         let body: Value = serde_json::from_slice(&plugin.context.requests[0].body).unwrap();
         assert_eq!(body["messages"][0]["content"], json!(shaped));
+    }
+
+    #[test]
+    fn the_gateway_route_leaves_the_messages_untouched() {
+        // The gateway injects the opencode preamble and tool manifest itself.
+        let mut plugin = plugin();
+        let input = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
+        plugin.call("model.chat", input).unwrap();
+        let request = &plugin.context.requests[0];
+        assert_eq!(request.url, GATEWAY_CHAT_URL);
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["messages"], json!([{"role": "user", "content": "hi"}]));
+    }
+
+    #[test]
+    fn chat_falls_back_to_the_direct_route_when_the_gateway_is_down() {
+        let mut plugin = direct_plugin();
+        plugin.call("model.chat", chat_input()).unwrap();
+        // The refused gateway attempt never reaches the wire, so the only
+        // recorded request is the direct one.
+        assert_eq!(plugin.context.requests.len(), 1);
+        let request = &plugin.context.requests[0];
+        assert_eq!(request.url, CHAT_COMPLETIONS_URL);
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(
+            body["messages"][0]["role"],
+            json!("system"),
+            "the direct route shapes the messages itself"
+        );
+        assert!(
+            plugin
+                .context
+                .logs
+                .iter()
+                .any(|(_, message)| message.contains("gateway unreachable")),
+            "the fallback is logged: {:?}",
+            plugin.context.logs
+        );
+    }
+
+    #[test]
+    fn models_fall_back_to_the_direct_route_when_the_gateway_is_down() {
+        let mut plugin = direct_plugin();
+        plugin.call("proxy.models", b"{}").unwrap();
+        assert_eq!(plugin.context.requests.len(), 1);
+        assert_eq!(plugin.context.requests[0].url, MODELS_URL);
+    }
+
+    #[test]
+    fn health_reports_the_gateway_route() {
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![response(
+            200,
+            br#"{"data":[{"id":"big-pickle","cost":{"text":{"input":{"price":0},"output":{"price":0}}}}]}"#,
+        )]));
+        let output = plugin.call("proxy.health", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(value["via"], json!("gateway"));
+        assert_eq!(value["upstream"], json!(GATEWAY_BASE));
+        assert_eq!(value["models"], json!(1));
+    }
+
+    #[test]
+    fn health_reports_not_ok_when_no_upstream_is_reachable() {
+        let mut plugin = ZenProxyPlugin::new(RecordingContext::with(vec![
+            Capability::Log,
+            Capability::Secrets,
+        ]));
+        let output = plugin.call("proxy.health", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["ok"], json!(false));
+        assert_eq!(value["source"], json!("baked"));
+        assert!(value["error"].as_str().unwrap().contains("http"), "{value}");
     }
 
     #[test]
@@ -1263,7 +1477,7 @@ mod tests {
         assert_eq!(value["models"], json!(["big-pickle", "iceman-free"]));
         let request = &plugin.context.requests[0];
         assert_eq!(request.method, HttpMethod::Get);
-        assert_eq!(request.url, MODELS_URL);
+        assert_eq!(request.url, GATEWAY_MODELS_URL);
     }
 
     #[test]
@@ -1300,10 +1514,8 @@ mod tests {
         let output = plugin.call("proxy.health", b"{}").unwrap();
         let value: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["ok"], json!(true));
-        assert_eq!(
-            value["upstream"],
-            json!("https://opencode.ai/inference/openai/v1")
-        );
+        assert_eq!(value["upstream"], json!(GATEWAY_BASE));
+        assert_eq!(value["via"], json!("gateway"));
         assert_eq!(value["models"], json!(1));
         assert_eq!(value["source"], json!("live"));
         assert!(value.get("error").is_none());
@@ -1381,7 +1593,7 @@ mod tests {
             [
                 Capability::Log,
                 Capability::Secrets,
-                Capability::Http(vec!["opencode.ai".to_string()]),
+                Capability::Http(vec!["127.0.0.1".to_string(), "opencode.ai".to_string()]),
             ]
             .into_iter()
             .collect::<BTreeSet<_>>()

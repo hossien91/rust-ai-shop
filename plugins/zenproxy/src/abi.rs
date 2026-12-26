@@ -90,7 +90,7 @@ fn capabilities() -> &'static [Capability] {
             vec![
                 Capability::Log,
                 Capability::Secrets,
-                Capability::Http(vec!["opencode.ai".to_string()]),
+                Capability::Http(vec!["127.0.0.1".to_string(), "opencode.ai".to_string()]),
             ]
         })
         .as_slice()
@@ -143,11 +143,7 @@ impl Context for ExtismContext {
     }
 
     fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
-        let host = request
-            .url
-            .split_once("://")
-            .and_then(|(_, rest)| rest.split('/').next())
-            .unwrap_or(request.url);
+        let host = host_of(request.url);
         self.require_http(host)?;
         let headers: serde_json::Map<String, Value> = request
             .headers
@@ -215,6 +211,17 @@ impl Context for ExtismContext {
         self.require(&Capability::Process)?;
         Err(unavailable("spawn"))
     }
+}
+
+/// The host of an absolute URL: no scheme, no userinfo, no port — exactly
+/// the shape the host's `url_host` produces, so the guest's
+/// [`Context::require_http`] matches the same `http:` grant the host's
+/// `host_http` check uses (`http://127.0.0.1:8787/v1` → `127.0.0.1`).
+fn host_of(url: &str) -> &str {
+    let authority = url.split("://").nth(1).unwrap_or(url);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    authority.split(':').next().unwrap_or(authority)
 }
 
 /// The number Extism assigns to a log level.
