@@ -346,6 +346,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         ("sidecar", _) => {
             return sidecar_command(&plugins, &data, &config, &rest, trusted_keys.as_deref());
         }
+        ("serve", _) => {
+            serve_command(&plugins, &data, &rest)
+        }
         _ => {}
     }
 
@@ -493,6 +496,69 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+/// Run the HTTP bridge server for the selected plugin.
+///
+/// This bootstraps the plugin via `WasmBridge` and starts the minimal
+/// HTTP/1.1 server on the given address, exposing the plugin's tools
+/// over `/health`, `/tools`, and `/call` (with the two-step approval
+/// gate for write tools). Flags: `--plugin ID --port PORT --host HOST
+/// --token TOKEN`. The token may also come from the
+/// `RUST_AI_SHOP_SERVER_TOKEN` environment variable.
+fn serve_command(
+    plugins: &PathBuf,
+    data: &PathBuf,
+    rest: &[String],
+) -> ! {
+    let mut plugin_id = "store-woo".to_string();
+    let mut port: u16 = 8080;
+    let mut host = "127.0.0.1".to_string();
+    let mut token: Option<String> = None;
+    let mut args = rest.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--plugin" => {
+                plugin_id = args
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "store-woo".to_string());
+            }
+            "--port" => {
+                port = args
+                    .next()
+                    .and_then(|p| p.parse().ok())
+                    .unwrap_or(8080);
+            }
+            "--host" => {
+                host = args
+                    .next()
+                    .cloned()
+                    .unwrap_or_else(|| "127.0.0.1".to_string());
+            }
+            "--token" => {
+                token = args.next().cloned();
+            }
+            other => {
+                eprintln!("unknown argument `{other}`");
+                std::process::exit(2);
+            }
+        }
+    }
+    let plugin_dir = plugins.join(&plugin_id);
+    let wasm_bridge = host::serve::WasmBridge::load(&plugin_dir, data)
+        .unwrap_or_else(|e| {
+            eprintln!("failed to load plugin `{plugin_id}` from {}: {e}", plugin_dir.display());
+            std::process::exit(1);
+        });
+    let backend: Arc<dyn host::serve::ToolBackend> = Arc::new(wasm_bridge);
+    let server_token: Option<String> = token
+        .or_else(|| std::env::var("RUST_AI_SHOP_SERVER_TOKEN").ok());
+    let server = host::serve::Server::new(backend, server_token);
+    let addr = format!("{host}:{port}");
+    eprintln!("starting server: http://{addr}");
+    server.run(&addr).expect("server run failed");
+    unreachable!()
 }
 
 /// Parse `call`'s own arguments: `ID --tool NAME [--input JSON]`.

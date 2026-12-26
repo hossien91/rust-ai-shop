@@ -44,6 +44,37 @@ impl Tool {
     }
 }
 
+/// One HTTP route a plugin registers with the host.
+///
+/// The host owns the socket; the plugin only declares which (method, path)
+/// pairs map to which tool. Path parameters use `{name}` syntax: the host
+/// extracts them from the URL and merges them into the tool input along
+/// with query parameters and (for POST/PUT) the JSON body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// HTTP method: `"GET"`, `"POST"`, `"PUT"`, `"DELETE"`.
+    pub method: String,
+    /// Path pattern, e.g. `"/products"` or `"/products/{id}"`.
+    pub path: String,
+    /// The tool to invoke when this route matches.
+    pub tool: String,
+}
+
+impl Route {
+    /// A route mapping `(method, path)` to `tool`.
+    pub fn new(
+        method: impl Into<String>,
+        path: impl Into<String>,
+        tool: impl Into<String>,
+    ) -> Self {
+        Self {
+            method: method.into(),
+            path: path.into(),
+            tool: tool.into(),
+        }
+    }
+}
+
 /// A plugin: metadata, lifecycle hooks and tool calls.
 ///
 /// The host drives the same trait in both worlds. Natively it holds the value
@@ -73,6 +104,19 @@ pub trait Plugin {
         Self: Sized,
     {
         &[]
+    }
+
+    /// HTTP routes this plugin registers on the host's listener.
+    ///
+    /// The host serves these alongside its built-in routes (`/health`,
+    /// `/tools`, `/call`, `/v1/...`). A matching request is dispatched to
+    /// the named tool with path parameters, query parameters and the JSON
+    /// body merged into the input. Requires the `listen` capability.
+    fn routes(&self) -> Vec<Route>
+    where
+        Self: Sized,
+    {
+        Vec::new()
     }
 
     /// Called once after the manifest is registered and grants are decided.

@@ -97,7 +97,7 @@ pub use context::{
     SpawnRequest, SpawnResult, SystemInfo,
 };
 pub use error::PluginError;
-pub use plugin::{Plugin, Tool, unsupported};
+pub use plugin::{Plugin, Route, Tool, unsupported};
 pub use runtime::{
     Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox, SidecarModule, ToolService,
 };

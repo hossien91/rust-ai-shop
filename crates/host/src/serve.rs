@@ -66,6 +66,11 @@ pub trait ToolBackend: Send + Sync {
     fn is_write(&self, _tool: &str) -> bool {
         false
     }
+    /// HTTP routes this backend registers. The host matches incoming
+    /// requests against these before falling back to the built-in routes.
+    fn routes(&self) -> Vec<plugin_sdk::Route> {
+        Vec::new()
+    }
 }
 
 /// How long an approval token stays valid.
@@ -152,6 +157,8 @@ pub struct WasmBridge {
     /// Tools the manifest marks as mutating (`write_tools` in plugin.toml);
     /// these go through the approval gate.
     write_tools: Vec<String>,
+    /// HTTP routes the plugin registers (from `plugin.toml`).
+    routes: Vec<plugin_sdk::Route>,
 }
 
 impl WasmBridge {
@@ -176,6 +183,25 @@ impl WasmBridge {
                     .iter()
                     .filter_map(|item| item.as_str())
                     .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let routes = doc
+            .get("routes")
+            .and_then(toml::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| {
+                        let method = item.get("method")?.as_str()?;
+                        let path = item.get("path")?.as_str()?;
+                        let tool = item.get("tool")?.as_str()?;
+                        Some(plugin_sdk::Route::new(
+                            method.to_string(),
+                            path.to_string(),
+                            tool.to_string(),
+                        ))
+                    })
                     .collect()
             })
             .unwrap_or_default();
@@ -236,6 +262,7 @@ impl WasmBridge {
             instance: Mutex::new(instance),
             tools_tool,
             write_tools,
+            routes,
         })
     }
 
@@ -245,6 +272,7 @@ impl WasmBridge {
             instance: Mutex::new(instance),
             tools_tool: tools_tool.into(),
             write_tools: Vec::new(),
+            routes: Vec::new(),
         }
     }
 
@@ -252,6 +280,13 @@ impl WasmBridge {
     /// loaded bridge reads them from `plugin.toml`).
     pub fn with_write_tools(mut self, tools: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.write_tools = tools.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Declare HTTP routes this bridge serves (test helper; the loaded
+    /// bridge reads them from `plugin.toml`).
+    pub fn with_routes(mut self, routes: impl IntoIterator<Item = plugin_sdk::Route>) -> Self {
+        self.routes = routes.into_iter().collect();
         self
     }
 }
@@ -285,6 +320,10 @@ impl ToolBackend for WasmBridge {
     fn is_write(&self, tool: &str) -> bool {
         self.write_tools.iter().any(|write| write == tool)
     }
+
+    fn routes(&self) -> Vec<plugin_sdk::Route> {
+        self.routes.clone()
+    }
 }
 
 /// Route one request: `(method, path, body)` → `(status, json body)`.
@@ -300,6 +339,14 @@ pub fn route(
     path: &str,
     body: &[u8],
 ) -> (u16, Value) {
+    // Plugin routes first: if the backend registered a matching route,
+    // dispatch to it with path/query/body merged into the tool input.
+    if let Some(result) = try_plugin_route(backend, approvals, method, path, body) {
+        return result;
+    }
+
+    // Strip query string for built-in route matching.
+    let path = path.split('?').next().unwrap_or("/");
     match (method, path) {
         ("GET", "/health") => health_route(backend),
         ("GET", "/tools") => {
@@ -384,6 +431,144 @@ pub fn route(
             json!({ "error": format!("no route for {method} {path}") }),
         ),
     }
+}
+
+/// Try to match an incoming request against a plugin-registered route.
+///
+/// Returns `Some((status, json))` when a route matches, `None` otherwise
+/// (the caller falls through to the built-in routes).
+fn try_plugin_route(
+    backend: &dyn ToolBackend,
+    approvals: &Approvals,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Option<(u16, Value)> {
+    let routes = backend.routes();
+    if routes.is_empty() {
+        return None;
+    }
+
+    for route in &routes {
+        if route.method != method {
+            continue;
+        }
+        // Strip query string for path matching.
+        let path_without_query = path.split('?').next().unwrap_or("/");
+        let Some(path_params) = match_path(&route.path, path_without_query) else {
+            continue;
+        };
+
+        // Build the tool input: path params + query params + JSON body.
+        let mut input = json!({});
+        for (key, value) in &path_params {
+            input[key] = json!(value);
+        }
+
+        // Query parameters (from the `?key=value` part of the URL).
+        if let Some(query_start) = path.find('?') {
+            let query = &path[query_start + 1..];
+            for pair in query.split('&') {
+                if let Some((key, value)) = pair.split_once('=') {
+                    input[key] = json!(value);
+                }
+            }
+        }
+
+        // JSON body (for POST/PUT).
+        if !body.is_empty()
+            && let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(body)
+        {
+            for (key, value) in map {
+                input[key] = value;
+            }
+        }
+
+        // Build input without approval field so the token is bound to
+        // the tool + input (without approval). The client resubmits the
+        // same call with "approval" added.
+        let input_no_approval: Value = {
+            let mut m = serde_json::Map::new();
+            if let Value::Object(original) = &input {
+                for (k, v) in original {
+                    if k != "approval" {
+                        m.insert(k.clone(), v.clone());
+                    }
+                }
+                Value::Object(m)
+            } else {
+                Value::Null
+            }
+        };
+        let input_no_approval_bytes = serde_json::to_vec(&input_no_approval).unwrap_or_default();
+
+        let input_bytes = serde_json::to_vec(&input).unwrap_or_default();
+        let tool = &route.tool;
+
+        // Approval gate for write tools.
+        if backend.is_write(tool) {
+            // Check for approval token in input.
+            let approval = input.get("approval").and_then(|v| v.as_str());
+
+            match approval {
+                None => {
+                    let token = approvals.mint(tool, &input_no_approval_bytes);
+                    return Some((
+                        200,
+                        json!({
+                            "requires_approval": true,
+                            "approval": token,
+                            "tool": tool,
+                            "input": input,
+                            "expires_in": APPROVAL_TTL.as_secs(),
+                        }),
+                    ));
+                }
+                Some(token) => {
+                    // Verify the token was minted for this exact tool+input
+                    // (without the approval field). The client resubmits with
+                    // the token; we check it was minted for the same tool+input.
+                    if let Err(error) = approvals.consume(token, tool, &input_no_approval_bytes) {
+                        return Some((403, json!({ "error": error })));
+                    }
+                }
+            }
+        }
+
+        match backend.call(tool, &input_bytes) {
+            Ok(output) => {
+                let result = serde_json::from_slice::<Value>(&output)
+                    .unwrap_or_else(|_| json!(String::from_utf8_lossy(&output).to_string()));
+                return Some((200, json!({ "result": result })));
+            }
+            Err(error) => return Some((502, json!({ "error": error }))),
+        }
+    }
+
+    None
+}
+
+/// Match a path pattern like `/products/{id}` against an actual path
+/// like `/products/42`. Returns the extracted parameters on match.
+fn match_path(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
+    let pattern_segments: Vec<&str> = pattern.trim_start_matches('/').split('/').collect();
+    let path_segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+
+    if pattern_segments.len() != path_segments.len() {
+        return None;
+    }
+
+    let mut params = Vec::new();
+    for (pattern_seg, path_seg) in pattern_segments.iter().zip(path_segments.iter()) {
+        if pattern_seg.starts_with('{') && pattern_seg.ends_with('}') {
+            let param_name = &pattern_seg[1..pattern_seg.len() - 1];
+            params.push((param_name.to_string(), path_seg.to_string()));
+        } else if pattern_seg != path_seg {
+            return None;
+        }
+    }
+
+    Some(params)
 }
 
 /// `GET /health`: the loaded plugin's health when it exposes one
@@ -592,7 +777,9 @@ fn serve_connection(
     reader.read_line(&mut request_line)?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or_default().to_string();
-    let path = parts.next().unwrap_or("/").to_string();
+    let raw_path = parts.next().unwrap_or("/").to_string();
+    // Strip query string for route matching; keep it for plugin routes.
+    let path = raw_path.split('?').next().unwrap_or("/").to_string();
 
     // Headers until the blank line.
     let mut headers: Vec<(String, String)> = Vec::new();
@@ -635,7 +822,7 @@ fn serve_connection(
         }
     }
 
-    let (status, value) = route(backend, approvals, &method, &path, &body);
+    let (status, value) = route(backend, approvals, &method, &raw_path, &body);
     let response = http_response(status, &value);
     let mut stream = stream.try_clone()?;
     stream.write_all(&response)?;

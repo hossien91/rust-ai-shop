@@ -4,7 +4,7 @@
 id = "store-woo"
 name = "WooCommerce store"
 version = "0.1.0"
-capabilities = ["log", "kv", "http:rustshop.kesug.com", "secrets"]
+capabilities = ["log", "kv", "http:rustshop.kesug.com", "secrets", "listen:127.0.0.1:8080"]
 
 # Tools that change the shop. The HTTP bridge refuses to run them without a
 # two-step approval: the first call mints a short-lived token, the confirmed
@@ -15,6 +15,21 @@ write_tools = [
     "store.products.delete",
     "store.orders.update",
     "store.inventory.update",
+]
+
+# HTTP routes the bridge serves for this plugin. The bridge owns the socket;
+# these map (method, path) to tools. Path parameters use {name} syntax.
+routes = [
+    { method = "GET",    path = "/products",          tool = "store.products.list" },
+    { method = "GET",    path = "/products/{id}",     tool = "store.products.get" },
+    { method = "POST",   path = "/products",          tool = "store.products.create" },
+    { method = "PUT",    path = "/products/{id}",     tool = "store.products.update" },
+    { method = "DELETE", path = "/products/{id}",     tool = "store.products.delete" },
+    { method = "GET",    path = "/orders",            tool = "store.orders.list" },
+    { method = "GET",    path = "/orders/{id}",       tool = "store.orders.get" },
+    { method = "PUT",    path = "/orders/{id}",       tool = "store.orders.update" },
+    { method = "PUT",    path = "/inventory/{id}",    tool = "store.inventory.update" },
+    { method = "GET",    path = "/categories",        tool = "store.categories.list" },
 ]
 
 [provides]

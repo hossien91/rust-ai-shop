@@ -584,6 +584,8 @@ impl<C: Context> Plugin for StoreWooPlugin<C> {
                 // real shop; the host enforces it authoritatively.
                 Capability::Http(vec!["rustshop.kesug.com".to_string()]),
                 Capability::Secrets,
+                // The bridge owns the socket; this grants route registration.
+                Capability::Listen(vec!["127.0.0.1:8080".to_string()]),
             ]),
             signature: None,
             host_min: None,
@@ -593,6 +595,21 @@ impl<C: Context> Plugin for StoreWooPlugin<C> {
 
     fn tools(&self) -> &'static [Tool] {
         TOOLS
+    }
+
+    fn routes(&self) -> Vec<plugin_sdk::Route> {
+        vec![
+            plugin_sdk::Route::new("GET", "/products", "store.products.list"),
+            plugin_sdk::Route::new("GET", "/products/{id}", "store.products.get"),
+            plugin_sdk::Route::new("POST", "/products", "store.products.create"),
+            plugin_sdk::Route::new("PUT", "/products/{id}", "store.products.update"),
+            plugin_sdk::Route::new("DELETE", "/products/{id}", "store.products.delete"),
+            plugin_sdk::Route::new("GET", "/orders", "store.orders.list"),
+            plugin_sdk::Route::new("GET", "/orders/{id}", "store.orders.get"),
+            plugin_sdk::Route::new("PUT", "/orders/{id}", "store.orders.update"),
+            plugin_sdk::Route::new("PUT", "/inventory/{id}", "store.inventory.update"),
+            plugin_sdk::Route::new("GET", "/categories", "store.categories.list"),
+        ]
     }
 
     fn on_load(&mut self, _ctx: &mut dyn Context) -> Result<(), PluginError> {
