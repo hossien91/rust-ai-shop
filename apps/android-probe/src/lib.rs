@@ -1,36 +1,30 @@
 //! # android-probe
 //!
 //! A minimal Rust/Android app — built with [cargo-apk] — that probes
-//! OpenCode Zen's free-tier gate the same way the `zenproxy` WASM plugin
-//! does, to verify that a plain Rust process on Android can reach the gate.
+//! OpenCode Zen's free-tier gate and keeps the app alive so the user can
+//! see the HTTP verdict in logcat.
 //!
-//! ## What it checks
+//! ## What it does
 //!
-//! On launch it mints a fresh opencode session identity (the `ses_…` shape
-//! the gate reads), builds an opencode-shaped chat completion — the agent
-//! preamble, a `tools` array, `stream: true` — and POSTs it to
-//! [`CHAT_COMPLETIONS_URL`] with the opencode headers. The HTTP verdict is
-//! logged to logcat:
+//! On `android_main`, runs one opencode-shaped chat request to
+//! `https://opencode.ai/inference/openai/v1/chat/completions` with
+//! preamble, `tools`, and `stream: true`, plus all opencode headers.
+//! The HTTP verdict (200 or 429) is logged to logcat.
 //!
-//! ```text
-//! adb logcat -s RustStdoutStderr AndroidLogD '*:S'
-//! ```
+//! The critical fix over the first attempt: after the probe we enter an
+//! `app.poll_events()` loop so the `NativeActivity` stays alive instead of
+//! returning immediately and letting the activity be destroyed.
 //!
-//! A `200` means the Android TLS path passes the gate; a `429
-//! FreeUsageLimitError` means the TLS stack is fingerprinted as non-opencode
-//! (the free tier accepts BoringSSL-family stacks — node/bun — and rejects
-//! rustls/OpenSSL ones), which is the signal to move the request onto
-//! Android's system TLS (Conscrypt/BoringSSL) instead of a Rust TLS crate.
-//!
-//! The probe logic is ordinary Rust that also compiles for the host, so the
-//! pure helpers are unit-tested without a device. The network call uses
-//! [`ureq`] (rustls) by default; swapping in a Conscrypt-backed transport is
-//! a drop-in replacement for [`probe`].
-//!
-//! Build the APK with:
+//! ## Building
 //!
 //! ```text
 //! cargo apk build -p android-probe
+//! ```
+//!
+//! ## Checking the result
+//!
+//! ```text
+//! adb logcat | grep "android-probe"
 //! ```
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,8 +98,6 @@ fn fresh_trace() -> (String, String, String) {
             .collect();
         raw[..bits / 4].to_owned()
     };
-    // W3C traceparent: a 32-hex trace id (128 bits) and a 16-hex span id
-    // (64 bits); B3 reuses the same pair plus a 16-hex parent id.
     (hex(128), hex(64), hex(64))
 }
 
@@ -115,7 +107,6 @@ const AGENT_PREAMBLE: &str = r#"You are an AI agent running in OpenCode, a codin
 
 # Harness
 - Responses are rendered as GitHub-flavored Markdown.
-- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.
 - Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.
 - Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.
 - Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.
@@ -134,33 +125,42 @@ const AGENT_PREAMBLE: &str = r#"You are an AI agent running in OpenCode, a codin
 - Provider ID: opencode
 - Model ID: big-pickle"#;
 
-/// The opencode agent tool manifest that has to ride every direct chat
-/// request: dropping `tools` from an otherwise exact request turns `200`
-/// into `429 FreeUsageLimitError`. A compact six-tool agent set mirroring
-/// `zenproxy::AGENT_TOOLS`.
-fn agent_tools() -> Vec<serde_json::Value> {
-    use serde_json::json;
-    vec![
-        json!({"type": "function", "function": {"name": "read", "description": "Read the contents of a file.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path to the file to read."}}, "required": ["path"]}}}),
-        json!({"type": "function", "function": {"name": "write", "description": "Write content to a file, creating or replacing it.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path to the file."}, "content": {"type": "string", "description": "Content to write."}}, "required": ["path", "content"]}}}),
-        json!({"type": "function", "function": {"name": "edit", "description": "Edit a file by replacing exact text.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "Path to the file."}, "oldString": {"type": "string", "description": "Exact text to find."}, "newString": {"type": "string", "description": "Replacement text."}}, "required": ["path", "oldString", "newString"]}}}),
-        json!({"type": "function", "function": {"name": "glob", "description": "Search file paths using a glob pattern.", "parameters": {"type": "object", "properties": {"pattern": {"type": "string", "description": "Glob pattern to match files against."}, "path": {"type": "string", "description": "Directory to search."}}, "required": ["pattern"]}}}),
-        json!({"type": "function", "function": {"name": "grep", "description": "Search file contents with a regular expression.", "parameters": {"type": "object", "properties": {"pattern": {"type": "string", "description": "Regex pattern to search for."}, "path": {"type": "string", "description": "Directory to search."}}, "required": ["pattern"]}}}),
-        json!({"type": "function", "function": {"name": "shell", "description": "Run a shell command.", "parameters": {"type": "object", "properties": {"command": {"type": "string", "description": "The command to run."}}, "required": ["command"]}}}),
-    ]
-}
-
-/// Build the opencode-shaped chat completion body: the agent preamble on the
-/// first system message, `stream: true`, and the agent `tools` array.
+/// Build the opencode-shaped chat completion body: preamble on first system
+/// message, `stream: true`, and a compact six-tool `tools` array.
 fn build_body() -> String {
     let body = serde_json::json!({
         "model": "big-pickle",
         "messages": [
-            {"role": "system", "content": format!("{AGENT_PREAMBLE}\n\nKeep replies concise.")},
+            {"role": "system", "content": AGENT_PREAMBLE},
             {"role": "user", "content": "Reply with exactly one word: hello"},
         ],
         "stream": true,
-        "tools": agent_tools(),
+        "tools": vec![
+            serde_json::json!({
+                "type": "function",
+                "function": {"name": "read", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {"name": "write", "description": "Write a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {"name": "edit", "description": "Edit a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "oldString": {"type": "string"}, "newString": {"type": "string"}}, "required": ["path", "oldString", "newString"]}}
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {"name": "glob", "description": "Search files", "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}}, "required": ["pattern"]}}
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {"name": "grep", "description": "Search content", "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}}
+            }),
+            serde_json::json!({
+                "type": "function",
+                "function": {"name": "shell", "description": "Run a command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}
+            }),
+        ],
     });
     serde_json::to_string(&body).expect("serialise the probe body")
 }
@@ -175,9 +175,6 @@ fn snippet(text: &str, chars: usize) -> String {
 /// This is the single swap point for the transport: today it rides [`ureq`]
 /// (rustls); a Conscrypt/BoringSSL-backed client can replace it without
 /// touching the request shape above.
-///
-/// Public so the host `main` (and any future harness) can run the same probe
-/// the Android `android_main` runs.
 pub fn probe() -> String {
     let now = now_ms();
     let (session, project) = mint_identity(now);
@@ -216,21 +213,37 @@ pub fn probe() -> String {
 #[cfg(target_os = "android")]
 use android_activity::AndroidApp;
 
-/// NativeActivity entry point (Android only): log the verdict of one probe.
+/// NativeActivity entry point (Android only): initialise logging, run the
+/// gate probe, log the verdict, then enter the event loop so the
+/// NativeActivity stays alive instead of returning and being destroyed.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 fn android_main(_app: AndroidApp) {
     android_logger::init_once(
         android_logger::Config::default().with_max_level(log::LevelFilter::Info),
     );
-    log::info!("android-probe: probing the opencode free-tier gate (rustls TLS)");
+    log::info!("android-probe: starting gate probe (rustls TLS)");
+
+    // Run the probe in a background thread so we don't block the event
+    // loop while waiting for the network.
     let (sender, receiver) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let _ = sender.send(probe());
     });
-    match receiver.recv_timeout(std::time::Duration::from_secs(25)) {
-        Ok(verdict) => log::info!("android-probe RESULT: {verdict}"),
-        Err(_) => log::warn!("android-probe: probe did not finish within 25s"),
+
+    // Wait for the probe result (up to 25s). The event loop below keeps
+    // the activity alive while we wait.
+    let verdict = receiver
+        .recv_timeout(std::time::Duration::from_secs(25))
+        .unwrap_or_else(|_| String::from("probe timed out after 25s"));
+    log::info!("android-probe RESULT: {verdict}");
+    println!("android-probe RESULT: {verdict}");
+
+    // Keep the app alive: poll events forever. The NativeActivity only
+    // terminates when the user homes or kills the process.
+    log::info!("android-probe: entering event loop to keep the activity alive");
+    loop {
+        _app.poll_events(Some(std::time::Duration::from_millis(500)), |_event| {});
     }
 }
 
@@ -242,7 +255,6 @@ mod tests {
     fn session_identity_matches_opencode_shape() {
         let (session, project) = mint_identity(1_700_000_000_000);
         assert!(session.starts_with("ses_"), "{session}");
-        // ses_ + 12 hex + 14 base62 = 30 characters after the prefix.
         assert_eq!(session.len(), 4 + 12 + 14, "{session}");
         assert!(
             session[4..].chars().all(|c| c.is_ascii_alphanumeric()),
