@@ -133,9 +133,13 @@ impl<C: Context> StoreWooPlugin<C> {
                     "shop is not configured; call store.configure with {\"base_url\":...} first",
                 )
             })?;
-        String::from_utf8(bytes).map_err(|e| {
-            PluginError::invalid_input("store.configure", format!("base_url is not UTF-8: {e}"))
-        })
+        let config: ShopConfig = serde_json::from_slice(&bytes).map_err(|e| {
+            PluginError::invalid_input(
+                "store.configure",
+                format!("stored shop config is not valid JSON: {e}"),
+            )
+        })?;
+        Ok(config.base_url)
     }
 
     /// Build the WooCommerce Basic auth header from the consumer key/secret
@@ -758,6 +762,7 @@ mod tests {
         let ctx = plugin.context;
         assert!(ctx.requests.iter().any(|(method, url, _)| {
             method == "Get"
+                && url.starts_with("https://shop.example.com/")
                 && url.contains("/wp-json/wc/v3/products")
                 && url.contains("page=1")
                 && url.contains("per_page=5")

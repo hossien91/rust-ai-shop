@@ -66,13 +66,15 @@ impl WasmBridge {
         let manifest_text = std::fs::read_to_string(plugin_dir.join("plugin.toml"))?;
         let manifest: Manifest = toml::from_str(&manifest_text)?;
 
-        // Built-in services (log, storage, secrets) under `data_dir`.
+        // Built-in services (log, storage, secrets) under `data_dir`. Secrets
+        // come from the environment (`AISHOP_SECRET_<NAME>`) so a real store's
+        // consumer key/secret never live in the manifest or in code.
         let registry = kernel::Registry::new();
-        let builtins = host::builtin::install_with(
-            &registry,
-            data_dir,
-            host::builtin::InstallOptions::default(),
-        )?;
+        let options = host::builtin::InstallOptions {
+            secrets: Arc::new(plugin_sdk::EnvSecrets::with_default_prefix()),
+            ..host::builtin::InstallOptions::default()
+        };
+        let builtins = host::builtin::install_with(&registry, data_dir, options)?;
         let services: Arc<dyn RuntimeServices> =
             Arc::new(host::runtime::BuiltinsServices::new(builtins));
 
