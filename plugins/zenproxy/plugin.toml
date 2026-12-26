@@ -1,0 +1,17 @@
+# Zen proxy: OpenCode Zen's free models as a `model` provider. The plugin
+# talks to opencode.ai through the host `http` capability and reads the
+# optional BYOK key from the secret `zen_api_key`; anonymous access uses
+# the public bearer. The host registers this manifest before it loads
+# zenproxy.wasm, and the module reports the same manifest through its
+# `plugin_manifest` export; `plugin_toml_matches_the_manifest` keeps the
+# two in sync.
+id = "zenproxy"
+name = "Zen proxy"
+version = "0.1.0"
+capabilities = ["log", "http:opencode.ai", "secrets"]
+
+# The role this plugin plays for others: callers ask the host's service
+# bridge for `model`, never for this plugin id, so another provider
+# (model-openai, say) can take the role over without touching the caller.
+[provides]
+model = "1.0.0"

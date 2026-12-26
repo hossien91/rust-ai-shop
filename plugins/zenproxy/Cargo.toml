@@ -1,0 +1,29 @@
+[package]
+name = "zenproxy"
+description = "WASM plugin that serves OpenCode Zen's free models as a `model` provider, with health and catalog tools."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lib]
+# A WASM plugin is a dynamic library; on wasm32-wasip1 this produces
+# `zenproxy.wasm`.
+crate-type = ["cdylib"]
+
+[dependencies]
+kernel = { workspace = true }
+plugin-sdk = { path = "../../crates/plugin-sdk", features = ["wasm"] }
+semver = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+# Only the wasm ABI uses the Extism PDK (and base64 for the http body);
+# the native build runs the plain logic.
+[target.'cfg(target_family = "wasm")'.dependencies]
+base64 = "0.23.1"
+extism-pdk = "1.4.1"
+
+[dev-dependencies]
+toml = { workspace = true }

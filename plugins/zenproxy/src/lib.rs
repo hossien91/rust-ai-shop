@@ -1,0 +1,1069 @@
+//! # zenproxy
+//!
+//! WASM plugin that serves OpenCode Zen's free models as a `model` provider
+//! for the rust-ai-shop host. It is the WASM rewrite of the zero-dependency
+//! `zen-proxy` gateway: instead of listening on `127.0.0.1:8787` as a
+//! standalone process, it exposes its surface as plugin tools that the host
+//! (or another plugin, through the service bridge) calls.
+//!
+//! ## What it does
+//!
+//! - [`ZenProxyPlugin::chat`] (`model.chat`): POSTs an OpenAI-shaped chat
+//!   completion to `https://opencode.ai/inference/openai/v1/chat/completions`
+//!   and returns the assistant reply. On `429`/`5xx` it falls back to the
+//!   next free model in the baked catalog (up to [`MAX_CHAT_ATTEMPTS`] tries),
+//!   mirroring upstream's auto-fallback.
+//! - [`ZenProxyPlugin::models`] (`proxy.models`): GETs the live free-model
+//!   catalog from `https://opencode.ai/inference/v1/models` and falls back to
+//!   the baked catalog when upstream is unreachable or the body does not parse.
+//! - [`ZenProxyPlugin::health`] (`proxy.health`): the `/health` contract —
+//!   `{"ok": true, "upstream": "...", "models": N, "source": "live"|"baked"}`
+//!   — answered from inside the app instead of a listener.
+//!
+//! ## Authentication
+//!
+//! Upstream accepts an anonymous bearer (`public`) or the caller's own Zen
+//! key. This plugin reads the secret [`API_KEY_SECRET`] when the `secrets`
+//! capability is granted and falls back to [`DEFAULT_API_KEY`] otherwise.
+//!
+//! ## Layout
+//!
+//! The plugin logic ([`ZenProxyPlugin`]) is ordinary Rust, so it runs natively
+//! in unit tests with a recording [`Context`]; every network call goes through
+//! [`Context::http`], never through a network crate. The Extism entry points
+//! (`plugin_manifest`, `plugin_load`, `plugin_start`, `plugin_stop`,
+//! `plugin_call`) live in the private `abi` module and are compiled only for
+//! wasm targets; the ABI they implement is documented in `plugin_sdk::wasm`.
+//!
+//! Build the artifact with:
+//!
+//! ```text
+//! cd plugins/zenproxy
+//! cargo build --target wasm32-wasip1 --release
+//! ```
+//!
+//! which writes `plugins/zenproxy/target/wasm32-wasip1/release/zenproxy.wasm`
+//! (the plugin's `.cargo/config.toml` keeps the target directory local; from
+//! the workspace root the artifact lands in the workspace `target/`).
+
+#![deny(missing_docs)]
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use kernel::{Capability, Manifest, PluginId};
+use plugin_sdk::{
+    Context, HttpMethod, HttpRequest, LogLevel, Plugin, PluginError, Tool, unsupported,
+};
+use semver::Version;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+#[cfg(target_family = "wasm")]
+mod abi;
+
+/// The chat completions endpoint every completion goes to (OpenCode 2's
+/// inference base).
+pub const CHAT_COMPLETIONS_URL: &str = "https://opencode.ai/inference/openai/v1/chat/completions";
+
+/// The live free-model catalog endpoint. `/models` is served on the document
+/// base, not the inference base.
+pub const MODELS_URL: &str = "https://opencode.ai/inference/v1/models";
+
+/// The inference upstream reported by [`proxy.health`](ZenProxyPlugin::health).
+pub const UPSTREAM_BASE: &str = "https://opencode.ai/inference/openai/v1";
+
+/// Bearer used when no BYOK secret is granted or present: upstream's
+/// anonymous public key.
+pub const DEFAULT_API_KEY: &str = "public";
+
+/// Name of the host secret holding the caller's own Zen key (BYOK). Optional:
+/// anonymous access works without it.
+pub const API_KEY_SECRET: &str = "zen_api_key";
+
+/// User-Agent the free tier expects: managed opencode-shaped UA.
+pub const USER_AGENT: &str = "opencode/latest/0.0.0/cli";
+
+/// How many chat completions to try before giving up: the requested (or
+/// default) model plus free-model fallbacks.
+pub const MAX_CHAT_ATTEMPTS: usize = 3;
+
+/// The free-model catalog baked in as a last resort, mirroring upstream's
+/// `BAKED_MODELS`: the plugin still works when `models.json`/the live catalog
+/// is missing or unreachable.
+pub const BAKED_MODELS: &[&str] = &[
+    "space-bunny-free",
+    "mimo-v2.6-flash-free",
+    "big-pickle",
+    "muse-spark-1.3-contributor-free",
+    "muse-spark-1.2-contributor-free",
+    "nemotron-3.5-lightning-free",
+    "longcat-2.5-preview-free",
+    "step-5-preview-free",
+    "cat-jam-free",
+    "deepseek-v4.1-flash-free",
+    "nemotron-3.5-super-vl-free",
+];
+
+/// Model used when the input omits `model`: the first baked free model.
+pub const DEFAULT_MODEL: &str = BAKED_MODELS[0];
+
+/// Tools this plugin exposes.
+pub const TOOLS: &[Tool] = &[
+    Tool::with_schema(
+        "model.chat",
+        "Send a chat completion request to OpenCode Zen's free models and return the assistant's reply; falls back to the next free model on 429/5xx.",
+        r#"{"type":"object","properties":{"model":{"type":"string","description":"Free-model id; defaults to the first catalog model. Unknown ids are sent as-is."},"messages":{"type":"array","description":"The conversation so far.","items":{"type":"object","properties":{"role":{"type":"string","enum":["system","user","assistant","tool"]},"content":{"type":"string"},"tool_call_id":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"function":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"string"}}},"type":"function"}}}},"required":["role","content"]}},"temperature":{"type":"number","description":"Sampling temperature, 0..=2."},"max_tokens":{"type":"integer","description":"Upper bound on reply tokens."},"tools":{"type":"array","description":"Tools the model may call, in OpenAI's function-tool shape; replies come back as tool_calls."}},"required":["messages"]}"#,
+    ),
+    Tool::with_schema(
+        "proxy.models",
+        "List the free models OpenCode Zen serves: the live catalog when reachable, the baked catalog otherwise.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
+        "proxy.health",
+        "Health check for the Zen upstream: {\"ok\":true,\"upstream\":\"...\",\"models\":N,\"source\":\"live\"|\"baked\"}.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+];
+
+/// One message of the conversation, modelled on the OpenAI chat shape.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    /// Who is speaking: `system`, `user`, `assistant` or `tool`.
+    pub role: String,
+    /// What they said.
+    pub content: String,
+    /// Set on `role: "tool"` messages: the id of the call being answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    /// Set on `assistant` messages that requested tool calls, so the model
+    /// sees its own requests echoed back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+/// The `model.chat` input.
+///
+/// `model` is optional: a missing value becomes [`DEFAULT_MODEL`]. `messages`
+/// is required; `temperature`, `max_tokens` and `tools` are optional and are
+/// omitted from the wire body when absent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChatRequest {
+    /// Free-model id; defaults to [`DEFAULT_MODEL`] when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The conversation so far.
+    pub messages: Vec<ChatMessage>,
+    /// Sampling temperature, `0..=2`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Upper bound on reply tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    /// Tools the model may call, in OpenAI's function-tool shape
+    /// (`{"type":"function","function":{...}}`), passed through verbatim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Vec<Value>>,
+}
+
+/// An assistant turn inside [`Choice`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AssistantMessage {
+    /// The reply text, `null` when the model only called tools.
+    #[serde(default)]
+    pub content: Option<String>,
+    /// Tools the model asked the host to run.
+    #[serde(default)]
+    pub tool_calls: Option<Vec<ToolCall>>,
+}
+
+/// One requested function call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Identifier the host echoes back in the tool result.
+    #[serde(default)]
+    pub id: String,
+    /// What to call.
+    pub function: FunctionCall,
+}
+
+/// The name and JSON-encoded arguments of a tool call.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FunctionCall {
+    /// Tool name.
+    pub name: String,
+    /// Arguments as a JSON string, as OpenAI sends them.
+    pub arguments: String,
+}
+
+/// One alternative the model produced.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Choice {
+    /// The assistant message of this alternative.
+    #[serde(default)]
+    pub message: AssistantMessage,
+    /// Why generation stopped (`stop`, `length`, `tool_calls`, ...).
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+/// Token accounting, passed through when the API reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct Usage {
+    /// Tokens in the prompt.
+    #[serde(default)]
+    pub prompt_tokens: Option<u32>,
+    /// Tokens in the completion.
+    #[serde(default)]
+    pub completion_tokens: Option<u32>,
+    /// Tokens in prompt plus completion.
+    #[serde(default)]
+    pub total_tokens: Option<u32>,
+}
+
+/// What the Zen upstream answers with on `model.chat`. Unknown fields are
+/// ignored, so a newer response shape still parses.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ChatCompletionResponse {
+    /// The alternatives, in the API's order.
+    #[serde(default)]
+    pub choices: Vec<Choice>,
+    /// Token usage, when the API reports it.
+    #[serde(default)]
+    pub usage: Option<Usage>,
+    /// The model that actually answered (differs from the request after a
+    /// fallback), when the API reports it.
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// The `model.chat` output: `content` and `tool_calls` always present (as
+/// `null` when absent), `usage` and `model` only when known.
+#[derive(Debug, Serialize)]
+struct ChatOutput {
+    /// The assistant reply text.
+    content: Option<String>,
+    /// Tools the model asked the host to run.
+    tool_calls: Option<Vec<ToolCall>>,
+    /// Token usage, skipped when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
+    /// The free model that produced the reply, skipped when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+}
+
+/// Extract model ids from a catalog body: `{"data":[{"id":...}]}`,
+/// `{"models":[...]}`, or a bare array of strings/objects. `None` when the
+/// body is not JSON or holds no ids.
+fn catalog_ids(body: &[u8]) -> Option<Vec<String>> {
+    let value: Value = serde_json::from_slice(body).ok()?;
+    let items = if let Some(array) = value.get("data").and_then(Value::as_array) {
+        array
+    } else if let Some(array) = value.get("models").and_then(Value::as_array) {
+        array
+    } else {
+        value.as_array()?
+    };
+    let mut ids = Vec::new();
+    for item in items {
+        match item {
+            Value::String(id) => ids.push(id.clone()),
+            other => {
+                if let Some(id) = other.get("id").and_then(Value::as_str) {
+                    ids.push(id.to_string());
+                }
+            }
+        }
+    }
+    Some(ids)
+}
+
+/// The Zen proxy plugin.
+///
+/// `C` is the [`Context`] the plugin reads its secret and performs its HTTP
+/// calls through. In WASM it is the Extism host adapter; in tests it is a
+/// recording double. The lifecycle hooks use the context the host passes in,
+/// while [`Plugin::call`] (which receives no context) uses the one the plugin
+/// owns.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ZenProxyPlugin<C> {
+    context: C,
+}
+
+impl<C> ZenProxyPlugin<C> {
+    /// Wrap a context.
+    pub fn new(context: C) -> Self {
+        Self { context }
+    }
+}
+
+impl<C: Context> ZenProxyPlugin<C> {
+    /// The bearer for one request: the BYOK secret when the `secrets`
+    /// capability is granted and the secret exists, upstream's anonymous
+    /// [`DEFAULT_API_KEY`] otherwise. A missing secret logs a warning and
+    /// falls back, because anonymous access is a first-class upstream mode.
+    fn authorization(&mut self) -> Result<String, PluginError> {
+        if self.context.granted(&Capability::Secrets) {
+            match self.context.secret(API_KEY_SECRET) {
+                Ok(secret) => {
+                    return Ok(format!(
+                        "Bearer {}",
+                        String::from_utf8_lossy(secret.expose())
+                    ));
+                }
+                Err(error) => {
+                    self.context.log(
+                        LogLevel::Warn,
+                        &format!(
+                            "secret `{API_KEY_SECRET}` unavailable, using the anonymous key: {error}"
+                        ),
+                    )?;
+                }
+            }
+        }
+        Ok(format!("Bearer {DEFAULT_API_KEY}"))
+    }
+
+    /// The wire body for one chat attempt against `model`.
+    fn wire_body(&self, request: &ChatRequest, model: &str) -> Result<Vec<u8>, PluginError> {
+        let mut body = json!({
+            "model": model,
+            "messages": request.messages,
+            "stream": false,
+        });
+        if let Some(temperature) = request.temperature {
+            body["temperature"] = json!(temperature);
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            body["max_tokens"] = json!(max_tokens);
+        }
+        if let Some(tools) = &request.tools {
+            body["tools"] = json!(tools);
+        }
+        serde_json::to_vec(&body).map_err(|error| PluginError::Internal {
+            message: format!("encoding the chat request: {error}"),
+        })
+    }
+
+    /// The next free model to try after `current` failed: the first baked
+    /// model not tried yet, or `current` again when the catalog is exhausted
+    /// (the attempt cap still bounds the loop).
+    fn next_model(&self, current: &str, tried: &[String]) -> String {
+        BAKED_MODELS
+            .iter()
+            .map(|model| (*model).to_string())
+            .find(|model| !tried.contains(model) && model != current)
+            .unwrap_or_else(|| current.to_string())
+    }
+
+    /// Parse `input` as a [`ChatRequest`], POST it to [`CHAT_COMPLETIONS_URL`]
+    /// and serialise the assistant reply as [`ChatOutput`].
+    ///
+    /// On `429` or `5xx` the request is retried against the next free model
+    /// (up to [`MAX_CHAT_ATTEMPTS`] attempts), mirroring upstream's
+    /// auto-fallback. Malformed input is [`PluginError::InvalidInput`]; a
+    /// non-retryable or exhausted failure is [`PluginError::Host`] carrying
+    /// the status and a snippet of the body. Missing capabilities surface as
+    /// [`PluginError::PermissionDenied`] from the context's guards. This never
+    /// panics.
+    pub fn chat(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request: ChatRequest = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(
+                "model.chat",
+                format!("expected a chat completion request: {error}"),
+            )
+        })?;
+        let authorization = self.authorization()?;
+
+        let mut current = request
+            .model
+            .clone()
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let mut tried: Vec<String> = Vec::new();
+        let mut attempts = 0;
+        loop {
+            attempts += 1;
+            let body = self.wire_body(&request, &current)?;
+            let headers = [
+                ("Authorization", authorization.as_str()),
+                ("Content-Type", "application/json"),
+                ("User-Agent", USER_AGENT),
+                ("Accept", "application/json"),
+            ];
+            let response = self.context.http(HttpRequest {
+                method: HttpMethod::Post,
+                url: CHAT_COMPLETIONS_URL,
+                headers: &headers,
+                body: &body,
+            })?;
+            tried.push(current.clone());
+
+            if (200..300).contains(&response.status) {
+                let completion: ChatCompletionResponse = serde_json::from_slice(&response.body)
+                    .map_err(|error| PluginError::Host {
+                        operation: "http",
+                        message: format!("the response body is not a chat completion: {error}"),
+                    })?;
+                let message = completion
+                    .choices
+                    .into_iter()
+                    .next()
+                    .map(|choice| choice.message)
+                    .unwrap_or_default();
+                let output = ChatOutput {
+                    content: message.content,
+                    tool_calls: message.tool_calls,
+                    usage: completion.usage,
+                    model: Some(current.clone()),
+                };
+                return serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
+                    message: format!("encoding the chat output: {error}"),
+                });
+            }
+
+            let retryable = response.status == 429 || response.status >= 500;
+            if !retryable || attempts >= MAX_CHAT_ATTEMPTS {
+                let snippet: String = String::from_utf8_lossy(&response.body)
+                    .chars()
+                    .take(200)
+                    .collect();
+                let status = response.status;
+                return Err(PluginError::Host {
+                    operation: "http",
+                    message: format!("chat completions failed with status {status}: {snippet}"),
+                });
+            }
+            let next = self.next_model(&current, &tried);
+            self.context.log(
+                LogLevel::Warn,
+                &format!(
+                    "model `{current}` failed with status {}; falling back to `{next}`",
+                    response.status
+                ),
+            )?;
+            current = next;
+        }
+    }
+
+    /// GET the live free-model catalog from [`MODELS_URL`]; fall back to
+    /// [`BAKED_MODELS`] when upstream is unreachable or the body does not
+    /// parse. Output: `{"models":[...],"source":"live"|"baked"}`.
+    pub fn models(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let authorization = self.authorization()?;
+        let headers = [
+            ("Authorization", authorization.as_str()),
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/json"),
+        ];
+        let response = self.context.http(HttpRequest {
+            method: HttpMethod::Get,
+            url: MODELS_URL,
+            headers: &headers,
+            body: &[],
+        })?;
+        let live = (200..300)
+            .contains(&response.status)
+            .then(|| catalog_ids(&response.body))
+            .flatten();
+        let output = match live {
+            Some(ids) if !ids.is_empty() => json!({"models": ids, "source": "live"}),
+            _ => json!({"models": BAKED_MODELS, "source": "baked"}),
+        };
+        serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
+            message: format!("encoding the model catalog: {error}"),
+        })
+    }
+
+    /// The `/health` contract, answered from inside the app: GET
+    /// [`MODELS_URL`] and report whether the upstream answered. The body is
+    /// always returned (an unhealthy upstream is a result, not an error):
+    /// `{"ok":bool,"upstream":"...","models":N,"source":"live"|"baked"[,"error":...]}`.
+    pub fn health(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let authorization = self.authorization()?;
+        let headers = [
+            ("Authorization", authorization.as_str()),
+            ("User-Agent", USER_AGENT),
+            ("Accept", "application/json"),
+        ];
+        let response = self.context.http(HttpRequest {
+            method: HttpMethod::Get,
+            url: MODELS_URL,
+            headers: &headers,
+            body: &[],
+        })?;
+        let ok = (200..300).contains(&response.status);
+        let count = if ok {
+            catalog_ids(&response.body)
+                .map(|ids| ids.len())
+                .unwrap_or(BAKED_MODELS.len())
+        } else {
+            BAKED_MODELS.len()
+        };
+        let mut output = json!({
+            "ok": ok,
+            "upstream": UPSTREAM_BASE,
+            "models": count,
+            "source": if ok { "live" } else { "baked" },
+        });
+        if !ok {
+            let snippet: String = String::from_utf8_lossy(&response.body)
+                .chars()
+                .take(200)
+                .collect();
+            output["error"] = json!(format!("status {}: {snippet}", response.status));
+        }
+        serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
+            message: format!("encoding the health result: {error}"),
+        })
+    }
+}
+
+impl<C: Context> Plugin for ZenProxyPlugin<C> {
+    fn manifest() -> Manifest {
+        Manifest {
+            id: PluginId::new("zenproxy").expect("`zenproxy` is a valid plugin id"),
+            name: "Zen proxy".to_string(),
+            version: "0.1.0".parse().expect("`0.1.0` is a valid version"),
+            // The `model` role: callers bridge to the service, not to this
+            // plugin id, so another provider can take the role over.
+            provides: [("model".to_owned(), Version::new(1, 0, 0))].into(),
+            requires: BTreeMap::new(),
+            capabilities: BTreeSet::from([
+                Capability::Log,
+                Capability::Secrets,
+                Capability::Http(vec!["opencode.ai".to_string()]),
+            ]),
+            signature: None,
+            host_min: None,
+            sidecar: None,
+        }
+    }
+
+    fn tools(&self) -> &'static [Tool] {
+        TOOLS
+    }
+
+    fn on_load(&mut self, ctx: &mut dyn Context) -> Result<(), PluginError> {
+        ctx.log(LogLevel::Info, "zenproxy plugin loaded")
+    }
+
+    fn on_start(&mut self, ctx: &mut dyn Context) -> Result<(), PluginError> {
+        ctx.log(LogLevel::Info, "zenproxy plugin started")
+    }
+
+    fn on_stop(&mut self, ctx: &mut dyn Context) -> Result<(), PluginError> {
+        ctx.log(LogLevel::Info, "zenproxy plugin stopped")
+    }
+
+    fn call(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        match tool {
+            "model.chat" => {
+                let output = self.chat(input)?;
+                self.context.log(
+                    LogLevel::Info,
+                    "model.chat produced a completion via a free Zen model",
+                )?;
+                Ok(output)
+            }
+            "proxy.models" => {
+                let output = self.models(input)?;
+                self.context
+                    .log(LogLevel::Info, "proxy.models listed the free-model catalog")?;
+                Ok(output)
+            }
+            "proxy.health" => {
+                let output = self.health(input)?;
+                self.context
+                    .log(LogLevel::Info, "proxy.health checked the Zen upstream")?;
+                Ok(output)
+            }
+            other => Err(unsupported(other)),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::{BTreeSet, VecDeque};
+
+    use kernel::{Capability, Manifest};
+    use plugin_sdk::{
+        Context, HttpMethod, HttpRequest, HttpResponse, LogLevel, Plugin, PluginError, Secret,
+        SpawnRequest, SpawnResult,
+    };
+    use serde_json::{Value, json};
+
+    use super::{
+        API_KEY_SECRET, BAKED_MODELS, ChatRequest, DEFAULT_API_KEY, DEFAULT_MODEL, MODELS_URL,
+        TOOLS, USER_AGENT, ZenProxyPlugin,
+    };
+
+    /// A request the context received, with owned fields so it outlives the
+    /// call that produced it.
+    #[derive(Debug)]
+    struct CapturedRequest {
+        method: HttpMethod,
+        url: String,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    /// A context that records log lines and requests, enforces its capability
+    /// set and replays canned HTTP responses in order.
+    #[derive(Debug)]
+    struct RecordingContext {
+        capabilities: Vec<Capability>,
+        logs: Vec<(LogLevel, String)>,
+        requests: Vec<CapturedRequest>,
+        secret: Option<Vec<u8>>,
+        /// Responses popped in order; the last one is reused when the queue
+        /// runs dry, so a test only queues what it asserts about.
+        responses: VecDeque<HttpResponse>,
+    }
+
+    impl RecordingContext {
+        fn with(capabilities: Vec<Capability>) -> Self {
+            Self {
+                capabilities,
+                logs: Vec::new(),
+                requests: Vec::new(),
+                secret: None,
+                responses: VecDeque::from([HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: br#"{"choices":[]}"#.to_vec(),
+                }]),
+            }
+        }
+
+        fn with_secret(mut self, secret: impl Into<Vec<u8>>) -> Self {
+            self.secret = Some(secret.into());
+            self
+        }
+
+        fn with_responses(mut self, responses: Vec<HttpResponse>) -> Self {
+            self.responses = VecDeque::from(responses);
+            self
+        }
+    }
+
+    impl Context for RecordingContext {
+        fn capabilities(&self) -> &[Capability] {
+            &self.capabilities
+        }
+
+        fn log(&mut self, level: LogLevel, message: &str) -> Result<(), PluginError> {
+            self.require(&Capability::Log)?;
+            self.logs.push((level, message.to_string()));
+            Ok(())
+        }
+
+        fn kv_get(&mut self, _key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+            self.require(&Capability::Kv)?;
+            Ok(None)
+        }
+
+        fn kv_set(&mut self, _key: &str, _value: &[u8]) -> Result<(), PluginError> {
+            self.require(&Capability::Kv)
+        }
+
+        fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
+            let host = request
+                .url
+                .split_once("://")
+                .and_then(|(_, rest)| rest.split('/').next())
+                .unwrap_or(request.url);
+            self.require_http(host)?;
+            self.requests.push(CapturedRequest {
+                method: request.method,
+                url: request.url.to_string(),
+                headers: request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
+                body: request.body.to_vec(),
+            });
+            if self.responses.len() > 1 {
+                Ok(self.responses.pop_front().expect("a queued response"))
+            } else {
+                Ok(self.responses.front().expect("a response").clone())
+            }
+        }
+
+        fn secret(&mut self, name: &str) -> Result<Secret, PluginError> {
+            self.require(&Capability::Secrets)?;
+            match &self.secret {
+                Some(bytes) => Ok(Secret::new(bytes.clone())),
+                None => Err(PluginError::Host {
+                    operation: "secret",
+                    message: format!("no secret named `{name}`"),
+                }),
+            }
+        }
+
+        fn spawn(&mut self, request: SpawnRequest<'_>) -> Result<SpawnResult, PluginError> {
+            Err(PluginError::ApprovalDenied {
+                action: request.program.to_string(),
+            })
+        }
+    }
+
+    /// A context granted everything the manifest asks for, with a test key.
+    fn granted_context() -> RecordingContext {
+        RecordingContext::with(vec![
+            Capability::Log,
+            Capability::Secrets,
+            Capability::Http(vec!["opencode.ai".to_string()]),
+        ])
+        .with_secret("zen-test-key")
+    }
+
+    fn plugin() -> ZenProxyPlugin<RecordingContext> {
+        ZenProxyPlugin::new(granted_context())
+    }
+
+    fn response(status: u16, body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: body.to_vec(),
+        }
+    }
+
+    fn chat_input() -> &'static [u8] {
+        br#"{"messages":[{"role":"user","content":"hi"}]}"#
+    }
+
+    #[test]
+    fn a_200_response_with_content_is_passed_through() {
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![response(
+            200,
+            br#"{"choices":[{"message":{"role":"assistant","content":"Hello!"}}]}"#,
+        )]));
+        let output = plugin.call("model.chat", chat_input()).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], json!("Hello!"));
+        assert_eq!(value["tool_calls"], Value::Null);
+        assert_eq!(value["model"], json!(DEFAULT_MODEL));
+    }
+
+    #[test]
+    fn the_request_targets_the_zen_endpoint_with_anonymous_auth() {
+        let mut plugin = ZenProxyPlugin::new(RecordingContext::with(vec![
+            Capability::Log,
+            Capability::Secrets,
+            Capability::Http(vec!["opencode.ai".to_string()]),
+        ]));
+        plugin.call("model.chat", chat_input()).unwrap();
+        assert_eq!(plugin.context.requests.len(), 1);
+        let request = &plugin.context.requests[0];
+        assert_eq!(request.method, HttpMethod::Post);
+        assert_eq!(
+            request.url,
+            "https://opencode.ai/inference/openai/v1/chat/completions"
+        );
+        let authorization = &request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Authorization")
+            .expect("an Authorization header")
+            .1;
+        assert_eq!(authorization, &format!("Bearer {DEFAULT_API_KEY}"));
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "Content-Type" && value == "application/json")
+        );
+        assert!(
+            request
+                .headers
+                .iter()
+                .any(|(name, value)| name == "User-Agent" && value == USER_AGENT),
+            "the free tier expects an opencode-shaped UA"
+        );
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], json!(DEFAULT_MODEL));
+        assert_eq!(body["messages"][0]["role"], json!("user"));
+        assert_eq!(body["messages"][0]["content"], json!("hi"));
+        assert_eq!(body["stream"], json!(false));
+    }
+
+    #[test]
+    fn a_byok_secret_is_used_when_present() {
+        let mut plugin = plugin();
+        plugin.call("model.chat", chat_input()).unwrap();
+        let request = &plugin.context.requests[0];
+        let authorization = &request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Authorization")
+            .expect("an Authorization header")
+            .1;
+        assert_eq!(authorization, "Bearer zen-test-key");
+    }
+
+    #[test]
+    fn a_429_falls_back_to_the_next_free_model() {
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
+            response(429, br#"{"error":{"message":"FreeUsageLimitError"}}"#),
+            response(
+                200,
+                br#"{"choices":[{"message":{"content":"ok"}}],"model":"big-pickle"}"#,
+            ),
+        ]));
+        let output = plugin.call("model.chat", chat_input()).unwrap();
+        assert_eq!(plugin.context.requests.len(), 2);
+        let first: Value = serde_json::from_slice(&plugin.context.requests[0].body).unwrap();
+        let second: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
+        assert_eq!(first["model"], json!(DEFAULT_MODEL));
+        assert_eq!(second["model"], json!(BAKED_MODELS[1]));
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], json!("ok"));
+        assert_eq!(value["model"], json!(BAKED_MODELS[1]));
+    }
+
+    #[test]
+    fn a_5xx_exhausts_the_fallbacks_and_surfaces() {
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
+            response(503, b"upstream down"),
+            response(502, b"still down"),
+            response(500, b"and down"),
+        ]));
+        let error = plugin.call("model.chat", chat_input()).unwrap_err();
+        assert_eq!(plugin.context.requests.len(), 3, "MAX_CHAT_ATTEMPTS tries");
+        assert!(
+            matches!(
+                &error,
+                PluginError::Host {
+                    operation: "http",
+                    ..
+                }
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("500"), "{error}");
+    }
+
+    #[test]
+    fn a_400_does_not_fall_back() {
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![response(
+            400,
+            br#"{"error":{"message":"bad request"}}"#,
+        )]));
+        let error = plugin.call("model.chat", chat_input()).unwrap_err();
+        assert_eq!(plugin.context.requests.len(), 1);
+        assert!(error.to_string().contains("400"), "{error}");
+    }
+
+    #[test]
+    fn malformed_input_is_invalid_input() {
+        let error = plugin().call("model.chat", b"not json").unwrap_err();
+        assert!(matches!(
+            error,
+            PluginError::InvalidInput { ref tool, .. } if tool == "model.chat"
+        ));
+    }
+
+    #[test]
+    fn a_request_without_messages_is_invalid_input() {
+        let error = plugin()
+            .call("model.chat", br#"{"model":"space-bunny-free"}"#)
+            .unwrap_err();
+        assert!(matches!(error, PluginError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn models_parse_the_live_catalog() {
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![response(
+            200,
+            br#"{"data":[{"id":"big-pickle"},{"id":"iceman-free"}]}"#,
+        )]));
+        let output = plugin.call("proxy.models", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["source"], json!("live"));
+        assert_eq!(value["models"], json!(["big-pickle", "iceman-free"]));
+        let request = &plugin.context.requests[0];
+        assert_eq!(request.method, HttpMethod::Get);
+        assert_eq!(request.url, MODELS_URL);
+    }
+
+    #[test]
+    fn models_fall_back_to_the_baked_catalog() {
+        let mut plugin = ZenProxyPlugin::new(
+            granted_context().with_responses(vec![response(500, b"catalog down")]),
+        );
+        let output = plugin.call("proxy.models", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["source"], json!("baked"));
+        assert_eq!(
+            value["models"].as_array().unwrap().len(),
+            BAKED_MODELS.len()
+        );
+    }
+
+    #[test]
+    fn health_reports_ok_when_upstream_answers() {
+        let mut plugin = ZenProxyPlugin::new(
+            granted_context()
+                .with_responses(vec![response(200, br#"{"data":[{"id":"big-pickle"}]}"#)]),
+        );
+        let output = plugin.call("proxy.health", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["ok"], json!(true));
+        assert_eq!(
+            value["upstream"],
+            json!("https://opencode.ai/inference/openai/v1")
+        );
+        assert_eq!(value["models"], json!(1));
+        assert_eq!(value["source"], json!("live"));
+        assert!(value.get("error").is_none());
+    }
+
+    #[test]
+    fn health_reports_not_ok_when_upstream_fails() {
+        let mut plugin = ZenProxyPlugin::new(
+            granted_context().with_responses(vec![response(503, b"unreachable")]),
+        );
+        let output = plugin.call("proxy.health", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["ok"], json!(false));
+        assert_eq!(value["source"], json!("baked"));
+        assert_eq!(value["models"], json!(BAKED_MODELS.len()));
+        assert!(value["error"].as_str().unwrap().contains("503"));
+    }
+
+    #[test]
+    fn chat_request_parses_the_optional_fields() {
+        let input = br#"{"model":"iceman-free","messages":[{"role":"user","content":"hi"}],"temperature":0.5,"max_tokens":128,"tools":[{"type":"function","function":{"name":"memory.get","parameters":{"type":"object"}}}]}"#;
+        let request: ChatRequest = serde_json::from_slice(input).unwrap();
+        assert_eq!(request.model.as_deref(), Some("iceman-free"));
+        assert_eq!(request.temperature, Some(0.5));
+        assert_eq!(request.max_tokens, Some(128));
+        assert_eq!(request.tools.as_ref().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_unknown_tool_is_refused() {
+        let error = plugin().call("proxy.nope", b"{}").unwrap_err();
+        assert_eq!(
+            error,
+            PluginError::UnsupportedTool {
+                tool: "proxy.nope".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn logging_without_the_log_capability_is_refused() {
+        let mut plugin = ZenProxyPlugin::new(RecordingContext::with(vec![
+            Capability::Secrets,
+            Capability::Http(vec!["opencode.ai".to_string()]),
+        ]));
+        let error = plugin.call("model.chat", chat_input()).unwrap_err();
+        assert_eq!(
+            error,
+            PluginError::PermissionDenied {
+                capability: "log".to_string()
+            }
+        );
+        assert!(plugin.context.logs.is_empty());
+    }
+
+    #[test]
+    fn the_manifest_declares_the_zen_model_identity() {
+        let manifest = ZenProxyPlugin::<RecordingContext>::manifest();
+        assert_eq!(manifest.id.as_str(), "zenproxy");
+        assert_eq!(manifest.name, "Zen proxy");
+        assert_eq!(manifest.version.to_string(), "0.1.0");
+        assert_eq!(
+            manifest
+                .provides
+                .get("model")
+                .map(ToString::to_string)
+                .as_deref(),
+            Some("1.0.0"),
+            "the model role is what other plugins bridge to"
+        );
+        assert_eq!(manifest.provides.len(), 1);
+        assert!(manifest.requires.is_empty());
+        assert_eq!(
+            manifest.capabilities,
+            [
+                Capability::Log,
+                Capability::Secrets,
+                Capability::Http(vec!["opencode.ai".to_string()]),
+            ]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+        );
+        assert!(manifest.signature.is_none());
+        assert!(manifest.host_min.is_none());
+    }
+
+    #[test]
+    fn the_tools_are_namespaced_and_schema_typed() {
+        let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
+        assert_eq!(names, ["model.chat", "proxy.models", "proxy.health"]);
+        let schema: Value = serde_json::from_str(TOOLS[0].input_schema.unwrap()).unwrap();
+        assert_eq!(schema["required"], json!(["messages"]));
+        assert_eq!(
+            schema["properties"]["messages"]["items"]["properties"]["role"]["enum"],
+            json!(["system", "user", "assistant", "tool"])
+        );
+    }
+
+    #[test]
+    fn plugin_toml_matches_the_manifest() {
+        #[derive(serde::Deserialize)]
+        struct PluginToml {
+            id: String,
+            name: String,
+            version: String,
+            capabilities: Vec<String>,
+            provides: std::collections::BTreeMap<String, String>,
+        }
+
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/plugin.toml")).unwrap();
+        let file: PluginToml = toml::from_str(&text).unwrap();
+        let manifest: Manifest = ZenProxyPlugin::<RecordingContext>::manifest();
+
+        assert_eq!(file.id, manifest.id.as_str());
+        assert_eq!(file.name, manifest.name);
+        assert_eq!(file.version, manifest.version.to_string());
+        let manifest_provides: std::collections::BTreeMap<String, String> = manifest
+            .provides
+            .iter()
+            .map(|(name, version)| (name.clone(), version.to_string()))
+            .collect();
+        assert_eq!(file.provides, manifest_provides);
+        // Both sides sorted: `plugin.toml` lists the capabilities in the
+        // order the spec writes them, the manifest in `Capability` order.
+        let mut from_file = file.capabilities;
+        from_file.sort();
+        let mut from_manifest: Vec<String> = manifest
+            .capabilities
+            .iter()
+            .map(|capability| capability.to_string())
+            .collect();
+        from_manifest.sort();
+        assert_eq!(from_file, from_manifest);
+    }
+
+    #[test]
+    fn the_api_key_secret_is_named() {
+        assert_eq!(API_KEY_SECRET, "zen_api_key");
+    }
+
+    #[test]
+    fn baked_or_live_catalog_shape() {
+        // The baked catalog is upstream's list, ids only.
+        assert!(BAKED_MODELS.iter().all(|id| !id.is_empty()));
+        // `models.json`-shaped bodies parse through `catalog_ids`.
+        let ids = super::catalog_ids(br#"{"models":["a-free","b-free"]}"#).unwrap();
+        assert_eq!(ids, ["a-free", "b-free"]);
+    }
+}
