@@ -270,13 +270,14 @@ jobs:
           } >> "$GITHUB_ENV"
       # Plugins are built by the script's own cargo invocations (per
       # plugin dir, honoring each plugins/<dir>/.cargo/config.toml
-      # target-dir). Explicit pre-build:
-      #   cargo build -p zenproxy -p store-woo -p agent \
-      #     --target wasm32-wasip1 --release
-      # Package names verified against plugins/*/Cargo.toml; all three
-      # (zenproxy, store-woo, agent) are cdylib wasm plugins with a
-      # plugin.toml, so none is dropped. The script reuses these
-      # artifacts and stages them; host-android is built in-script:
+      # target-dir). Explicit pre-build of every workspace wasm plugin:
+      #   cargo build --target wasm32-wasip1 --release   (in each plugin dir)
+      # Full embedded set (11 WASM plugins): zenproxy, store-woo, agent,
+      # hello-tool, model-openai, mcp, mcp-server (not a workspace
+      # member; the script builds it standalone), tool-fs, tool-logs,
+      # tool-shell, tool-system. storage-sqlite is a native sidecar and
+      # is intentionally not embedded. Package/id pairs are listed in
+      # the script's PLUGIN_SPECS. host-android is built in-script:
       #   cargo build -p host-android --target aarch64-linux-android --release
       - name: Build embedded APK (host .so + wasm plugins + Gradle)
         env:

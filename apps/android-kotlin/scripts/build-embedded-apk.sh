@@ -55,7 +55,7 @@
 #                                     (fails if they are missing).
 #   EMBEDDED_SKIP_GRADLE=1            stage only; do not run Gradle.
 #   EMBEDDED_RUN_UNIT_TESTS=1         also run :app:testDebugUnitTest.
-#   EMBEDDED_PLUGINS="zenproxy store-woo agent"
+#   EMBEDDED_PLUGINS="zenproxy store-woo agent hello-tool model-openai mcp mcp-server tool-fs tool-logs tool-shell tool-system"
 #                                     override the plugin list. Each
 #                                     entry is "<package>:<dir>:<id>"
 #                                     or just "<package>" (dir/id are
@@ -99,8 +99,14 @@ command -v cargo >/dev/null 2>&1 || die "cargo not found on PATH (install Rust/r
 #     artifact: store_woo.wasm ('-' -> '_' in the file name)
 #   agent      pkg=agent       dir=plugins/agent      id=agent
 #     artifact: agent.wasm (cdylib; plugin.toml exists and matches)
-# agent IS included: it has a cdylib lib + plugin.toml (id "agent").
-# If a future plugin has no cdylib/wasm, remove it here and from CI.
+#   hello-tool/model-openai/mcp/mcp-server/tool-* : every remaining
+#     cdylib WASM plugin under plugins/ (verified 2026-12-27).
+# storage-sqlite is excluded: native sidecar, not wasm (see below).
+# Full project set: every WASM (cdylib) plugin in plugins/ is embedded.
+# storage-sqlite is deliberately excluded: it is a native sidecar binary
+# ([sidecar] in its manifest), not a wasm32 module, and the embedded host
+# uses the built-in JSONL storage instead. mcp-server is included even
+# though it is not a workspace member (its dir builds standalone).
 if [ -n "${EMBEDDED_PLUGINS:-}" ]; then
   # shellcheck disable=SC2206
   PLUGIN_SPECS=($EMBEDDED_PLUGINS)
@@ -109,6 +115,14 @@ else
     "zenproxy:plugins/zenproxy:zenproxy"
     "store-woo:plugins/store-woo:store-woo"
     "agent:plugins/agent:agent"
+    "hello-tool:plugins/hello-tool:hello"
+    "model-openai:plugins/model-openai:model-openai"
+    "mcp:plugins/mcp:mcp"
+    "mcp-server:plugins/mcp-server:mcp-server"
+    "tool-fs:plugins/tool-fs:tool-fs"
+    "tool-logs:plugins/tool-logs:tool-logs"
+    "tool-shell:plugins/tool-shell:tool-shell"
+    "tool-system:plugins/tool-system:tool-system"
   )
 fi
 
