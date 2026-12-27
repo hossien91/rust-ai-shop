@@ -48,7 +48,9 @@ enum class QuickSetting {
 /**
  * Hamburger drawer: **quick settings** (design 01-main F / 04-settings-quick A).
  *
- * Right-side panel with the harness title, one row per quick destination and
+ * Left-side panel (its LTR drawer anchors "start" to the left edge,
+ * where the hamburger button sits) with the harness title, one row per
+ * quick destination and
  * the full-settings button pinned to the bottom. Every row carries a live
  * subtitle so the drawer answers "what is configured?" without opening a page.
  */
@@ -63,7 +65,9 @@ fun QuickSettingsDrawer(
     mcpSummary: String,
     modifier: Modifier = Modifier,
 ) {
-    Column(modifier.fillMaxSize()) {
+    // Opaque surface background: the panel must read as a solid sheet,
+    // not a transparent overlay over the content behind it.
+    Column(modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
         // Gradient header with the app title and a close affordance.
         Row(
             modifier = modifier
