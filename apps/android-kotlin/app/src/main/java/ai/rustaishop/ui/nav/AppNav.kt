@@ -1,11 +1,17 @@
 package ai.rustaishop.ui.nav
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.DrawerPosition
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -27,7 +33,12 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -40,8 +51,13 @@ import ai.rustaishop.ui.components.ShopTab
 import ai.rustaishop.ui.components.TopBar
 import ai.rustaishop.ui.drawer.DrawerContent
 import ai.rustaishop.ui.drawer.DrawerViewModel
+import ai.rustaishop.ui.drawer.ProxyUiState
+import ai.rustaishop.ui.drawer.QuickSetting
+import ai.rustaishop.ui.drawer.QuickSettingsDrawer
 import ai.rustaishop.ui.shop.ShopScreen
 import ai.rustaishop.ui.shop.ShopViewModel
+import ai.rustaishop.ui.theme.ShopCyan
+import ai.rustaishop.ui.theme.ShopPrimaryDark
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -58,6 +74,13 @@ import kotlinx.serialization.json.jsonPrimitive
  * in-process Rust bridge (`core/NativeBackend`) at startup, so there is no
  * credential to enter and nothing is kept in UI state.
  */
+/**
+ * Which panel the drawer shows: the hamburger opens quick settings
+ * (design 01-main F), the three-dot button opens sessions + proxy
+ * (design 01-main E). They are two sides of the same drawer shell.
+ */
+private enum class DrawerMode { Quick, Sessions }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AppNav(client: ApiClient) {
@@ -65,6 +88,9 @@ fun AppNav(client: ApiClient) {
     val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableStateOf(ShopTab.Chat) }
     var showSettings by remember { mutableStateOf(false) }
+    var drawerMode by remember { mutableStateOf(DrawerMode.Quick) }
+    var proxyState by remember { mutableStateOf(ProxyUiState.Idle) }
+    var quickPage by remember { mutableStateOf<QuickSetting?>(null) }
 
     val chatViewModel: ChatViewModel = viewModel(
         factory = ChatViewModel.factory(client, agentRunner = { task, sessionId, onSteps ->
@@ -74,21 +100,69 @@ fun AppNav(client: ApiClient) {
     val shopViewModel: ShopViewModel = viewModel(factory = ShopViewModel.factory(client))
     val drawerViewModel: DrawerViewModel = viewModel(factory = DrawerViewModel.factory(client))
     val chatState by chatViewModel.state.collectAsStateWithLifecycle()
+    val drawerStateUi by drawerViewModel.state.collectAsStateWithLifecycle()
+
+    /** Open the drawer on the side the design puts it on. */
+    fun openDrawer(mode: DrawerMode) {
+        drawerMode = mode
+        scope.launch { if (drawerState.isClosed) drawerState.open() else drawerState.close() }
+    }
 
     ModalNavigationDrawer(
         drawerState = drawerState,
+        drawerPosition = if (drawerMode == DrawerMode.Sessions) DrawerPosition.End else DrawerPosition.Start,
         drawerContent = {
-            ModalDrawerSheet {
-                Column(Modifier.padding(14.dp)) {
-                    Text("🌀 هارنس فروشگاه", style = MaterialTheme.typography.titleMedium, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
-                }
-                DrawerContent(
-                    viewModel = drawerViewModel,
-                    onSessionSelected = { session ->
-                        chatViewModel.selectSession(session.id, session.title)
+            when (drawerMode) {
+                // Hamburger: quick settings (design 01-main F / 04 A).
+                DrawerMode.Quick -> QuickSettingsDrawer(
+                    onOpen = { dest ->
+                        quickPage = dest
                         scope.launch { drawerState.close() }
                     },
+                    onClose = { scope.launch { drawerState.close() } },
+                    providerSummary = "${chatState.models.size} مدل · ${chatState.selectedModelLabel} فعال",
+                    pluginSummary = "${drawerStateUi.plugins.size} پلاگین · ${drawerStateUi.plugins.count { it.enabled }} فعال",
+                    skillSummary = "ابزارهای تعریف‌شده از GET /tools",
+                    logSummary = "رخدادهای هارنس و پلاگین‌ها",
+                    mcpSummary = "سرورها و ابزارهای خارجی",
                 )
+                // Three-dot: sessions + proxy relay (design 01-main E).
+                DrawerMode.Sessions -> ModalDrawerSheet(drawerContainerColor = MaterialTheme.colorScheme.surface) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().background(
+                            Brush.horizontalGradient(listOf(ShopPrimaryDark, Color(0xFF3B82F6), ShopCyan)),
+                        ).padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text("⋮ منو", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold, color = Color.White, modifier = Modifier.weight(1f))
+                        IconButton(onClick = { scope.launch { drawerState.close() } }, modifier = Modifier.size(28.dp).clip(RoundedCornerShape(9.dp)).background(Color.White.copy(alpha = 0.16f))) {
+                            Icon(Icons.Filled.Close, contentDescription = "بستن", tint = Color.White, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                    DrawerContent(
+                        viewModel = drawerViewModel,
+                        onSessionSelected = { session ->
+                            chatViewModel.selectSession(session.id, session.title)
+                            scope.launch { drawerState.close() }
+                        },
+                        proxyState = proxyState,
+                        onProxyToggle = {
+                            proxyState = when (proxyState) {
+                                // No aether relay in this build: connect honestly
+                                // fails instead of pretending to be green.
+                                ProxyUiState.Connecting -> ProxyUiState.Failed
+                                ProxyUiState.Failed -> ProxyUiState.Idle
+                                else -> ProxyUiState.Connecting
+                            }
+                            if (proxyState == ProxyUiState.Connecting) {
+                                scope.launch {
+                                    kotlinx.coroutines.delay(1_200)
+                                    if (proxyState == ProxyUiState.Connecting) proxyState = ProxyUiState.Failed
+                                }
+                            }
+                        },
+                    )
+                }
             }
         },
     ) {
@@ -100,8 +174,8 @@ fun AppNav(client: ApiClient) {
                         selectedTab = tab
                         if (tab == ShopTab.Assistant) showSettings = true
                     },
-                    onMenuClick = { scope.launch { if (drawerState.isClosed) drawerState.open() else drawerState.close() } },
-                    onMoreClick = { scope.launch { if (drawerState.isClosed) drawerState.open() else drawerState.close() } },
+                    onMenuClick = { scope.launch { openDrawer(DrawerMode.Quick) } },
+                    onMoreClick = { scope.launch { openDrawer(DrawerMode.Sessions) } },
                     modelLabel = chatState.selectedModelId,
                 )
             },
