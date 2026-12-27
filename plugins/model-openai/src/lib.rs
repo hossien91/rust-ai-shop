@@ -428,12 +428,11 @@ impl<C: Context> ModelPlugin<C> {
             });
         }
 
-        let value: serde_json::Value = serde_json::from_slice(&response.body).map_err(|error| {
-            PluginError::Host {
+        let value: serde_json::Value =
+            serde_json::from_slice(&response.body).map_err(|error| PluginError::Host {
                 operation: "GET /models",
                 message: format!("response was not JSON: {error}"),
-            }
-        })?;
+            })?;
         let ids: Vec<String> = model_ids(&value);
         if ids.is_empty() {
             return Err(PluginError::Host {
@@ -1078,7 +1077,8 @@ mod tests {
     fn list_models_reads_both_response_shapes() {
         // OpenAI's `{"data":[{"id":…}]}`.
         let mut openai = ModelPlugin::new(
-            configured("key").with_response(200, br#"{"data":[{"id":"gpt-4o-mini"},{"id":"gpt-4o"}]}"#),
+            configured("key")
+                .with_response(200, br#"{"data":[{"id":"gpt-4o-mini"},{"id":"gpt-4o"}]}"#),
         );
         let value: Value = serde_json::from_slice(&openai.list_models(b"{}").unwrap()).unwrap();
         assert_eq!(value["models"].as_array().unwrap().len(), 2);
@@ -1119,7 +1119,8 @@ mod tests {
         let mut plugin = ModelPlugin::new(configured(""));
         let config: Value = serde_json::from_slice(&plugin.config_json().unwrap()).unwrap();
         assert_eq!(
-            config["secret"], json!("openai_api_key"),
+            config["secret"],
+            json!("openai_api_key"),
             "the UI writes the key straight to the Keystore, so it must be told the entry name"
         );
         assert_eq!(config["name"], json!("OpenAI"));
