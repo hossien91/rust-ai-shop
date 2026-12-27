@@ -2,11 +2,13 @@ package ai.rustaishop.ui.nav
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -15,6 +17,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -32,6 +35,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -49,6 +53,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import ai.rustaishop.core.ApiClient
+import ai.rustaishop.core.CallResult
+import ai.rustaishop.core.LogEntryDto
 import ai.rustaishop.ui.chat.ChatScreen
 import ai.rustaishop.ui.chat.ChatViewModel
 import ai.rustaishop.ui.chat.ToolStepUi
@@ -92,6 +98,8 @@ fun AppNav(client: ApiClient, startError: String? = null) {
     // The providers row opens a real picker over the live /v1/models catalog
     // instead of closing the drawer on a destination that does not exist.
     var providersOpen by remember { mutableStateOf(false) }
+    // Same for the logs row: the host's JSONL log through `logs.read`.
+    var logsOpen by remember { mutableStateOf(false) }
 
     val chatViewModel: ChatViewModel = viewModel(
         factory = ChatViewModel.factory(client, agentRunner = { task, sessionId, onSteps ->
@@ -115,7 +123,13 @@ fun AppNav(client: ApiClient, startError: String? = null) {
 
     fun onQuickSetting(setting: QuickSetting) {
         scope.launch { quickDrawerState.close() }
-        if (setting == QuickSetting.Providers) providersOpen = true
+        when (setting) {
+            QuickSetting.Providers -> providersOpen = true
+            QuickSetting.Logs -> logsOpen = true
+            // Skills, MCP and full settings still have no destination screen;
+            // they close the drawer rather than pretend to navigate.
+            else -> Unit
+        }
     }
 
     // Sheet side follows the layout direction. Theme.kt forces RTL for the
@@ -245,6 +259,10 @@ fun AppNav(client: ApiClient, startError: String? = null) {
             onDismiss = { providersOpen = false },
         )
     }
+
+    if (logsOpen) {
+        LogsDialog(client = client, onDismiss = { logsOpen = false })
+    }
 }
 
 /**
@@ -329,6 +347,107 @@ private fun ProvidersDialog(
             }
         },
         confirmButton = { TextButton(onClick = onReload) { Text("تازه‌سازی") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("بستن") } },
+    )
+}
+
+/**
+ * "لاگ‌ها" row: the host's structured log through `logs.read`.
+ *
+ * Served by the `tool-logs` plugin over the same `POST /call` bridge as every
+ * other tool — no separate log endpoint. When the bundle is not shipped the
+ * server answers with its own "no loaded plugin provides the tool" message,
+ * so the row reports a cause instead of showing an empty list.
+ */
+@Composable
+private fun LogsDialog(client: ApiClient, onDismiss: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var entries by remember { mutableStateOf<List<LogEntryDto>?>(null) }
+    var errorFa by remember { mutableStateOf<String?>(null) }
+    var loading by remember { mutableStateOf(true) }
+
+    suspend fun load() {
+        loading = true
+        errorFa = null
+        when (val r = client.logs(limit = 200)) {
+            is CallResult.Ok -> entries = r.value
+            is CallResult.Error -> {
+                entries = null
+                errorFa = r.messageFa
+            }
+            is CallResult.ApprovalRequired -> errorFa = "خطای غیرمنتظره در دریافت لاگ‌ها."
+        }
+        loading = false
+    }
+
+    LaunchedEffect(Unit) { load() }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("لاگ‌های هسته") },
+        text = {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp)
+                    .verticalScroll(rememberScrollState()),
+            ) {
+                if (loading) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        CircularProgressIndicator(Modifier.size(16.dp))
+                        Text("در حال خواندن…", style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+                errorFa?.let { msg ->
+                    Text(
+                        msg,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(bottom = 6.dp),
+                    )
+                }
+                if (!loading && errorFa == null && entries.isNullOrEmpty()) {
+                    Text(
+                        "لاگی ثبت نشده است.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 6.dp),
+                    )
+                }
+                entries?.forEach { entry ->
+                    val tone = when (entry.level?.lowercase()) {
+                        "error" -> MaterialTheme.colorScheme.error
+                        "warn", "warning" -> MaterialTheme.colorScheme.tertiary
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    Row(
+                        Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Text(
+                            entry.timestamp.orEmpty().take(19),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Text(
+                            entry.level.orEmpty().uppercase(),
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = tone,
+                        )
+                        Text(
+                            entry.message.orEmpty(),
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { scope.launch { load() } }) { Text("تازه‌سازی") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("بستن") } },
     )
 }

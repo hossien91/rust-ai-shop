@@ -276,3 +276,11 @@ data class ToolInfo(
     @SerialName("input_schema") val inputSchema: JsonElement? = null,
     val writes: Boolean = false,
 )
+
+/** One structured entry from `logs.read` — the host's JSONL log. */
+@Serializable
+data class LogEntryDto(
+    val level: String? = null,
+    val message: String? = null,
+    val timestamp: String? = null,
+)

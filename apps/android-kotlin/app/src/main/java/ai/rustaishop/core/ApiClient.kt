@@ -276,6 +276,32 @@ class ApiClient(
 
     suspend fun fetchModels(): CallResult<List<ModelInfo>> = models()
 
+    /**
+     * `GET /logs?limit=N` — the host's structured log, served by the
+     * `tool-logs` plugin through its registered route, i.e. the same
+     * `try_plugin_route` path as `/products/{id}`.
+     *
+     * [CallResult.Error] also covers "no route for GET /logs", which is what
+     * the UI shows when the bundle is not shipped.
+     */
+    suspend fun logs(limit: Int = 100): CallResult<List<LogEntryDto>> = withContext(Dispatchers.IO) {
+        val request = authedRequest("/logs?limit=$limit").get().build()
+        try {
+            client.newCall(request).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = resp.parseJsonOrNull(text)
+                if (resp.code !in 200..299) {
+                    return@use CallResult.Error(httpError(resp.code, root?.errorText()))
+                }
+                val result = root?.get("result")
+                    ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                CallResult.Ok(json.decodeFromJsonElement(ListSerializer(LogEntryDto.serializer()), result))
+            }
+        } catch (e: IOException) {
+            CallResult.Error(ApiError.Network(e.toUserMessage()))
+        }
+    }
+
     // ------------------------------------------------------------------
     // store-woo tools (via /call; writes go through the approval gate)
     // ------------------------------------------------------------------

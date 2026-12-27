@@ -35,11 +35,14 @@ use std::collections::BTreeSet;
 mod abi;
 
 /// Tools this plugin exposes.
-pub const TOOLS: &[Tool] = &[Tool::with_schema(
-    "logs.read",
-    "Read structured log entries and return them as JSON.",
-    r#"{"type":"object","properties":{"limit":{"type":"integer","description":"Maximum number of entries to return"}},"required":[]}"#,
-)];
+pub const TOOLS: &[Tool] = &[
+    Tool::with_schema(
+        "logs.read",
+        "Read structured log entries and return them as JSON.",
+        r#"{"type":"object","properties":{"limit":{"type":"integer","description":"Maximum number of entries to return"}},"required":[]}"#,
+    ),
+    Tool::new("logs.tools.list", "List this plugin's tools."),
+];
 
 /// The logs service plugin: dispatches `logs.read` through the
 /// host's [`Context::log_read`].
@@ -51,6 +54,7 @@ impl<C: Context> Plugin for ToolLogsPlugin<C> {
     fn call(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         match tool {
             "logs.read" => self.read(input),
+            "logs.tools.list" => self.tools_list(),
             _ => Err(unsupported(tool)),
         }
     }
@@ -95,6 +99,26 @@ impl<C: Context> ToolLogsPlugin<C> {
             })).collect::<Vec<_>>(),
         });
         Ok(serde_json::to_vec(&result).unwrap_or_default())
+    }
+
+    /// List this plugin's tools (`logs.tools.list`).
+    ///
+    /// The host's bridge discovers a plugin's tools by calling
+    /// `<role>.tools.list` — `logs` here — so without this entry the plugin
+    /// loads fine but contributes no tools and `logs.read` is unreachable
+    /// over `POST /call`.
+    fn tools_list(&mut self) -> Result<Vec<u8>, PluginError> {
+        let tools: Vec<Value> = TOOLS
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_vec(&serde_json::json!({ "tools": tools })).unwrap_or_default())
     }
 }
 
@@ -231,6 +255,26 @@ mod tests {
         let mut plugin = ToolLogsPlugin::new(ctx);
         let error = plugin.call("logs.unknown", br#"{}"#).unwrap_err();
         assert!(matches!(error, PluginError::UnsupportedTool { .. }));
+    }
+
+    #[test]
+    fn tools_list_returns_every_tool() {
+        // The host's bridge builds its routing index from this list: an
+        // entry missing here means the tool cannot be reached over /call.
+        let ctx = RecordingContext {
+            log_read_calls: vec![],
+        };
+        let mut plugin = ToolLogsPlugin::new(ctx);
+        let output = plugin.call("logs.tools.list", b"{}").unwrap();
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+        let names: Vec<&str> = parsed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"logs.read"));
+        assert!(names.contains(&"logs.tools.list"));
     }
 
     #[test]

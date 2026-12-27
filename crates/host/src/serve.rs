@@ -571,7 +571,7 @@ fn try_plugin_route(
         // Build the tool input: path params + query params + JSON body.
         let mut input = json!({});
         for (key, value) in &path_params {
-            input[key] = json!(value);
+            input[key] = param_value(value);
         }
 
         // Query parameters (from the `?key=value` part of the URL).
@@ -579,7 +579,7 @@ fn try_plugin_route(
             let query = &path[query_start + 1..];
             for pair in query.split('&') {
                 if let Some((key, value)) = pair.split_once('=') {
-                    input[key] = json!(value);
+                    input[key] = param_value(value);
                 }
             }
         }
@@ -655,6 +655,20 @@ fn try_plugin_route(
     }
 
     None
+}
+
+/// A path or query segment as JSON.
+///
+/// Route parameters arrive as text, but the tools that receive them read ids
+/// and pagination with `Value::as_i64`/`as_u64`: passing `"42"` as a string
+/// made `require_id` reject every `/products/{id}` call with "missing
+/// required `id`". A segment that parses as an integer becomes one; anything
+/// else stays a string so names, statuses and search terms are untouched.
+fn param_value(raw: &str) -> Value {
+    match raw.parse::<i64>() {
+        Ok(int) => json!(int),
+        Err(_) => json!(raw),
+    }
 }
 
 /// Match a path pattern like `/products/{id}` against an actual path
@@ -1156,6 +1170,50 @@ mod tests {
         let approvals = Approvals::new();
         let (status, _) = route(&backend, &approvals, "GET", "/nope", b"");
         assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn plugin_route_params_reach_the_tool_typed() {
+        // Path and query segments arrive as text, but tools read ids and
+        // pagination with `as_i64`/`as_u64` — a string "42" made every
+        // /products/{id} call fail with "missing required `id`".
+        struct Routed;
+        impl ToolBackend for Routed {
+            fn call(&self, _tool: &str, input: &[u8]) -> Result<Vec<u8>, String> {
+                Ok(input.to_vec())
+            }
+            fn tools(&self) -> Vec<Value> {
+                Vec::new()
+            }
+            fn routes(&self) -> Vec<plugin_sdk::Route> {
+                vec![
+                    plugin_sdk::Route::new(
+                        "GET".to_string(),
+                        "/products/{id}".to_string(),
+                        "store.products.get".to_string(),
+                    ),
+                    plugin_sdk::Route::new(
+                        "GET".to_string(),
+                        "/logs".to_string(),
+                        "logs.read".to_string(),
+                    ),
+                ]
+            }
+        }
+        let approvals = Approvals::new();
+
+        let (status, value) = route(&Routed, &approvals, "GET", "/products/42", b"");
+        assert_eq!(status, 200);
+        assert_eq!(value["result"]["id"], 42);
+
+        let (status, value) = route(&Routed, &approvals, "GET", "/logs?limit=5", b"");
+        assert_eq!(status, 200);
+        assert_eq!(value["result"]["limit"], 5);
+
+        // Non-numeric segments stay strings: names, statuses, search terms.
+        let (status, value) = route(&Routed, &approvals, "GET", "/products/abc", b"");
+        assert_eq!(status, 200);
+        assert_eq!(value["result"]["id"], "abc");
     }
 
     #[test]
