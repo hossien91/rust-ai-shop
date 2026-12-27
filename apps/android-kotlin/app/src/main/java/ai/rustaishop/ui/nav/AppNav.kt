@@ -7,11 +7,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material3.DrawerPosition
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -24,8 +23,6 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -46,7 +43,6 @@ import ai.rustaishop.core.ApiClient
 import ai.rustaishop.ui.chat.ChatScreen
 import ai.rustaishop.ui.chat.ChatViewModel
 import ai.rustaishop.ui.chat.ToolStepUi
-import ai.rustaishop.ui.components.SettingsField
 import ai.rustaishop.ui.components.ShopTab
 import ai.rustaishop.ui.components.TopBar
 import ai.rustaishop.ui.drawer.DrawerContent
@@ -65,16 +61,6 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 /**
- * App shell: shared TopBar (hamburger | چت/فروشگاه/دستیار | ⋮) per
- * design/screens/01-main.html, stops drawer with sessions+plugins,
- * and a simple tab switch (no heavy navigation graph needed for MVP;
- * Navigation Compose is on the classpath if routes grow).
- *
- * All screens share ONE ApiClient. The bearer token is minted by the
- * in-process Rust bridge (`core/NativeBackend`) at startup, so there is no
- * credential to enter and nothing is kept in UI state.
- */
-/**
  * Which panel the drawer shows: the hamburger opens quick settings
  * (design 01-main F), the three-dot button opens sessions + proxy
  * (design 01-main E). They are two sides of the same drawer shell.
@@ -87,10 +73,8 @@ fun AppNav(client: ApiClient) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableStateOf(ShopTab.Chat) }
-    var showSettings by remember { mutableStateOf(false) }
     var drawerMode by remember { mutableStateOf(DrawerMode.Quick) }
     var proxyState by remember { mutableStateOf(ProxyUiState.Idle) }
-    var quickPage by remember { mutableStateOf<QuickSetting?>(null) }
 
     val chatViewModel: ChatViewModel = viewModel(
         factory = ChatViewModel.factory(client, agentRunner = { task, sessionId, onSteps ->
@@ -102,7 +86,6 @@ fun AppNav(client: ApiClient) {
     val chatState by chatViewModel.state.collectAsStateWithLifecycle()
     val drawerStateUi by drawerViewModel.state.collectAsStateWithLifecycle()
 
-    /** Open the drawer on the side the design puts it on. */
     fun openDrawer(mode: DrawerMode) {
         drawerMode = mode
         scope.launch { if (drawerState.isClosed) drawerState.open() else drawerState.close() }
@@ -110,15 +93,10 @@ fun AppNav(client: ApiClient) {
 
     ModalNavigationDrawer(
         drawerState = drawerState,
-        drawerPosition = if (drawerMode == DrawerMode.Sessions) DrawerPosition.End else DrawerPosition.Start,
         drawerContent = {
             when (drawerMode) {
-                // Hamburger: quick settings (design 01-main F / 04 A).
                 DrawerMode.Quick -> QuickSettingsDrawer(
-                    onOpen = { dest ->
-                        quickPage = dest
-                        scope.launch { drawerState.close() }
-                    },
+                    onOpen = { scope.launch { drawerState.close() } },
                     onClose = { scope.launch { drawerState.close() } },
                     providerSummary = "${chatState.models.size} مدل · ${chatState.selectedModelLabel} فعال",
                     pluginSummary = "${drawerStateUi.plugins.size} پلاگین · ${drawerStateUi.plugins.count { it.enabled }} فعال",
@@ -126,7 +104,6 @@ fun AppNav(client: ApiClient) {
                     logSummary = "رخدادهای هارنس و پلاگین‌ها",
                     mcpSummary = "سرورها و ابزارهای خارجی",
                 )
-                // Three-dot: sessions + proxy relay (design 01-main E).
                 DrawerMode.Sessions -> ModalDrawerSheet(drawerContainerColor = MaterialTheme.colorScheme.surface) {
                     Row(
                         modifier = Modifier.fillMaxWidth().background(
@@ -148,8 +125,6 @@ fun AppNav(client: ApiClient) {
                         proxyState = proxyState,
                         onProxyToggle = {
                             proxyState = when (proxyState) {
-                                // No aether relay in this build: connect honestly
-                                // fails instead of pretending to be green.
                                 ProxyUiState.Connecting -> ProxyUiState.Failed
                                 ProxyUiState.Failed -> ProxyUiState.Idle
                                 else -> ProxyUiState.Connecting
@@ -170,10 +145,7 @@ fun AppNav(client: ApiClient) {
             topBar = {
                 TopBar(
                     selectedTab = selectedTab,
-                    onTabSelected = { tab ->
-                        selectedTab = tab
-                        if (tab == ShopTab.Assistant) showSettings = true
-                    },
+                    onTabSelected = { selectedTab = it },
                     onMenuClick = { scope.launch { openDrawer(DrawerMode.Quick) } },
                     onMoreClick = { scope.launch { openDrawer(DrawerMode.Sessions) } },
                     modelLabel = chatState.selectedModelId,
@@ -181,19 +153,10 @@ fun AppNav(client: ApiClient) {
             },
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
-                when {
-                    showSettings -> SettingsPlaceholder(
-                        onBack = { showSettings = false; selectedTab = ShopTab.Chat },
-                    )
-                    selectedTab == ShopTab.Chat -> ChatScreen(viewModel = chatViewModel)
-                    selectedTab == ShopTab.Shop -> ShopScreen(
-                        viewModel = shopViewModel,
-                        onOpenSettings = { showSettings = true },
-                    )
-                    else -> AssistantPlaceholder(
-                        onOpenSettings = { showSettings = true },
-                        onOpenShop = { selectedTab = ShopTab.Shop },
-                    )
+                when (selectedTab) {
+                    ShopTab.Chat -> ChatScreen(viewModel = chatViewModel)
+                    ShopTab.Shop -> ShopScreen(viewModel = shopViewModel)
+                    ShopTab.Assistant -> AssistantPlaceholder(onOpenShop = { selectedTab = ShopTab.Shop })
                 }
             }
         }
@@ -202,60 +165,19 @@ fun AppNav(client: ApiClient) {
 
 /**
  * Assistant tab stub (design 03-assistant is a later phase). Kept honest:
- * it only links to the real shop + settings instead of faking data.
+ * it only links to the real shop instead of faking data.
  */
 @Composable
-private fun AssistantPlaceholder(onOpenSettings: () -> Unit, onOpenShop: () -> Unit) {
+private fun AssistantPlaceholder(onOpenShop: () -> Unit) {
     Column(Modifier.fillMaxSize().padding(16.dp)) {
-        Text("دستیار", style = MaterialTheme.typography.headlineSmall, fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+        Text("دستیار", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
         Text(
-            "صفحهٔ دستیار در فاز بعد (طرح 03-assistant) اضافه می‌شود. فعلاً از تب فروشگاه یا تنظیمات استفاده کنید.",
+            "صفحهٔ دستیار در فاز بعد (طرح 03-assistant) اضافه می‌شود. فعلاً از تب فروشگاه استفاده کنید.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(vertical = 8.dp),
         )
         TextButton(onClick = onOpenShop) { Text("رفتن به فروشگاه") }
-        TextButton(onClick = onOpenSettings) { Text("تنظیمات اتصال") }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun SettingsPlaceholder(onBack: () -> Unit) {
-    val snackbar = remember { SnackbarHostState() }
-    Scaffold(
-        topBar = {
-            TopAppBar(
-                title = { Text("تنظیمات اتصال") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) { Text("‹", style = MaterialTheme.typography.headlineSmall) }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-            )
-        },
-        snackbarHost = { SnackbarHost(snackbar) },
-    ) { padding ->
-        Column(Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
-            Text(
-                "اتصال به هاست (serve.rs): آدرس پایه و توکن Bearer.",
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-            // The bridge is in-process and mints its own token, so there is no
-            // credential to enter and nothing to store in the Keystore.
-            SettingsField(
-                label = "توکن اتصال (Bearer)",
-                value = "خودکار — بدون تنظیم",
-                modifier = Modifier.padding(top = 12.dp),
-            )
-            Icon(Icons.Filled.Settings, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(
-                "برنامه خودش به پل داخلی وصل می‌شود و توکن را می‌سازد؛ نیازی به رمز یا توکن دستی نیست. آدرس پیش‌فرض: 127.0.0.1:8080 (روی دستگاه/شبیه‌ساز).",
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 12.dp),
-            )
-        }
     }
 }
 
