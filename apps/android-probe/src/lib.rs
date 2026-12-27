@@ -233,7 +233,6 @@ mod android_ui {
     jni::bind_java_type! {
         HttpsURLConnection => "javax.net.ssl.HttpsURLConnection",
         type_map {
-            Integer => "java.lang.Integer",
             InputStream => "java.io.InputStream",
             OutputStream => "java.io.OutputStream",
         },
@@ -247,7 +246,10 @@ mod android_ui {
             fn get_input_stream() -> InputStream,
             fn get_error_stream() -> InputStream,
             fn disconnect(),
-            fn get_response_code() -> Integer,
+            // `getResponseCode()` returns a primitive int, not a boxed
+            // Integer — binding it as `Integer` yields the wrong JNI
+            // descriptor and a NoSuchMethodError at runtime.
+            fn get_response_code() -> i32,
         }
     }
     jni::bind_java_type! {
@@ -262,12 +264,6 @@ mod android_ui {
         methods {
             fn write(byte: i32),
             fn close(),
-        }
-    }
-    jni::bind_java_type! {
-        Integer => "java.lang.Integer",
-        methods {
-            fn int_value() -> i32,
         }
     }
 
@@ -322,12 +318,7 @@ mod android_ui {
             }
             out.close(env)?;
 
-            let code_obj = conn.get_response_code(env)?;
-            let code = if code_obj.is_null() {
-                0
-            } else {
-                code_obj.int_value(env)?
-            };
+            let code = conn.get_response_code(env)?;
 
             let stream = if (200..400).contains(&code) {
                 conn.get_input_stream(env)?
@@ -349,11 +340,7 @@ mod android_ui {
             }
             conn.disconnect(env)?;
 
-            let verdict = if code == 0 {
-                format!("no HTTP response (conscrypt) — {}", snippet(&text, 300))
-            } else {
-                format!("HTTP {code} (conscrypt) — {}", snippet(&text, 300))
-            };
+            let verdict = format!("HTTP {code} (conscrypt) — {}", snippet(&text, 300));
             Ok(verdict)
         })
         .unwrap_or_else(|err| format!("request error (conscrypt) — {err:?}"))
