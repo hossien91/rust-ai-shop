@@ -52,6 +52,9 @@ fun SettingsHomeScreen(
     client: ApiClient,
     onBack: () -> Unit,
     onOpenStoreSettings: () -> Unit,
+    onOpenStoreProducts: () -> Unit,
+    onOpenStoreOrders: () -> Unit,
+    onOpenStoreReports: () -> Unit,
     onOpenAgentSettings: () -> Unit,
     onOpenDataSettings: () -> Unit,
     onOpenProviderSettings: () -> Unit,
@@ -102,6 +105,9 @@ fun SettingsHomeScreen(
 
     val rows = listOf(
         SettingRowUi("🛒", "فروشگاه", "آدرس ووکامرس · کلیدها فقط در Keystore", onClick = onOpenStoreSettings),
+        SettingRowUi("📦", "محصولات", "لیست، جستجو و مدیریت محصولات", onClick = onOpenStoreProducts),
+        SettingRowUi("🧾", "سفارشات", "لیست سفارشات و تغییر وضعیت", onClick = onOpenStoreOrders),
+        SettingRowUi("📊", "گزارشات", "KPIها، فروش و آمار فروشگاه", onClick = onOpenStoreReports),
         SettingRowUi("🤖", "Provider مدل", providerSummary, onClick = onOpenProviderSettings),
         SettingRowUi(
             "🧠",

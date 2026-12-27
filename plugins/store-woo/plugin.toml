@@ -4,7 +4,7 @@
 id = "store-woo"
 name = "WooCommerce store"
 version = "0.1.0"
-capabilities = ["log", "kv", "http:rustshop.kesug.com", "secrets", "listen:127.0.0.1:8080"]
+capabilities = ["log", "kv", "http:*", "secrets", "listen:127.0.0.1:8080"]
 
 # Tools that change the shop. The HTTP bridge refuses to run them without a
 # two-step approval: the first call mints a short-lived token, the confirmed

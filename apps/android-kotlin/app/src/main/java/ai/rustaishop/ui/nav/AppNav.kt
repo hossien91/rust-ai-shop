@@ -75,6 +75,9 @@ import ai.rustaishop.ui.settings.ProviderSettingsScreen
 import ai.rustaishop.ui.settings.ProvidersScreen
 import ai.rustaishop.ui.settings.SettingsHomeScreen
 import ai.rustaishop.ui.settings.StoreSettingsScreen
+import ai.rustaishop.ui.settings.StoreProductsScreen
+import ai.rustaishop.ui.settings.StoreOrdersScreen
+import ai.rustaishop.ui.settings.StoreReportsScreen
 import ai.rustaishop.ui.shop.ShopScreen
 import ai.rustaishop.ui.shop.ShopViewModel
 import ai.rustaishop.ui.theme.ShopCyan
@@ -263,6 +266,15 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                     onOpenStoreSettings = {
                                         settingsPage = SettingsPage.StoreSettings
                                     },
+                                    onOpenStoreProducts = {
+                                        settingsPage = SettingsPage.StoreProducts
+                                    },
+                                    onOpenStoreOrders = {
+                                        settingsPage = SettingsPage.StoreOrders
+                                    },
+                                    onOpenStoreReports = {
+                                        settingsPage = SettingsPage.StoreReports
+                                    },
                                     onOpenProviderSettings = {
                                         settingsPage = SettingsPage.ProviderSettings
                                     },
@@ -273,6 +285,18 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                     onOpenAppearance = { settingsPage = SettingsPage.Appearance },
                                 )
                                 SettingsPage.StoreSettings -> StoreSettingsScreen(
+                                    client = client,
+                                    onBack = { settingsPage = SettingsPage.Full },
+                                )
+                                SettingsPage.StoreProducts -> StoreProductsScreen(
+                                    client = client,
+                                    onBack = { settingsPage = SettingsPage.Full },
+                                )
+                                SettingsPage.StoreOrders -> StoreOrdersScreen(
+                                    client = client,
+                                    onBack = { settingsPage = SettingsPage.Full },
+                                )
+                                SettingsPage.StoreReports -> StoreReportsScreen(
                                     client = client,
                                     onBack = { settingsPage = SettingsPage.Full },
                                 )
@@ -330,6 +354,9 @@ private enum class SettingsPage {
     Plugins,
     Full,
     StoreSettings,
+    StoreProducts,
+    StoreOrders,
+    StoreReports,
     ProviderSettings,
     AgentSettings,
     DataSettings,

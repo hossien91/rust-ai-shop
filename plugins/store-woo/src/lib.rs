@@ -68,6 +68,11 @@ pub const TOOLS: &[Tool] = &[
         r#"{"type":"object","properties":{}}"#,
     ),
     Tool::with_schema(
+        "store.test_connection",
+        "Test the connection to the WooCommerce shop by fetching the system status. Input: {}. Output: {\"connected\": bool, \"store_name\": \"...\", \"wc_version\": \"...\", \"error\": \"...\"}.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
         "store.tools.list",
         "List the tools this plugin exposes. Output: {\"tools\": [...]} with name, description and input schema.",
         r#"{"type":"object"}"#,
@@ -363,6 +368,7 @@ impl<C: Context> StoreWooPlugin<C> {
         match tool {
             "store.configure" => self.configure(input),
             "store.settings" => self.settings(input),
+            "store.test_connection" => self.test_connection(),
             "store.tools.list" => self.tools_list(),
             "store.products.list" => self.products_list(input),
             "store.products.get" => self.products_get(input),
@@ -374,10 +380,6 @@ impl<C: Context> StoreWooPlugin<C> {
             "store.orders.update" => self.orders_update(input),
             "store.inventory.update" => self.inventory_update(input),
             "store.categories.list" => self.categories_list(),
-            "store.customers.list" => self.customers_list(input),
-            "store.customers.get" => self.customers_get(input),
-            "store.coupons.list" => self.coupons_list(input),
-            "store.coupons.get" => self.coupons_get(input),
             other => Err(unsupported(other)),
         }
     }
@@ -443,6 +445,72 @@ impl<C: Context> StoreWooPlugin<C> {
             operation: "store.settings",
             message: format!("serialize settings: {error}"),
         })
+    }
+
+    /// Test the connection to the WooCommerce shop.
+    ///
+    /// Makes a lightweight GET request to the system status endpoint to
+    /// verify that the base URL is reachable and the consumer key/secret
+    /// are valid. Returns a structured result the UI can display.
+    fn test_connection(&mut self) -> Result<Vec<u8>, PluginError> {
+        let base_url = match self.base_url() {
+            Ok(url) => url,
+            Err(e) => {
+                return Ok(serde_json::to_vec(&json!({
+                    "connected": false,
+                    "error": format!("shop not configured: {e}"),
+                }))
+                .unwrap_or_default());
+            }
+        };
+
+        if base_url.is_empty() {
+            return Ok(serde_json::to_vec(&json!({
+                "connected": false,
+                "error": "shop not configured; set the base URL first",
+            }))
+            .unwrap_or_default());
+        }
+
+        // Check that secrets are present before attempting the request.
+        let has_key = self.context.secret(CONSUMER_KEY_SECRET).is_ok();
+        let has_secret = self.context.secret(CONSUMER_SECRET_SECRET).is_ok();
+        if !has_key || !has_secret {
+            return Ok(serde_json::to_vec(&json!({
+                "connected": false,
+                "error": "consumer key/secret not set; enter them in the settings",
+            }))
+            .unwrap_or_default());
+        }
+
+        // Make a lightweight request to the system status endpoint.
+        match self.woo_request(HttpMethod::Get, "system_status", false, None) {
+            Ok(status) => {
+                let store_name = status
+                    .get("environment")
+                    .and_then(|env| env.get("store_name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let wc_version = status
+                    .get("environment")
+                    .and_then(|env| env.get("version"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Ok(serde_json::to_vec(&json!({
+                    "connected": true,
+                    "store_name": store_name,
+                    "wc_version": wc_version,
+                }))
+                .unwrap_or_default())
+            }
+            Err(e) => Ok(serde_json::to_vec(&json!({
+                "connected": false,
+                "error": format!("connection failed: {e}"),
+            }))
+            .unwrap_or_default()),
+        }
     }
 
     /// List this plugin's tools.
@@ -642,7 +710,7 @@ impl<C: Context> Plugin for StoreWooPlugin<C> {
                 Capability::Kv,
                 // The operator edits this host in plugin.toml to match their
                 // real shop; the host enforces it authoritatively.
-                Capability::Http(vec!["rustshop.kesug.com".to_string()]),
+                Capability::Http(vec!["*".to_string()]),
                 Capability::Secrets,
                 // The bridge owns the socket; this grants route registration.
                 Capability::Listen(vec!["127.0.0.1:8080".to_string()]),

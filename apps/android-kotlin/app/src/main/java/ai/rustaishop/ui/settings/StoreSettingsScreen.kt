@@ -59,6 +59,8 @@ fun StoreSettingsScreen(
     var errorFa by remember { mutableStateOf<String?>(null) }
     var noticeFa by remember { mutableStateOf<String?>(null) }
     var saving by remember { mutableStateOf(false) }
+    var testing by remember { mutableStateOf(false) }
+    var testResult by remember { mutableStateOf<String?>(null) }
 
     var storeId by remember { mutableStateOf<String?>(null) }
     var baseUrl by remember { mutableStateOf("") }
@@ -106,6 +108,39 @@ fun StoreSettingsScreen(
                 loading = false
             }
             is CallResult.ApprovalRequired -> loading = false
+        }
+    }
+
+    fun testConnection() {
+        val id = storeId ?: return
+        scope.launch {
+            testing = true
+            testResult = null
+            when (val result = client.call(
+                tool = "store.test_connection",
+                input = buildJsonObject {},
+                serializer = JsonObject.serializer(),
+                plugin = id,
+            )) {
+                is CallResult.Ok -> {
+                    val config = result.value.jsonObject
+                    val connected = config["connected"]?.jsonPrimitive?.contentOrNull == "true"
+                    if (connected) {
+                        val storeName = config["store_name"]?.jsonPrimitive?.contentOrNull ?: ""
+                        val wcVersion = config["wc_version"]?.jsonPrimitive?.contentOrNull ?: ""
+                        testResult = "✅ اتصال برقرار شد${if (storeName.isNotEmpty()) " — $storeName" else ""}${if (wcVersion.isNotEmpty()) " (WooCommerce $wcVersion)" else ""}"
+                    } else {
+                        val error = config["error"]?.jsonPrimitive?.contentOrNull ?: "خطای ناشناخته"
+                        testResult = "❌ $error"
+                    }
+                    testing = false
+                }
+                is CallResult.Error -> {
+                    testing = false
+                    testResult = "❌ ${result.messageFa}"
+                }
+                is CallResult.ApprovalRequired -> testing = false
+            }
         }
     }
 
@@ -240,19 +275,21 @@ fun StoreSettingsScreen(
             )
         }
 
-        // No plugin exposes a connection check, so this cannot be wired.
+        // Test connection button - now enabled!
         PrimaryButton(
-            text = "تست اتصال",
+            text = if (testing) "در حال تست…" else "تست اتصال",
             modifier = Modifier.padding(top = 14.dp),
-            enabled = false,
-            onClick = {},
+            enabled = !testing && storeId != null && baseUrl.isNotBlank(),
+            onClick = { testConnection() },
         )
-        Text(
-            "تست اتصال هنوز مسیر HTTP ندارد؛ هیچ افزونه‌ای ابزار بررسی اتصال ندارد.",
-            style = MaterialTheme.typography.labelSmall,
-            color = ShopMuted,
-            modifier = Modifier.padding(top = 6.dp),
-        )
+        testResult?.let { result ->
+            Text(
+                result,
+                style = MaterialTheme.typography.bodySmall,
+                color = if (result.startsWith("✅")) ShopPrimaryDark else MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(top = 6.dp),
+            )
+        }
 
         PrimaryButton(
             text = if (saving) "در حال ذخیره…" else "ذخیره",
