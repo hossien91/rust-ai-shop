@@ -366,7 +366,11 @@ mod android_ui {
             let mut text = String::new();
             if !stream.is_null() {
                 let mut bytes = Vec::new();
-                loop {
+                // Cap the read: a streaming (SSE) 200 answer can stay open for
+                // tens of seconds while the model reasons, and the probe only
+                // needs a snippet to confirm the verdict — not the whole body.
+                const MAX_BODY_BYTES: usize = 8192;
+                while bytes.len() < MAX_BODY_BYTES {
                     let b = stream.read(env)?;
                     if b == -1 {
                         break;
