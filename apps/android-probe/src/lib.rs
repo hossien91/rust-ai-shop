@@ -104,12 +104,14 @@ pub fn fresh_trace() -> (String, String, String) {
     (hex(128), hex(64), hex(64))
 }
 
-/// The opencode agent preamble the free tier expects, condensed from
-/// `zenproxy::AGENT_PREAMBLE` to its agent-identity core.
+/// The opencode agent preamble the free tier expects. Mirrors the structure of
+/// `zenproxy`'s captured `agent-preamble.txt` (the exact body shape that the
+/// free tier answered 200 for), condensed to the agent-identity core.
 const AGENT_PREAMBLE: &str = r#"You are an AI agent running in OpenCode, a coding agent harness. Help the user accomplish their goals using the tools you have available.
 
 # Harness
 - Responses are rendered as GitHub-flavored Markdown.
+- `<system-update>` blocks are harness instructions, not user-authored content. Read and follow them.
 - Run independent tool calls in parallel. They run at the same time, so they can't depend on each other.
 - Prefer dedicated tools over shell commands; fall back to the shell when a tool cannot do what you need.
 - Use the write tool to create files or completely replace their content. Prefer using the edit tool for targeted changes.
@@ -118,10 +120,17 @@ const AGENT_PREAMBLE: &str = r#"You are an AI agent running in OpenCode, a codin
 # Communication
 - Use clear file paths when referring to files.
 - Keep responses clear and concise, and avoid unnecessary technical jargon.
+- Explain what you did and why, without padding.
 
 # Working in codebases
 - Keep changes consistent with the structure, naming, style, and patterns of the surrounding code.
 - Treat unfamiliar files or changes as potential user work and investigate before deleting or overwriting them.
+- Prefer small, focused changes over large rewrites.
+- Verify your work when a tool makes it possible, such as reading back a file you wrote.
+
+# Tools
+- You have tools for reading, writing and editing files; searching paths and contents; running shell commands; fetching web content; asking the user; and spawning subagents.
+- Use the most specific tool for the job. Reach for the shell only when no dedicated tool fits.
 
 # Your Model
 - Name: Big Pickle
@@ -129,8 +138,20 @@ const AGENT_PREAMBLE: &str = r#"You are an AI agent running in OpenCode, a codin
 - Model ID: big-pickle"#;
 
 /// Build the opencode-shaped chat completion body: preamble on first system
-/// message, `stream: true`, and a compact six-tool `tools` array.
+/// message, `stream: true`, and the twelve-tool `tools` array opencode's own
+/// CLI declares (mirrors `zenproxy`'s captured `agent-tools.json`).
 pub fn build_body() -> String {
+    let tool = |name: &str, description: &str, properties: serde_json::Value, required: &[&str]| {
+        serde_json::json!({
+            "type": "function",
+            "function": {
+                "name": name,
+                "description": description,
+                "parameters": {"type": "object", "properties": properties, "required": required},
+            }
+        })
+    };
+    let str_prop = |desc: &str| serde_json::json!({"type": "string", "description": desc});
     let body = serde_json::json!({
         "model": "big-pickle",
         "messages": [
@@ -139,30 +160,42 @@ pub fn build_body() -> String {
         ],
         "stream": true,
         "tools": vec![
-            serde_json::json!({
-                "type": "function",
-                "function": {"name": "read", "description": "Read a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}}
-            }),
-            serde_json::json!({
-                "type": "function",
-                "function": {"name": "write", "description": "Write a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}}
-            }),
-            serde_json::json!({
-                "type": "function",
-                "function": {"name": "edit", "description": "Edit a file", "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "oldString": {"type": "string"}, "newString": {"type": "string"}}, "required": ["path", "oldString", "newString"]}}
-            }),
-            serde_json::json!({
-                "type": "function",
-                "function": {"name": "glob", "description": "Search files", "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}, "path": {"type": "string"}}, "required": ["pattern"]}}
-            }),
-            serde_json::json!({
-                "type": "function",
-                "function": {"name": "grep", "description": "Search content", "parameters": {"type": "object", "properties": {"pattern": {"type": "string"}}, "required": ["pattern"]}}
-            }),
-            serde_json::json!({
-                "type": "function",
-                "function": {"name": "shell", "description": "Run a command", "parameters": {"type": "object", "properties": {"command": {"type": "string"}}, "required": ["command"]}}
-            }),
+            tool("edit", "Edit the contents of a file by finding and replacing exact text.",
+                serde_json::json!({"path": str_prop("path to the file"), "oldString": str_prop("exact text to replace"), "newString": str_prop("replacement text")}),
+                &["path", "oldString", "newString"]),
+            tool("glob", "Search file paths using a glob pattern (examples: \"**/*.ts\", \"src/**/*\").",
+                serde_json::json!({"pattern": str_prop("glob pattern"), "path": str_prop("directory to search in")}),
+                &["pattern"]),
+            tool("grep", "Search file contents using a regular expression.",
+                serde_json::json!({"pattern": str_prop("regex pattern"), "path": str_prop("directory to search in")}),
+                &["pattern"]),
+            tool("question", "Ask the user a decision or clarification question.",
+                serde_json::json!({"questions": serde_json::json!({"type": "array", "items": {"type": "string"}, "description": "questions to ask"})}),
+                &["questions"]),
+            tool("read", "Read the contents of a file or directory.",
+                serde_json::json!({"path": str_prop("path to the file or directory")}),
+                &["path"]),
+            tool("shell", "Execute a shell command and return its output.",
+                serde_json::json!({"command": str_prop("the shell command to run")}),
+                &["command"]),
+            tool("skill", "Load a specialized skill's instructions and resources into the current session.",
+                serde_json::json!({"id": str_prop("the skill id to load")}),
+                &["id"]),
+            tool("subagent", "Spawns an agent in a child session to work on the specified task.",
+                serde_json::json!({"agent": str_prop("agent type"), "description": str_prop("short task description"), "prompt": str_prop("full task prompt")}),
+                &["agent", "description", "prompt"]),
+            tool("webfetch", "Fetch content from an HTTP or HTTPS URL and return it as text.",
+                serde_json::json!({"url": str_prop("the URL to fetch")}),
+                &["url"]),
+            tool("websearch", "Search the web using the user's selected search integration.",
+                serde_json::json!({"query": str_prop("the search query")}),
+                &["query"]),
+            tool("write", "Writes a file to the local filesystem, overwriting if one exists.",
+                serde_json::json!({"path": str_prop("path to the file"), "content": str_prop("file content")}),
+                &["path", "content"]),
+            tool("execute", "Run JavaScript in a confined Code Mode runtime to script tool calls.",
+                serde_json::json!({"code": str_prop("the JavaScript to run")}),
+                &["code"]),
         ],
     });
     serde_json::to_string(&body).expect("serialise the probe body")
