@@ -67,7 +67,9 @@ import ai.rustaishop.ui.drawer.DrawerViewModel
 import ai.rustaishop.ui.drawer.ProxyUiState
 import ai.rustaishop.ui.drawer.QuickSetting
 import ai.rustaishop.ui.drawer.QuickSettingsDrawer
+import ai.rustaishop.ui.settings.AgentSettingsScreen
 import ai.rustaishop.ui.settings.AppearanceScreen
+import ai.rustaishop.ui.settings.DataSettingsScreen
 import ai.rustaishop.ui.settings.PluginsScreen
 import ai.rustaishop.ui.settings.ProviderSettingsScreen
 import ai.rustaishop.ui.settings.ProvidersScreen
@@ -264,10 +266,20 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                     onOpenProviderSettings = {
                                         settingsPage = SettingsPage.ProviderSettings
                                     },
+                                    onOpenAgentSettings = {
+                                        settingsPage = SettingsPage.AgentSettings
+                                    },
+                                    onOpenDataSettings = { settingsPage = SettingsPage.DataSettings },
                                     onOpenAppearance = { settingsPage = SettingsPage.Appearance },
                                 )
                                 SettingsPage.StoreSettings -> StoreSettingsScreen(
                                     client = client,
+                                    onBack = { settingsPage = SettingsPage.Full },
+                                )
+                                SettingsPage.AgentSettings -> AgentSettingsScreen(
+                                    onBack = { settingsPage = SettingsPage.Full },
+                                )
+                                SettingsPage.DataSettings -> DataSettingsScreen(
                                     onBack = { settingsPage = SettingsPage.Full },
                                 )
                                 SettingsPage.ProviderSettings -> ProviderSettingsScreen(
@@ -319,6 +331,8 @@ private enum class SettingsPage {
     Full,
     StoreSettings,
     ProviderSettings,
+    AgentSettings,
+    DataSettings,
     Appearance,
 }
 

@@ -135,6 +135,12 @@ internal fun Seg(
     selectedIndex: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
+    /**
+     * `false` renders the control in place but inert. A setting with no
+     * route behind it still has to be visible — hiding it would leave the
+     * page silently incomplete — but it must not look tappable.
+     */
+    enabled: Boolean = true,
 ) {
     Row(
         modifier = modifier.fillMaxWidth(),
@@ -146,9 +152,23 @@ internal fun Seg(
                 modifier = Modifier
                     .weight(1f)
                     .clip(RoundedCornerShape(12.dp))
-                    .background(if (on) ShopPrimary else MaterialTheme.colorScheme.surface)
-                    .border(1.5.dp, if (on) ShopPrimary else ShopLine, RoundedCornerShape(12.dp))
-                    .clickable { onSelect(index) }
+                    .background(
+                        when {
+                            !enabled -> MaterialTheme.colorScheme.surfaceContainer
+                            on -> ShopPrimary
+                            else -> MaterialTheme.colorScheme.surface
+                        },
+                    )
+                    .border(
+                        1.5.dp,
+                        when {
+                            !enabled -> ShopLine
+                            on -> ShopPrimary
+                            else -> ShopLine
+                        },
+                        RoundedCornerShape(12.dp),
+                    )
+                    .then(if (enabled) Modifier.clickable { onSelect(index) } else Modifier)
                     .padding(vertical = 8.dp, horizontal = 4.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -156,7 +176,11 @@ internal fun Seg(
                     label,
                     fontSize = 10.5.sp,
                     fontWeight = FontWeight.Bold,
-                    color = if (on) Color.White else ShopMuted,
+                    color = when {
+                        !enabled -> ShopMuted
+                        on -> Color.White
+                        else -> ShopMuted
+                    },
                 )
             }
         }

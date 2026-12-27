@@ -34,10 +34,8 @@ import ai.rustaishop.core.CallResult
 import ai.rustaishop.core.ThemeMode
 import ai.rustaishop.core.TextSize
 import ai.rustaishop.ui.theme.ShopChip
-import ai.rustaishop.ui.theme.ShopInput
 import ai.rustaishop.ui.theme.ShopLine
 import ai.rustaishop.ui.theme.ShopMuted
-import ai.rustaishop.ui.theme.ShopPrimaryDark
 
 /**
  * Frame A of `design/screens/05-settings-full.html`: the settings home that
@@ -54,6 +52,8 @@ fun SettingsHomeScreen(
     client: ApiClient,
     onBack: () -> Unit,
     onOpenStoreSettings: () -> Unit,
+    onOpenAgentSettings: () -> Unit,
+    onOpenDataSettings: () -> Unit,
     onOpenProviderSettings: () -> Unit,
     onOpenAppearance: () -> Unit,
     modifier: Modifier = Modifier,
@@ -61,7 +61,6 @@ fun SettingsHomeScreen(
     var query by remember { mutableStateOf("") }
     var providerSummary by remember { mutableStateOf("در حال خواندن…") }
     var pluginCount by remember { mutableStateOf<Int?>(null) }
-    var noteFa by remember { mutableStateOf<String?>(null) }
 
     LaunchedEffect(Unit) {
         when (val result = client.providers()) {
@@ -104,12 +103,18 @@ fun SettingsHomeScreen(
     val rows = listOf(
         SettingRowUi("🛒", "فروشگاه", "آدرس ووکامرس · کلیدها فقط در Keystore", onClick = onOpenStoreSettings),
         SettingRowUi("🤖", "Provider مدل", providerSummary, onClick = onOpenProviderSettings),
-        SettingRowUi("🧠", "رفتار ایجنت", "دسترسی، سیاست تأیید و حافظهٔ نشست") {
-            noteFa = "صفحهٔ «رفتار ایجنت» هنوز ساخته نشده؛ به‌زودی از همین‌جا."
-        },
-        SettingRowUi("🗄️", "داده و حریم خصوصی", "لاگ‌ها، audit و پشتیبان") {
-            noteFa = "صفحهٔ «داده و حریم خصوصی» هنوز ساخته نشده؛ به‌زودی از همین‌جا."
-        },
+        SettingRowUi(
+            "🧠",
+            "رفتار ایجنت",
+            "دسترسی، سیاست تأیید و حافظهٔ نشست",
+            onClick = onOpenAgentSettings,
+        ),
+        SettingRowUi(
+            "🗄️",
+            "داده و حریم خصوصی",
+            "ذخیره‌سازی، نگه‌داری لاگ و پشتیبان",
+            onClick = onOpenDataSettings,
+        ),
         SettingRowUi("🎨", "ظاهر", appearanceSummary, onClick = onOpenAppearance),
     )
 
@@ -147,15 +152,6 @@ fun SettingsHomeScreen(
                 style = MaterialTheme.typography.bodyMedium,
                 color = ShopMuted,
                 modifier = Modifier.padding(top = 12.dp),
-            )
-        }
-
-        noteFa?.let { message ->
-            Text(
-                message,
-                style = MaterialTheme.typography.bodySmall,
-                color = ShopPrimaryDark,
-                modifier = Modifier.padding(top = 10.dp),
             )
         }
 
