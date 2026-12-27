@@ -43,18 +43,59 @@ mod abi;
 /// Model used when the input omits `model`.
 pub const DEFAULT_MODEL: &str = "gpt-4o-mini";
 
-/// The chat completions endpoint every call goes to.
-pub const CHAT_COMPLETIONS_URL: &str = "https://api.openai.com/v1/chat/completions";
+/// API root a fresh install talks to. A configured Base URL stored under
+/// [`BASE_URL_KEY`] overrides it; [`chat`] appends `/chat/completions`.
+pub const DEFAULT_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// KV key holding the configured API root — scheme, host, optional port and
+/// path, no trailing slash and no `/chat/completions`.
+pub const BASE_URL_KEY: &str = "model:base_url";
+
+/// KV key holding the configured default model id.
+pub const MODEL_KEY: &str = "model:id";
 
 /// Name of the host secret holding the OpenAI API key.
 pub const API_KEY_SECRET: &str = "openai_api_key";
 
 /// Tools this plugin exposes.
-pub const TOOLS: &[Tool] = &[Tool::with_schema(
-    "model.chat",
-    "Send a chat completion request to the OpenAI API and return the assistant's reply.",
-    r#"{"type":"object","properties":{"model":{"type":"string","description":"Model id; defaults to gpt-4o-mini."},"messages":{"type":"array","description":"The conversation so far.","items":{"type":"object","properties":{"role":{"type":"string","enum":["system","user","assistant","tool"]},"content":{"type":"string"},"tool_call_id":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"function":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"string"}}},"type":"function"}}}},"required":["role","content"]}},"temperature":{"type":"number","description":"Sampling temperature, 0..=2."},"max_tokens":{"type":"integer","description":"Upper bound on reply tokens."},"tools":{"type":"array","description":"Tools the model may call, in OpenAI's function-tool shape; replies come back as tool_calls."}},"required":["messages"]}"#,
-)];
+pub const TOOLS: &[Tool] = &[
+    Tool::with_schema(
+        "model.chat",
+        "Send a chat completion request to the OpenAI API and return the assistant's reply.",
+        r#"{"type":"object","properties":{"model":{"type":"string","description":"Model id; defaults to gpt-4o-mini."},"messages":{"type":"array","description":"The conversation so far.","items":{"type":"object","properties":{"role":{"type":"string","enum":["system","user","assistant","tool"]},"content":{"type":"string"},"tool_call_id":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"function":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"string"}}},"type":"function"}}}},"required":["role","content"]}},"temperature":{"type":"number","description":"Sampling temperature, 0..=2."},"max_tokens":{"type":"integer","description":"Upper bound on reply tokens."},"tools":{"type":"array","description":"Tools the model may call, in OpenAI's function-tool shape; replies come back as tool_calls."}},"required":["messages"]}"#,
+    ),
+    Tool::with_schema(
+        "model.configure",
+        "Store this provider's Base URL and default model id. Omitted fields are left unchanged.",
+        r#"{"type":"object","properties":{"base_url":{"type":"string","description":"API root, e.g. https://api.openai.com/v1 — scheme and host, no /chat/completions."},"model":{"type":"string","description":"Default model id."}}}"#,
+    ),
+    Tool::with_schema(
+        "model.tools.list",
+        "List the tools this plugin exposes, so a UI can render them without hardcoding.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
+        "proxy.models",
+        "List the model ids this provider offers.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+];
+
+/// Every tool above, as `{"tools":[…]}` — what `model.tools.list` returns so
+/// a UI can render the catalog without hardcoding it.
+pub fn tools_list() -> Vec<u8> {
+    let tools: Vec<serde_json::Value> = TOOLS
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": tool.input_schema,
+            })
+        })
+        .collect();
+    serde_json::to_vec(&serde_json::json!({ "tools": tools })).unwrap_or_else(|_| b"{}".to_vec())
+}
 
 /// One message of the conversation, modelled on `async-openai`'s types.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -202,8 +243,108 @@ impl<C> ModelPlugin<C> {
 }
 
 impl<C: Context> ModelPlugin<C> {
+    /// The saved API root, without a trailing slash, or [`DEFAULT_BASE_URL`].
+    ///
+    /// An unreadable KV (the `Kv` capability was not granted) falls back to
+    /// the default rather than failing the call: talking to the stock
+    /// endpoint is still a working configuration, and `chat` reports the real
+    /// problem — the API key — on its own.
+    pub fn base_url(&mut self) -> String {
+        self.context
+            .kv_get(BASE_URL_KEY)
+            .ok()
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim_end_matches('/').to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+    }
+
+    /// The saved default model id, or [`DEFAULT_MODEL`].
+    pub fn model_id(&mut self) -> String {
+        self.context
+            .kv_get(MODEL_KEY)
+            .ok()
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+    }
+
+    /// The full chat-completions endpoint for the configured Base URL.
+    pub fn endpoint(&mut self) -> String {
+        format!("{}/chat/completions", self.base_url())
+    }
+
+    /// Persist `base_url` and/or `model` and report the resulting config.
+    ///
+    /// Fields that are absent or `null` are left alone, so a UI can send only
+    /// what the user edited. A Base URL must be an absolute http(s) URL — the
+    /// `chat` call would otherwise produce a confusing host error later.
+    pub fn configure(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[derive(Debug, Default, Deserialize)]
+        struct ConfigureRequest {
+            #[serde(default)]
+            base_url: Option<String>,
+            #[serde(default)]
+            model: Option<String>,
+        }
+
+        let request: ConfigureRequest = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(
+                "model.configure",
+                format!("expected base_url and/or model: {error}"),
+            )
+        })?;
+
+        if let Some(base_url) = request.base_url.filter(|value| !value.trim().is_empty()) {
+            let base_url = base_url.trim().trim_end_matches('/').to_string();
+            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
+                return Err(PluginError::invalid_input(
+                    "model.configure",
+                    format!("base_url must start with http:// or https://, got {base_url:?}"),
+                ));
+            }
+            self.context.kv_set(BASE_URL_KEY, base_url.as_bytes())?;
+        }
+        if let Some(model) = request.model.filter(|value| !value.trim().is_empty()) {
+            self.context.kv_set(MODEL_KEY, model.trim().as_bytes())?;
+        }
+
+        self.config_json()
+    }
+
+    /// The current configuration, as [`configure`] returns it.
+    pub fn config_json(&mut self) -> Result<Vec<u8>, PluginError> {
+        let base_url = self.base_url();
+        let model = self.model_id();
+        serde_json::to_vec(&serde_json::json!({
+            "base_url": base_url,
+            "model": model,
+            "endpoint": format!("{base_url}/chat/completions"),
+        }))
+        .map_err(|error| PluginError::Internal {
+            message: format!("encoding the model configuration: {error}"),
+        })
+    }
+
+    /// The one model this provider offers, for `proxy.models`.
+    pub fn proxy_models(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let model = self.model_id();
+        let provider = "openai";
+        serde_json::to_vec(&serde_json::json!({
+            "models": [{
+                "id": model,
+                "name": model,
+                "provider": provider,
+            }],
+        }))
+        .map_err(|error| PluginError::Internal {
+            message: format!("encoding the model list: {error}"),
+        })
+    }
+
     /// Parse `input` as a [`ChatCompletionRequest`], read the
-    /// [`API_KEY_SECRET`], POST the request to [`CHAT_COMPLETIONS_URL`] and
+    /// [`API_KEY_SECRET`], POST the request to the configured endpoint and
     /// serialise the assistant reply as [`ChatOutput`].
     ///
     /// Malformed input is [`PluginError::InvalidInput`]; a non-200 response is
@@ -221,6 +362,7 @@ impl<C: Context> ModelPlugin<C> {
             message: format!("encoding the chat request: {error}"),
         })?;
 
+        let url = self.endpoint();
         let secret = self.context.secret(API_KEY_SECRET)?;
         let authorization = format!("Bearer {}", String::from_utf8_lossy(secret.expose()));
         let headers = [
@@ -229,7 +371,7 @@ impl<C: Context> ModelPlugin<C> {
         ];
         let response = self.context.http(HttpRequest {
             method: HttpMethod::Post,
-            url: CHAT_COMPLETIONS_URL,
+            url: &url,
             headers: &headers,
             body: &body,
         })?;
@@ -280,8 +422,14 @@ impl<C: Context> Plugin for ModelPlugin<C> {
             requires: BTreeMap::new(),
             capabilities: BTreeSet::from([
                 Capability::Log,
+                Capability::Kv,
                 Capability::Secrets,
-                Capability::Http(vec!["api.openai.com".to_string()]),
+                // The operator picks the Base URL in the UI, so the host is
+                // not known when this manifest is written. `*` is the one
+                // entry `allows_http` and extism's `allowed_hosts` glob both
+                // accept; the API key still only travels to whatever host the
+                // operator saved.
+                Capability::Http(vec!["*".to_string()]),
             ]),
             signature: None,
             host_min: None,
@@ -313,6 +461,14 @@ impl<C: Context> Plugin for ModelPlugin<C> {
                     .log(LogLevel::Info, "model.chat produced a completion")?;
                 Ok(output)
             }
+            "model.configure" => {
+                let output = self.configure(input)?;
+                self.context
+                    .log(LogLevel::Info, "model.configure stored the provider settings")?;
+                Ok(output)
+            }
+            "model.tools.list" => Ok(tools_list()),
+            "proxy.models" => self.proxy_models(input),
             other => Err(unsupported(other)),
         }
     }
@@ -350,6 +506,8 @@ mod tests {
         requests: Vec<CapturedRequest>,
         secret: Option<Vec<u8>>,
         response: HttpResponse,
+        /// Stands in for the host KV store, so `model.configure` round-trips.
+        kv: std::collections::BTreeMap<String, Vec<u8>>,
     }
 
     impl RecordingContext {
@@ -359,6 +517,7 @@ mod tests {
                 logs: Vec::new(),
                 requests: Vec::new(),
                 secret: None,
+                kv: std::collections::BTreeMap::new(),
                 response: HttpResponse {
                     status: 200,
                     headers: Vec::new(),
@@ -393,13 +552,15 @@ mod tests {
             Ok(())
         }
 
-        fn kv_get(&mut self, _key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+        fn kv_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
             self.require(&Capability::Kv)?;
-            Ok(None)
+            Ok(self.kv.get(key).cloned())
         }
 
-        fn kv_set(&mut self, _key: &str, _value: &[u8]) -> Result<(), PluginError> {
-            self.require(&Capability::Kv)
+        fn kv_set(&mut self, key: &str, value: &[u8]) -> Result<(), PluginError> {
+            self.require(&Capability::Kv)?;
+            self.kv.insert(key.to_string(), value.to_vec());
+            Ok(())
         }
 
         fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
@@ -657,8 +818,9 @@ mod tests {
             manifest.capabilities,
             [
                 Capability::Log,
+                Capability::Kv,
                 Capability::Secrets,
-                Capability::Http(vec!["api.openai.com".to_string()]),
+                Capability::Http(vec!["*".to_string()]),
             ]
             .into_iter()
             .collect::<BTreeSet<_>>()
@@ -670,13 +832,78 @@ mod tests {
     #[test]
     fn the_tools_are_namespaced_and_schema_typed() {
         let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
-        assert_eq!(names, ["model.chat"]);
+        assert_eq!(
+            names,
+            ["model.chat", "model.configure", "model.tools.list", "proxy.models"]
+        );
         let schema: Value = serde_json::from_str(TOOLS[0].input_schema.unwrap()).unwrap();
         assert_eq!(schema["required"], json!(["messages"]));
         assert_eq!(
             schema["properties"]["messages"]["items"]["properties"]["role"]["enum"],
             json!(["system", "user", "assistant", "tool"])
         );
+    }
+
+    #[test]
+    fn tools_list_returns_every_tool() {
+        let listed: Value = serde_json::from_slice(&super::tools_list()).unwrap();
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        let declared: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
+        assert_eq!(names, declared, "the catalog must match the plugin's tools");
+        assert!(listed["tools"][0]["inputSchema"].is_string());
+    }
+
+    #[test]
+    fn configure_round_trips_the_provider_settings() {
+        let mut plugin =
+            ModelPlugin::new(RecordingContext::with(vec![Capability::Kv, Capability::Http(vec![
+                "*".to_string(),
+            ])]));
+
+        // A fresh install still reports the stock endpoint.
+        let fresh: Value = serde_json::from_slice(&plugin.config_json().unwrap()).unwrap();
+        assert_eq!(fresh["base_url"], json!("https://api.openai.com/v1"));
+
+        let saved: Value = serde_json::from_slice(
+            &plugin
+                .configure(
+                    br#"{"base_url":"https://router.example:8787/v1/","model":"qwen3-coder"}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["base_url"], json!("https://router.example:8787/v1"));
+        assert_eq!(saved["model"], json!("qwen3-coder"));
+        assert_eq!(
+            saved["endpoint"],
+            json!("https://router.example:8787/v1/chat/completions")
+        );
+        assert_eq!(
+            plugin.endpoint(),
+            "https://router.example:8787/v1/chat/completions",
+            "`chat` must post to what the operator saved, trailing slash and all"
+        );
+
+        // A bare host is refused here rather than as a confusing host error
+        // on the next chat turn.
+        let error = plugin
+            .configure(br#"{"base_url":"router.example/v1"}"#)
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("http://"),
+            "expected a scheme error, got: {error}"
+        );
+
+        // A partial update leaves the other field alone.
+        let kept: Value =
+            serde_json::from_slice(&plugin.configure(br#"{"model":"gpt-4o"}"#).unwrap()).unwrap();
+        assert_eq!(kept["base_url"], json!("https://router.example:8787/v1"));
+        assert_eq!(kept["model"], json!("gpt-4o"));
     }
 
     #[test]

@@ -32,14 +32,24 @@ pub fn is_under(path: &str, root: &str) -> bool {
     under(path, root)
 }
 
-/// Whether `granted` is an `http` capability that lists `host` exactly.
+/// Whether `granted` is an `http` capability that lists `host`.
 ///
 /// Hosts are compared verbatim (lowercase, no scheme, no port), because the
 /// manifest is written by the host operator and the runtime resolves the URL
 /// before it compares. Subdomains are *not* implied: `api.example.com` does
 /// not grant `example.com`.
+///
+/// The single entry `*` grants every host. That is the escape hatch a plugin
+/// needs when the operator picks the endpoint at run time — a model plugin
+/// whose Base URL is typed into the UI cannot know its host in advance — and
+/// it is exactly the glob `extism` applies to `allowed_hosts`, so the
+/// guest-side guard and the runtime's manifest stay in agreement instead of
+/// the guest rejecting what the runtime already permits.
 pub fn allows_http(granted: &Capability, host: &str) -> bool {
-    matches!(granted, Capability::Http(hosts) if hosts.iter().any(|allowed| allowed == host))
+    matches!(
+        granted,
+        Capability::Http(hosts) if hosts.iter().any(|allowed| allowed == "*" || allowed == host)
+    )
 }
 
 /// Whether `granted` is an `fs` capability whose roots contain `path`.
@@ -110,6 +120,23 @@ mod tests {
             &granted,
             &Capability::Http(vec!["evil.example.com".into()])
         ));
+    }
+
+    #[test]
+    fn a_wildcard_grants_every_host_but_nothing_grants_it_back() {
+        let wildcard = Capability::Http(vec!["*".into()]);
+        assert!(allows_http(&wildcard, "api.openai.com"));
+        assert!(allows_http(&wildcard, "127.0.0.1"));
+        assert!(allows_http(&wildcard, "zen.example"));
+        assert!(allows(
+            &wildcard,
+            &Capability::Http(vec!["anything.example".into()])
+        ));
+
+        // A literal host list is not a wildcard: `*` must be written as `*`.
+        let literal = Capability::Http(vec!["api.example.com".into()]);
+        assert!(!allows_http(&literal, "*"));
+        assert!(!allows_http(&Capability::Log, "*"));
     }
 
     #[test]
