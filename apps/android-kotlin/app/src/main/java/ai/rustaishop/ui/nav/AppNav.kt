@@ -198,7 +198,13 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                 }
                 when (selectedTab) {
                     ShopTab.Chat -> ChatScreen(viewModel = chatViewModel)
-                    ShopTab.Shop -> ShopScreen(viewModel = shopViewModel)
+                    // The shop's تنظیمات button takes the same quick-settings
+                    // panel the hamburger opens; it was passed the default
+                    // no-op lambda, so the button looked live and did nothing.
+                    ShopTab.Shop -> ShopScreen(
+                        viewModel = shopViewModel,
+                        onOpenSettings = { openQuickDrawer() },
+                    )
                     ShopTab.Assistant -> AssistantPlaceholder(onOpenShop = { selectedTab = ShopTab.Shop })
                 }
             }
