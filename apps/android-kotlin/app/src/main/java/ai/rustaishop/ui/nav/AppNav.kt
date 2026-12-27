@@ -1,6 +1,7 @@
 package ai.rustaishop.ui.nav
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,9 +9,12 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -18,6 +22,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -84,6 +89,9 @@ fun AppNav(client: ApiClient, startError: String? = null) {
     var selectedTab by remember { mutableStateOf(ShopTab.Chat) }
     var drawerMode by remember { mutableStateOf(DrawerMode.Quick) }
     var proxyState by remember { mutableStateOf(ProxyUiState.Idle) }
+    // The providers row opens a real picker over the live /v1/models catalog
+    // instead of closing the drawer on a destination that does not exist.
+    var providersOpen by remember { mutableStateOf(false) }
 
     val chatViewModel: ChatViewModel = viewModel(
         factory = ChatViewModel.factory(client, agentRunner = { task, sessionId, onSteps ->
@@ -105,112 +113,137 @@ fun AppNav(client: ApiClient, startError: String? = null) {
         scope.launch { if (sessionsDrawerState.isClosed) sessionsDrawerState.open() }
     }
 
-    // Hamburger (left): quick settings. LTR makes "start" the left edge the
-    // button sits on; the sheet is opaque so the panel reads as a panel.
-    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
-        ModalNavigationDrawer(
-            drawerState = quickDrawerState,
-            drawerContent = {
-                if (drawerMode == DrawerMode.Quick) {
-                    ModalDrawerSheet(drawerContainerColor = MaterialTheme.colorScheme.surface) {
-                        QuickSettingsDrawer(
-                            onOpen = { scope.launch { quickDrawerState.close() } },
-                            onClose = { scope.launch { quickDrawerState.close() } },
-                            providerSummary = "${chatState.models.size} مدل · ${chatState.selectedModelLabel} فعال",
-                            pluginSummary = "${drawerStateUi.plugins.size} پلاگین · ${drawerStateUi.plugins.count { it.enabled }} فعال",
-                            skillSummary = "ابزارهای تعریف‌شده از GET /tools",
-                            logSummary = "رخدادهای هارنس و پلاگین‌ها",
-                            mcpSummary = "سرورها و ابزارهای خارجی",
-                        )
-                    }
+    fun onQuickSetting(setting: QuickSetting) {
+        scope.launch { quickDrawerState.close() }
+        if (setting == QuickSetting.Providers) providersOpen = true
+    }
+
+    // Sheet side follows the layout direction. Theme.kt forces RTL for the
+    // whole app, so "start" is the right edge: the quick drawer (hamburger)
+    // anchors there and its sheet slides in right-to-left, while the top bar —
+    // composed under this same RTL scope — puts the hamburger on the right
+    // and the three-dot on the left.
+    ModalNavigationDrawer(
+        drawerState = quickDrawerState,
+        drawerContent = {
+            if (drawerMode == DrawerMode.Quick) {
+                ModalDrawerSheet(drawerContainerColor = MaterialTheme.colorScheme.surface) {
+                    QuickSettingsDrawer(
+                        onOpen = { setting -> onQuickSetting(setting) },
+                        onClose = { scope.launch { quickDrawerState.close() } },
+                        providerSummary = "${chatState.models.size} مدل · ${chatState.selectedModelLabel} فعال",
+                        pluginSummary = "${drawerStateUi.plugins.size} پلاگین · ${drawerStateUi.plugins.count { it.enabled }} فعال",
+                        skillSummary = "ابزارهای تعریف‌شده از GET /tools",
+                        logSummary = "رخدادهای هارنس و پلاگین‌ها",
+                        mcpSummary = "سرورها و ابزارهای خارجی",
+                    )
                 }
-            },
-        ) {
-            // Three-dot (right): sessions + proxy. Runs under the app's RTL
-            // direction, so "start" is the right edge where the button sits.
+            }
+        },
+    ) {
+        // Three-dot drawer: it sits on the left, so its host runs under LTR
+        // and the sheet slides in from the left. Only the host needs that
+        // direction — the sheet content and the scaffold below re-assert RTL
+        // so the Persian UI keeps the app's own direction.
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             ModalNavigationDrawer(
                 drawerState = sessionsDrawerState,
                 drawerContent = {
                     if (drawerMode == DrawerMode.Sessions) {
-                        ModalDrawerSheet(drawerContainerColor = MaterialTheme.colorScheme.surface) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth().background(
-                                    Brush.horizontalGradient(listOf(ShopPrimaryDark, Color(0xFF3B82F6), ShopCyan)),
-                                ).padding(horizontal = 16.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text("⋮ منو", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold, color = Color.White, modifier = Modifier.weight(1f))
-                                IconButton(onClick = { scope.launch { sessionsDrawerState.close() } }, modifier = Modifier.size(28.dp).clip(RoundedCornerShape(9.dp)).background(Color.White.copy(alpha = 0.16f))) {
-                                    Icon(Icons.Filled.Close, contentDescription = "بستن", tint = Color.White, modifier = Modifier.size(16.dp))
+                        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                            ModalDrawerSheet(drawerContainerColor = MaterialTheme.colorScheme.surface) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().background(
+                                        Brush.horizontalGradient(listOf(ShopPrimaryDark, Color(0xFF3B82F6), ShopCyan)),
+                                    ).padding(horizontal = 16.dp, vertical = 12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text("⋮ منو", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.ExtraBold, color = Color.White, modifier = Modifier.weight(1f))
+                                    IconButton(onClick = { scope.launch { sessionsDrawerState.close() } }, modifier = Modifier.size(28.dp).clip(RoundedCornerShape(9.dp)).background(Color.White.copy(alpha = 0.16f))) {
+                                        Icon(Icons.Filled.Close, contentDescription = "بستن", tint = Color.White, modifier = Modifier.size(16.dp))
+                                    }
                                 }
-                            }
-                            DrawerContent(
-                                viewModel = drawerViewModel,
-                                onSessionSelected = { session ->
-                                    chatViewModel.selectSession(session.id, session.title)
-                                    scope.launch { sessionsDrawerState.close() }
-                                },
-                                proxyState = proxyState,
-                                onProxyToggle = {
-                                    proxyState = when (proxyState) {
-                                        ProxyUiState.Connecting -> ProxyUiState.Failed
-                                        ProxyUiState.Failed -> ProxyUiState.Idle
-                                        else -> ProxyUiState.Connecting
-                                    }
-                                    if (proxyState == ProxyUiState.Connecting) {
-                                        scope.launch {
-                                            kotlinx.coroutines.delay(1_200)
-                                            if (proxyState == ProxyUiState.Connecting) proxyState = ProxyUiState.Failed
+                                DrawerContent(
+                                    viewModel = drawerViewModel,
+                                    onSessionSelected = { session ->
+                                        chatViewModel.selectSession(session.id, session.title)
+                                        scope.launch { sessionsDrawerState.close() }
+                                    },
+                                    proxyState = proxyState,
+                                    onProxyToggle = {
+                                        proxyState = when (proxyState) {
+                                            ProxyUiState.Connecting -> ProxyUiState.Failed
+                                            ProxyUiState.Failed -> ProxyUiState.Idle
+                                            else -> ProxyUiState.Connecting
                                         }
-                                    }
-                                },
-                            )
+                                        if (proxyState == ProxyUiState.Connecting) {
+                                            scope.launch {
+                                                kotlinx.coroutines.delay(1_200)
+                                                if (proxyState == ProxyUiState.Connecting) proxyState = ProxyUiState.Failed
+                                            }
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
                 },
             ) {
-        Scaffold(
-            topBar = {
-                TopBar(
-                    selectedTab = selectedTab,
-                    onTabSelected = { selectedTab = it },
-                    onMenuClick = { openQuickDrawer() },
-                    onMoreClick = { openSessionsDrawer() },
-                    modelLabel = chatState.selectedModelId,
-                )
-            },
-        ) { padding ->
-            Box(Modifier.fillMaxSize().padding(padding)) {
-                if (startError != null) {
-                    // Bridge failed to start: show the native diagnostic right
-                    // here instead of making the user dig through logcat.
-                    Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
-                        modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(12.dp),
-                    ) {
-                        Text(
-                            "سرور داخلی اجرا نشد:\n$startError",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
-                            modifier = Modifier.padding(12.dp),
-                        )
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                    Scaffold(
+                        topBar = {
+                            TopBar(
+                                selectedTab = selectedTab,
+                                onTabSelected = { selectedTab = it },
+                                onMenuClick = { openQuickDrawer() },
+                                onMoreClick = { openSessionsDrawer() },
+                                modelLabel = chatState.selectedModelId,
+                            )
+                        },
+                    ) { padding ->
+                        Box(Modifier.fillMaxSize().padding(padding)) {
+                            if (startError != null) {
+                                // Bridge failed to start: show the native diagnostic right
+                                // here instead of making the user dig through logcat.
+                                Surface(
+                                    color = MaterialTheme.colorScheme.errorContainer,
+                                    modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(12.dp),
+                                ) {
+                                    Text(
+                                        "سرور داخلی اجرا نشد:\n$startError",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.padding(12.dp),
+                                    )
+                                }
+                            }
+                            when (selectedTab) {
+                                ShopTab.Chat -> ChatScreen(viewModel = chatViewModel)
+                                // The shop's تنظیمات button takes the same quick-settings
+                                // panel the hamburger opens; it was passed the default
+                                // no-op lambda, so the button looked live and did nothing.
+                                ShopTab.Shop -> ShopScreen(
+                                    viewModel = shopViewModel,
+                                    onOpenSettings = { openQuickDrawer() },
+                                )
+                                ShopTab.Assistant -> AssistantPlaceholder(onOpenShop = { selectedTab = ShopTab.Shop })
+                            }
+                        }
                     }
                 }
-                when (selectedTab) {
-                    ShopTab.Chat -> ChatScreen(viewModel = chatViewModel)
-                    // The shop's تنظیمات button takes the same quick-settings
-                    // panel the hamburger opens; it was passed the default
-                    // no-op lambda, so the button looked live and did nothing.
-                    ShopTab.Shop -> ShopScreen(
-                        viewModel = shopViewModel,
-                        onOpenSettings = { openQuickDrawer() },
-                    )
-                    ShopTab.Assistant -> AssistantPlaceholder(onOpenShop = { selectedTab = ShopTab.Shop })
-                }
             }
         }
-            }
-        }
+    }
+
+    if (providersOpen) {
+        ProvidersDialog(
+            models = chatState.models,
+            selectedId = chatState.selectedModelId,
+            errorFa = chatState.modelsErrorFa,
+            onSelect = { id -> chatViewModel.selectModel(id) },
+            onReload = { chatViewModel.loadModels() },
+            onDismiss = { providersOpen = false },
+        )
     }
 }
 
@@ -230,6 +263,74 @@ private fun AssistantPlaceholder(onOpenShop: () -> Unit) {
         )
         TextButton(onClick = onOpenShop) { Text("رفتن به فروشگاه") }
     }
+}
+
+/**
+ * "ارائه‌دهندگان" row: the live model catalog from `GET /v1/models`.
+ *
+ * The row used to close the drawer on nothing — none of the quick-settings
+ * destinations have screens yet — so it read as a dead button. This picker is
+ * backed by the same catalog the chat composer uses, and picking a row switches
+ * the active model through [ChatViewModel.selectModel].
+ */
+@Composable
+private fun ProvidersDialog(
+    models: List<String>,
+    selectedId: String?,
+    errorFa: String?,
+    onSelect: (String) -> Unit,
+    onReload: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("ارائه‌دهندگان مدل") },
+        text = {
+            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
+                if (errorFa != null) {
+                    Text(
+                        errorFa,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.padding(bottom = 8.dp),
+                    )
+                }
+                if (models.isEmpty()) {
+                    Text(
+                        if (errorFa == null) "مدلی از سرور نیامد." else "مدلی برای نمایش نیست.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(vertical = 8.dp),
+                    )
+                }
+                models.forEach { id ->
+                    val selected = id == selectedId
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else Color.Transparent,
+                            )
+                            .clickable { onSelect(id) }
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        RadioButton(selected = selected, onClick = { onSelect(id) })
+                        Text(
+                            id,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onReload) { Text("تازه‌سازی") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("بستن") } },
+    )
 }
 
 /**
