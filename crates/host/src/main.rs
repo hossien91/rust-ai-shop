@@ -101,10 +101,32 @@ fn install_options(config: &config::Config) -> builtin::InstallOptions {
     let secrets: Arc<dyn Secrets> = match config.secrets.source {
         config::SecretsSource::Env => Arc::new(EnvSecrets::with_default_prefix()),
         config::SecretsSource::Unavailable => Arc::new(UnavailableSecrets),
+        // The desktop host has no JVM, so it cannot answer keystore reads.
+        // Fail closed with the same message shape as UnavailableSecrets
+        // rather than silently returning nothing; the real source is
+        // `host_android::KeystoreSecrets`, wired by the Android shell.
+        config::SecretsSource::Keystore => Arc::new(KeystoreUnavailable),
     };
     builtin::InstallOptions {
         secrets,
         storage: config.storage.backend,
+    }
+}
+
+/// Fail-closed secret source used when config selects `keystore` but this
+/// host binary was not built for Android (no JVM to call into). The real
+/// Keystore-backed source lives in `crates/host-android`.
+struct KeystoreUnavailable;
+
+impl Secrets for KeystoreUnavailable {
+    fn get(&self, _name: &str) -> Result<Option<plugin_sdk::Secret>, host::secrets::SecretError> {
+        Err(host::secrets::SecretError::Backend {
+            label: "keystore",
+            message: "android keystore is only available on android".to_owned(),
+        })
+    }
+    fn source(&self) -> &'static str {
+        "keystore"
     }
 }
 

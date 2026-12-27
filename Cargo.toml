@@ -4,6 +4,7 @@ members = [
     "crates/kernel",
     "crates/host",
     "crates/plugin-sdk",
+    "crates/host-android",
     "plugins/hello-tool",
     "plugins/model-openai",
     "plugins/agent",

@@ -1,0 +1,17 @@
+[package]
+name = "host-android"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+rust-version.workspace = true
+description = "JNI bridge for the Android shell: Keystore-backed Secrets source"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+plugin-sdk = { path = "../plugin-sdk" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.22"

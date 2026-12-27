@@ -9,7 +9,7 @@
 //! backend = "jsonl"      # "jsonl" (default) or "sqlite"
 //!
 //! [secrets]
-//! source = "unavailable" # "unavailable" (default) or "env"
+//! source = "unavailable" # "unavailable" (default), "env", or "keystore" (Android)
 //! ```
 //!
 //! The file is optional: [`load_or_default`] yields [`Config::default()`]
@@ -100,6 +100,9 @@ pub enum SecretsSource {
     Unavailable,
     /// Secrets are plain environment variables of the host process.
     Env,
+    /// Secrets live in the Android Keystore behind the Kotlin shell.
+    /// Only available on Android; the desktop host fails closed.
+    Keystore,
 }
 
 impl SecretsSource {
@@ -108,6 +111,7 @@ impl SecretsSource {
         match self {
             Self::Unavailable => "unavailable",
             Self::Env => "env",
+            Self::Keystore => "keystore",
         }
     }
 }
@@ -198,8 +202,9 @@ where
     match text.as_str() {
         "unavailable" => Ok(SecretsSource::Unavailable),
         "env" => Ok(SecretsSource::Env),
+        "keystore" => Ok(SecretsSource::Keystore),
         other => Err(serde::de::Error::custom(format!(
-            "unknown secrets source {other:?}, expected \"unavailable\" or \"env\""
+            "unknown secrets source {other:?}, expected \"unavailable\", \"env\" or \"keystore\""
         ))),
     }
 }
