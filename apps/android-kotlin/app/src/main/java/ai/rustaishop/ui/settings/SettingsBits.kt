@@ -2,7 +2,9 @@ package ai.rustaishop.ui.settings
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -25,7 +27,9 @@ import ai.rustaishop.ui.theme.ShopAmberBg
 import ai.rustaishop.ui.theme.ShopAmberLine
 import ai.rustaishop.ui.theme.ShopCyan
 import ai.rustaishop.ui.theme.ShopChip
+import ai.rustaishop.ui.theme.ShopLine
 import ai.rustaishop.ui.theme.ShopMuted
+import ai.rustaishop.ui.theme.ShopPrimary
 import ai.rustaishop.ui.theme.ShopPrimaryDark
 import ai.rustaishop.ui.theme.ShopSuccess
 import ai.rustaishop.ui.theme.ShopSuccessBg
@@ -117,6 +121,45 @@ internal fun Note(text: String, modifier: Modifier = Modifier) {
             lineHeight = 19.sp,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
         )
+    }
+}
+
+/**
+ * `.seg`: the segmented choice used for تم and اندازهٔ متن (and later for
+ * the agent's access mode). One of [options] is always selected, so the
+ * control never sits in an ambiguous state.
+ */
+@Composable
+internal fun Seg(
+    options: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        options.forEachIndexed { index, label ->
+            val on = index == selectedIndex
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (on) ShopPrimary else MaterialTheme.colorScheme.surface)
+                    .border(1.5.dp, if (on) ShopPrimary else ShopLine, RoundedCornerShape(12.dp))
+                    .clickable { onSelect(index) }
+                    .padding(vertical = 8.dp, horizontal = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    label,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (on) Color.White else ShopMuted,
+                )
+            }
+        }
     }
 }
 

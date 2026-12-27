@@ -67,8 +67,10 @@ import ai.rustaishop.ui.drawer.DrawerViewModel
 import ai.rustaishop.ui.drawer.ProxyUiState
 import ai.rustaishop.ui.drawer.QuickSetting
 import ai.rustaishop.ui.drawer.QuickSettingsDrawer
+import ai.rustaishop.ui.settings.AppearanceScreen
 import ai.rustaishop.ui.settings.PluginsScreen
 import ai.rustaishop.ui.settings.ProvidersScreen
+import ai.rustaishop.ui.settings.SettingsHomeScreen
 import ai.rustaishop.ui.shop.ShopScreen
 import ai.rustaishop.ui.shop.ShopViewModel
 import ai.rustaishop.ui.theme.ShopCyan
@@ -130,9 +132,10 @@ fun AppNav(client: ApiClient, startError: String? = null) {
         when (setting) {
             QuickSetting.Providers -> settingsPage = SettingsPage.Providers
             QuickSetting.Plugins -> settingsPage = SettingsPage.Plugins
+            QuickSetting.Full -> settingsPage = SettingsPage.Full
             QuickSetting.Logs -> logsOpen = true
-            // Skills, MCP and full settings still have no destination screen;
-            // they close the drawer rather than pretend to navigate.
+            // Skills and MCP still have no destination screen; they close the
+            // drawer rather than pretend to navigate.
             else -> Unit
         }
     }
@@ -250,6 +253,15 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                     client = client,
                                     onBack = { settingsPage = null },
                                 )
+                                SettingsPage.Full -> SettingsHomeScreen(
+                                    client = client,
+                                    onBack = { settingsPage = null },
+                                    onOpenProviders = { settingsPage = SettingsPage.Providers },
+                                    onOpenAppearance = { settingsPage = SettingsPage.Appearance },
+                                )
+                                SettingsPage.Appearance -> AppearanceScreen(
+                                    onBack = { settingsPage = SettingsPage.Full },
+                                )
                                 null -> when (selectedTab) {
                                     ShopTab.Chat -> ChatScreen(viewModel = chatViewModel)
                                     // The shop's تنظیمات button takes the same quick-settings
@@ -286,6 +298,8 @@ fun AppNav(client: ApiClient, startError: String? = null) {
 private enum class SettingsPage {
     Providers,
     Plugins,
+    Full,
+    Appearance,
 }
 
 /**

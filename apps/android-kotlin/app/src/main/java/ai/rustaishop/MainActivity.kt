@@ -3,6 +3,7 @@ package ai.rustaishop
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -18,8 +19,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
+import ai.rustaishop.core.AppearanceStore
 import ai.rustaishop.core.ApiClient
 import ai.rustaishop.core.NativeBackend
+import ai.rustaishop.core.ThemeMode
 import ai.rustaishop.ui.nav.AppNav
 import ai.rustaishop.ui.theme.RustAiShopTheme
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,12 +53,23 @@ class MainActivity : ComponentActivity() {
             baseUrl = ApiClient.DEFAULT_BASE_URL,
             tokenProvider = { bridgeTokenFlow.value },
         )
+        // Read the persisted appearance before the first frame, otherwise the
+        // app opens on the default theme and then jumps to the saved one.
+        AppearanceStore.load(this)
+
         setContent {
             // Both values are *observed*, so the first frame after startup
             // recomposes instead of freezing whatever was true at frame one.
             val token by bridgeTokenFlow.collectAsStateWithLifecycle()
             val startError by startErrorFlow.collectAsStateWithLifecycle()
-            RustAiShopTheme {
+            RustAiShopTheme(
+                darkTheme = when (AppearanceStore.themeMode) {
+                    ThemeMode.Light -> false
+                    ThemeMode.Dark -> true
+                    ThemeMode.System -> isSystemInDarkTheme()
+                },
+                fontScale = AppearanceStore.textSize.scale,
+            ) {
                 // AppNav builds its ViewModels in its own initial composition,
                 // and their init blocks immediately call /v1/models, /tools and
                 // /call. Those routes all require the bearer token, so mounting
