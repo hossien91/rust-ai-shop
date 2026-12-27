@@ -114,29 +114,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Set up the Android SDK and NDK
-        run: |
-          set -euo pipefail
-          # The ubuntu-latest runner ships the Android SDK; locate its
-          # sdkmanager and add the NDK plus the platform/build-tools the
-          # build needs on top of it.
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDKMANAGER=$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found under $SDK/cmdline-tools" >&2
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
-          {
-            echo "ANDROID_HOME=$SDK"
-            echo "ANDROID_SDK_ROOT=$SDK"
-            echo "ANDROID_NDK_HOME=$SDK/ndk/27.0.12077973"
-          } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-android
       - name: Build for Android arm64
-        env:
-          NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
         run: cargo build --workspace --target aarch64-linux-android
 
   android-apk:
@@ -155,31 +134,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: android-apk
-      - name: Set up the Android SDK and NDK
-        run: |
-          set -euo pipefail
-          # The ubuntu-latest runner ships the Android SDK; locate its
-          # sdkmanager and add the NDK plus the platform/build-tools the
-          # APK needs on top of it.
-          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
-          SDKMANAGER=$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
-          if [ -z "$SDKMANAGER" ]; then
-            echo "sdkmanager not found under $SDK/cmdline-tools" >&2
-            exit 1
-          fi
-          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
-          "$SDKMANAGER" --install "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;27.0.12077973"
-          {
-            echo "ANDROID_HOME=$SDK"
-            echo "ANDROID_SDK_ROOT=$SDK"
-            echo "ANDROID_NDK_HOME=$SDK/ndk/27.0.12077973"
-          } >> "$GITHUB_ENV"
+      - uses: ./.github/actions/setup-android
       - name: Install cargo-apk
         run: cargo install cargo-apk
       - name: Build the APK
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
-          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
         run: cargo apk build -p android-probe
       - name: Stage the APK
         run: |
@@ -232,4 +190,131 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: android-kotlin-ui-apk
+          path: apps/android-kotlin/app/build/outputs/apk/debug/*.apk
+
+  wasm-plugins:
+    name: build WASM plugins
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: wasm32-wasip1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-plugins
+      - name: Build every plugin for wasm32-wasip1
+        # Each plugin carries its own .cargo/config.toml with target-dir =
+        # "target", so the build has to run from inside the plugin directory —
+        # that is where the host's WasmBridge::load looks for plugin.wasm too.
+        run: |
+          set -euo pipefail
+          for p in hello-tool model-openai agent tool-fs tool-shell tool-logs \
+                   tool-system mcp store-woo zenproxy; do
+            echo "::group::plugins/$p"
+            (cd "plugins/$p" && cargo build -p "$p" --release --target wasm32-wasip1)
+            echo "::endgroup::"
+          done
+      - name: Package plugin directories
+        # The host loads a plugin from a directory holding plugin.toml plus a
+        # file named plugin.wasm, so ship exactly that shape.
+        run: |
+          set -euo pipefail
+          mkdir -p plugin-pack
+          for p in hello-tool model-openai agent tool-fs tool-shell tool-logs \
+                   tool-system mcp store-woo zenproxy; do
+            id=$(sed -n 's/^id *= *"\(.*\)".*/\1/p' "plugins/$p/plugin.toml" | head -1)
+            wasm="plugins/$p/target/wasm32-wasip1/release/$(echo "$p" | tr '-' '_').wasm"
+            if [ -z "$id" ] || [ ! -f "$wasm" ]; then
+              echo "cannot pack plugin '$p' (id='$id', wasm='$wasm')" >&2
+              exit 1
+            fi
+            mkdir -p "plugin-pack/$id"
+            cp "plugins/$p/plugin.toml" "plugin-pack/$id/plugin.toml"
+            cp "$wasm" "plugin-pack/$id/plugin.wasm"
+            echo "packed $id ($(stat -c%s "$wasm") bytes)"
+          done
+          echo "--- bundle ---"
+          du -sh plugin-pack
+          find plugin-pack -type f | sort
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-plugins
+          path: plugin-pack/
+
+  sidecars:
+    name: build sidecars
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: sidecars
+      - name: Build storage-sidecar (host, x86_64 linux)
+        run: cargo build -p storage-sqlite --release --bin storage-sidecar
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-linux-x86_64
+          path: target/release/storage-sidecar
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: ./.github/actions/setup-android
+      - name: Build storage-sidecar (device, aarch64-linux-android)
+        run: cargo build -p storage-sqlite --release --bin storage-sidecar --target aarch64-linux-android
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sidecar-android-arm64
+          path: target/aarch64-linux-android/release/storage-sidecar
+
+  android-app:
+    name: build single APK (Kotlin UI + Rust backend)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-app
+      - uses: ./.github/actions/setup-android
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.0.12077973"
+      - name: Add the wasm target for the plugin bundle
+        run: rustup target add wasm32-wasip1
+      - name: Build the Rust backend (libhost_android.so)
+        # host-android links host::serve, so this compiles the HTTP bridge,
+        # the WASM runtime and the plugin host into one JNI library.
+        run: cargo build -p host-android --release --target aarch64-linux-android
+      - name: Build the store-woo plugin for the device
+        run: (cd plugins/store-woo && cargo build -p store-woo --release --target wasm32-wasip1)
+      - name: Stage jniLibs and the plugin bundle
+        run: |
+          set -euo pipefail
+          jni=apps/android-kotlin/app/src/main/jniLibs/arm64-v8a
+          mkdir -p "$jni"
+          cp target/aarch64-linux-android/release/libhost_android.so "$jni/"
+          bundle=apps/android-kotlin/app/src/main/assets/plugins/store-woo
+          mkdir -p "$bundle"
+          cp plugins/store-woo/plugin.toml "$bundle/plugin.toml"
+          cp plugins/store-woo/target/wasm32-wasip1/release/store_woo.wasm "$bundle/plugin.wasm"
+          ls -la "$jni" "$bundle"
+      - name: Build the APK
+        working-directory: apps/android-kotlin
+        run: ./gradlew :app:assembleDebug --stacktrace
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-app-apk
           path: apps/android-kotlin/app/build/outputs/apk/debug/*.apk

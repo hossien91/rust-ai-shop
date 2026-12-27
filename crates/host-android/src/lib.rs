@@ -153,6 +153,73 @@ pub extern "system" fn JNI_OnLoad(
     JNI_VERSION_1_6
 }
 
+/// Entry point the Kotlin shell calls (`NativeBackend.startServer`): load
+/// `plugin_id` out of `plugins_dir` and run [`host::serve::Server`] on
+/// `127.0.0.1:port` in a background thread, so `ApiClient` reaches `/health`,
+/// `/tools`, `/call`, `/v1/chat/completions` and the plugin's own routes with
+/// no external backend binary on the device.
+///
+/// The plugin is loaded on the calling thread: a broken bundle then fails this
+/// call (returns `0`) instead of dying inside the accept loop where the shell
+/// cannot see it. Returns `1` once the loop is spawned.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
+    raw_env: *mut jni::sys::JNIEnv,
+    _instance: jni::sys::jobject,
+    j_plugins_dir: jni::sys::jstring,
+    j_data_dir: jni::sys::jstring,
+    j_plugin_id: jni::sys::jstring,
+    port: jni::sys::jint,
+    j_token: jni::sys::jstring,
+) -> jni::sys::jboolean {
+    // SAFETY: the JVM hands us a live JNIEnv for this call by contract.
+    let env = unsafe { jni::Env::from_raw(raw_env) };
+
+    // Every argument first: a null path is a caller mistake, not a server
+    // failure, and reading them up front keeps the borrow of `env` short.
+    let Some(plugins_dir) = jstring_to_owned(&env, j_plugins_dir) else {
+        return 0;
+    };
+    let Some(data_dir) = jstring_to_owned(&env, j_data_dir) else {
+        return 0;
+    };
+    let Some(plugin_id) = jstring_to_owned(&env, j_plugin_id) else {
+        return 0;
+    };
+    let token = jstring_to_owned(&env, j_token);
+
+    let plugin_dir = std::path::Path::new(&plugins_dir).join(&plugin_id);
+    let data_path = std::path::Path::new(&data_dir);
+    let bridge = match host::serve::WasmBridge::load(&plugin_dir, data_path) {
+        Ok(bridge) => bridge,
+        Err(_) => return 0,
+    };
+    let backend: std::sync::Arc<dyn host::serve::ToolBackend> = std::sync::Arc::new(bridge);
+    let server = host::serve::Server::new(backend, token);
+    let addr = format!("127.0.0.1:{}", port.clamp(1, 65_535));
+    std::thread::spawn(move || {
+        let _ = server.run(&addr);
+    });
+    1
+}
+
+/// Read a `jstring` argument into an owned `String`; `None` for a null one.
+#[cfg(target_os = "android")]
+fn jstring_to_owned(env: &jni::Env, raw: jni::sys::jstring) -> Option<String> {
+    use jni::objects::{JObject, JString};
+
+    if raw.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a live argument the JVM passed to this call.
+    let object = unsafe { JObject::from_raw(env, raw as jni::sys::jobject) };
+    let string: JString = env.cast_local(object).ok()?;
+    let chars = string.mutf8_chars(env).ok()?;
+    Some(String::from_utf8_lossy(chars.to_bytes()).into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

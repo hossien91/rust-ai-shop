@@ -1,0 +1,62 @@
+name: Set up Android SDK and NDK
+description: >-
+  Install the Android SDK packages (NDK included) and export the
+  aarch64-linux-android cross-compile environment: PATH, the cc-rs CC/CXX/AR
+  variables and the cargo linker. cc-rs does not add the API level to the
+  clang name on its own, so without CC_aarch64_linux_android it fails with
+  `failed to find tool "aarch64-linux-android-clang"`.
+
+inputs:
+  packages:
+    description: >-
+      Space-separated sdkmanager packages. Defaults to the platform the
+      cargo-apk / Kotlin builds use plus the NDK.
+    required: false
+    default: "platform-tools platforms;android-34 build-tools;34.0.0 ndk;27.0.12077973"
+  ndk-version:
+    description: NDK revision to install and export.
+    required: false
+    default: "27.0.12077973"
+
+runs:
+  using: composite
+  steps:
+    - name: Install SDK packages and export the toolchain
+      shell: bash
+      env:
+        PACKAGES: ${{ inputs.packages }}
+        NDK_VERSION: ${{ inputs.ndk-version }}
+      run: |
+        set -euo pipefail
+        SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+        SDKMANAGER=$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
+        if [ -z "$SDKMANAGER" ]; then
+          echo "sdkmanager not found under $SDK/cmdline-tools" >&2
+          exit 1
+        fi
+        yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+        # Read into an array so the ';' inside `platforms;android-34` stays part
+        # of one argument instead of splitting the command line.
+        read -ra PKGS <<< "$PACKAGES"
+        "$SDKMANAGER" --install "${PKGS[@]}"
+        NDK="$SDK/ndk/$NDK_VERSION"
+        if [ ! -d "$NDK" ]; then
+          echo "NDK $NDK_VERSION was not installed under $SDK/ndk" >&2
+          exit 1
+        fi
+        TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+        if [ ! -x "$TOOLCHAIN/aarch64-linux-android26-clang" ]; then
+          echo "aarch64 clang not found in $TOOLCHAIN" >&2
+          exit 1
+        fi
+        {
+          echo "ANDROID_HOME=$SDK"
+          echo "ANDROID_SDK_ROOT=$SDK"
+          echo "ANDROID_NDK_HOME=$NDK"
+          echo "PATH=$TOOLCHAIN:$PATH"
+          echo "CC_aarch64_linux_android=$TOOLCHAIN/aarch64-linux-android26-clang"
+          echo "CXX_aarch64_linux_android=$TOOLCHAIN/aarch64-linux-android26-clang++"
+          echo "AR_aarch64_linux_android=$TOOLCHAIN/llvm-ar"
+          echo "RANLIB_aarch64_linux_android=$TOOLCHAIN/llvm-ranlib"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN/aarch64-linux-android26-clang"
+        } >> "$GITHUB_ENV"
