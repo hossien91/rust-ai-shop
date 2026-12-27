@@ -299,7 +299,7 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                     // no-op lambda, so the button looked live and did nothing.
                                     ShopTab.Shop -> ShopScreen(
                                         viewModel = shopViewModel,
-                                        onOpenSettings = { openQuickDrawer() },
+                                        onOpenSettings = { settingsPage = SettingsPage.StoreSettings },
                                     )
                                     ShopTab.Assistant -> AssistantPlaceholder(onOpenShop = { selectedTab = ShopTab.Shop })
                                 }
