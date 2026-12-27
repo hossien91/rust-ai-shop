@@ -83,7 +83,6 @@ dependencies = [
  "jni",
  "log",
  "serde_json",
- "ureq",
 ]
 
 [[package]]

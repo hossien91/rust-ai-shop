@@ -9,7 +9,10 @@
 //! On `android_main`, runs one opencode-shaped chat request to
 //! `https://opencode.ai/inference/openai/v1/chat/completions` with
 //! preamble, `tools`, and `stream: true`, plus all opencode headers.
-//! The HTTP verdict (200 or 429) appears as a Toast on the device screen.
+//! The transport is `javax.net.ssl.HttpsURLConnection` over JNI, so the
+//! TLS handshake rides Android's system Conscrypt (BoringSSL family) —
+//! the same fingerprint family opencode's own client presents. The HTTP
+//! verdict (200 or 429) appears as a Toast on the device screen.
 //!
 //! The probe runs on a background thread while the main thread keeps
 //! polling `app.poll_events()`, so the `NativeActivity` stays alive
@@ -24,16 +27,17 @@
 //! ## Checking the result
 //!
 //! Open the app — a Toast appears with the verdict (e.g.
-//! `HTTP 200 (rustls) — ...` or `HTTP 429 ...`).
+//! `HTTP 200 (conscrypt) — ...` or `HTTP 429 ...`). If the Toast is
+//! missed, switch away and back: it re-shows on every resume.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The chat completions endpoint (mirrors `zenproxy::CHAT_COMPLETIONS_URL`).
-const CHAT_COMPLETIONS_URL: &str = "https://opencode.ai/inference/openai/v1/chat/completions";
+pub const CHAT_COMPLETIONS_URL: &str = "https://opencode.ai/inference/openai/v1/chat/completions";
 
 /// The user agent the free tier expects (mirrors `zenproxy::USER_AGENT`).
 /// `0.0.0` is refused with `426 UpgradeRequired`, so this is a real version.
-const USER_AGENT: &str = "opencode/latest/2.6.7/cli";
+pub const USER_AGENT: &str = "opencode/latest/2.6.7/cli";
 
 /// The base62 alphabet opencode's session tails draw from.
 const SESSION_ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
@@ -52,7 +56,7 @@ fn mix64(state: &mut u64) -> u64 {
 }
 
 /// Unix time in milliseconds; `0` when the clock cannot be read.
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|elapsed| elapsed.as_millis() as u64)
@@ -63,7 +67,7 @@ fn now_ms() -> u64 {
 /// `ses_` + 12 hex of `~(ms * 0x1000 + counter)` + 14 random base62
 /// characters, plus a 40-hex `sha1`-shaped project id. Mirrors
 /// `zenproxy::ZenIdentity::mint`.
-fn mint_identity(now_ms: u64) -> (String, String) {
+pub fn mint_identity(now_ms: u64) -> (String, String) {
     let counter = SESSION_COUNTER.fetch_add(1, Ordering::Relaxed) & 0x0FFF;
     let stamp = now_ms.wrapping_mul(0x1000).wrapping_add(counter);
     let masked = !stamp & 0x0000_FFFF_FFFF_FFFF;
@@ -85,7 +89,7 @@ fn mint_identity(now_ms: u64) -> (String, String) {
 
 /// Fresh W3C `traceparent` and B3 ids for one request, in the shapes the
 /// free tier sees from opencode's own client. Mirrors `zenproxy::fresh_trace`.
-fn fresh_trace() -> (String, String, String) {
+pub fn fresh_trace() -> (String, String, String) {
     let mut rng = now_ms()
         .wrapping_mul(0xD1B5_4A32_D192_ED03)
         .wrapping_add(SESSION_COUNTER.fetch_add(1, Ordering::Relaxed))
@@ -126,7 +130,7 @@ const AGENT_PREAMBLE: &str = r#"You are an AI agent running in OpenCode, a codin
 
 /// Build the opencode-shaped chat completion body: preamble on first system
 /// message, `stream: true`, and a compact six-tool `tools` array.
-fn build_body() -> String {
+pub fn build_body() -> String {
     let body = serde_json::json!({
         "model": "big-pickle",
         "messages": [
@@ -165,48 +169,8 @@ fn build_body() -> String {
 }
 
 /// Truncate `text` to at most `chars` characters for a log snippet.
-fn snippet(text: &str, chars: usize) -> String {
+pub fn snippet(text: &str, chars: usize) -> String {
     text.chars().take(chars).collect()
-}
-
-/// Perform one gate probe and return a human-readable verdict.
-///
-/// This is the single swap point for the transport: today it rides [`ureq`]
-/// (rustls); a Conscrypt/BoringSSL-backed client can replace it without
-/// touching the request shape above.
-pub fn probe() -> String {
-    let now = now_ms();
-    let (session, project) = mint_identity(now);
-    let (trace, span, b3_parent) = fresh_trace();
-    let body = build_body();
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(std::time::Duration::from_secs(20)))
-        .build()
-        .into();
-    let response = agent
-        .post(CHAT_COMPLETIONS_URL)
-        .header("Authorization", "Bearer public")
-        .header("Content-Type", "application/json")
-        .header("Accept", "application/json, text/event-stream")
-        .header("User-Agent", USER_AGENT)
-        .header("traceparent", &format!("00-{trace}-{span}-01"))
-        .header("b3", &format!("{trace}-{span}-1-{b3_parent}"))
-        .header("x-opencode-client", "cli")
-        .header("x-opencode-project", &project)
-        .header("x-opencode-session", &session)
-        .header("x-opencode-session-id", &session)
-        .header("x-session-affinity", &session)
-        .header("x-session-id", &session)
-        .send(body);
-    match response {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let mut body = resp.into_body();
-            let text = body.read_to_string().unwrap_or_default();
-            format!("HTTP {status} (rustls) — {}", snippet(&text, 300))
-        }
-        Err(err) => format!("request error (rustls) — {err}"),
-    }
 }
 
 #[cfg(target_os = "android")]
@@ -214,10 +178,14 @@ use android_activity::AndroidApp;
 
 #[cfg(target_os = "android")]
 mod android_ui {
-    use super::probe;
+    use super::{
+        CHAT_COMPLETIONS_URL, USER_AGENT, build_body, fresh_trace, mint_identity, now_ms, snippet,
+    };
     use android_activity::{AndroidApp, MainEvent, PollEvent};
-    use jni::{objects::JString, refs::Global};
+    use jni::{JavaVM, objects::JString, refs::Global};
     use std::sync::mpsc;
+
+    // --- UI bindings -------------------------------------------------------
 
     jni::bind_java_type! { Context => "android.content.Context" }
     jni::bind_java_type! {
@@ -241,6 +209,154 @@ mod android_ui {
             static fn make_text(context: Context, text: JCharSequence, duration: i32) -> Toast,
             fn show(),
         }
+    }
+
+    // --- HTTP bindings (Conscrypt via javax.net.ssl.HttpsURLConnection) ----
+
+    jni::bind_java_type! {
+        Url => "java.net.URL",
+        type_map {
+            URLConnection => "java.net.URLConnection",
+        },
+        constructors {
+            fn new(spec: JString),
+        },
+        methods {
+            fn open_connection() -> URLConnection,
+        }
+    }
+    jni::bind_java_type! {
+        // Exists so `URL.openConnection()`'s return type maps to
+        // java.net.URLConnection; every call is made on HttpsURLConnection.
+        URLConnection => "java.net.URLConnection",
+    }
+    jni::bind_java_type! {
+        HttpsURLConnection => "javax.net.ssl.HttpsURLConnection",
+        type_map {
+            Integer => "java.lang.Integer",
+            InputStream => "java.io.InputStream",
+            OutputStream => "java.io.OutputStream",
+        },
+        methods {
+            fn set_request_method(method: JString),
+            fn set_do_output(value: bool),
+            fn set_request_property(name: JString, value: JString),
+            fn set_connect_timeout(ms: i32),
+            fn set_read_timeout(ms: i32),
+            fn get_output_stream() -> OutputStream,
+            fn get_input_stream() -> InputStream,
+            fn get_error_stream() -> InputStream,
+            fn disconnect(),
+            fn get_response_code() -> Integer,
+        }
+    }
+    jni::bind_java_type! {
+        InputStream => "java.io.InputStream",
+        methods {
+            fn read() -> i32,
+            fn close(),
+        }
+    }
+    jni::bind_java_type! {
+        OutputStream => "java.io.OutputStream",
+        methods {
+            fn write(byte: i32),
+            fn close(),
+        }
+    }
+    jni::bind_java_type! {
+        Integer => "java.lang.Integer",
+        methods {
+            fn int_value() -> i32,
+        }
+    }
+
+    /// One gate probe over Conscrypt (Android's system TLS, BoringSSL family)
+    /// through `javax.net.ssl.HttpsURLConnection`, so the ClientHello carries
+    /// the same fingerprint family opencode's own client presents. Runs on
+    /// the calling thread (attaching it to the JVM first).
+    pub fn jni_probe(vm: &JavaVM) -> String {
+        let (session, project) = mint_identity(now_ms());
+        let (trace, span, b3_parent) = fresh_trace();
+        let body = build_body();
+        let traceparent = format!("00-{trace}-{span}-01");
+        let b3 = format!("{trace}-{span}-1-{b3_parent}");
+
+        vm.attach_current_thread(move |env| -> jni::errors::Result<String> {
+            let url_spec = JString::new(env, CHAT_COMPLETIONS_URL)?;
+            let url = Url::new(env, &url_spec)?;
+            let base = url.open_connection(env)?;
+            // For an https:// URL the runtime object is always an
+            // HttpsURLConnection; the generated from_raw re-wraps it.
+            let conn = unsafe { HttpsURLConnection::from_raw(env, base.into_raw()) };
+
+            let post = JString::new(env, "POST")?;
+            conn.set_request_method(env, &post)?;
+            conn.set_do_output(env, true)?;
+            conn.set_connect_timeout(env, 10_000)?;
+            conn.set_read_timeout(env, 15_000)?;
+
+            let headers = [
+                ("Authorization", "Bearer public"),
+                ("Content-Type", "application/json"),
+                ("Accept", "application/json, text/event-stream"),
+                ("User-Agent", USER_AGENT),
+                ("traceparent", traceparent.as_str()),
+                ("b3", b3.as_str()),
+                ("x-opencode-client", "cli"),
+                ("x-opencode-project", project.as_str()),
+                ("x-opencode-session", session.as_str()),
+                ("x-opencode-session-id", session.as_str()),
+                ("x-session-affinity", session.as_str()),
+                ("x-session-id", session.as_str()),
+            ];
+            for (name, value) in headers {
+                let jname = JString::new(env, name)?;
+                let jvalue = JString::new(env, value)?;
+                conn.set_request_property(env, &jname, &jvalue)?;
+            }
+
+            let out = conn.get_output_stream(env)?;
+            for byte in body.as_bytes() {
+                out.write(env, *byte as i32)?;
+            }
+            out.close(env)?;
+
+            let code_obj = conn.get_response_code(env)?;
+            let code = if code_obj.is_null() {
+                0
+            } else {
+                code_obj.int_value(env)?
+            };
+
+            let stream = if (200..400).contains(&code) {
+                conn.get_input_stream(env)?
+            } else {
+                conn.get_error_stream(env)?
+            };
+            let mut text = String::new();
+            if !stream.is_null() {
+                let mut bytes = Vec::new();
+                loop {
+                    let b = stream.read(env)?;
+                    if b == -1 {
+                        break;
+                    }
+                    bytes.push(b as u8);
+                }
+                stream.close(env)?;
+                text = String::from_utf8_lossy(&bytes).into_owned();
+            }
+            conn.disconnect(env)?;
+
+            let verdict = if code == 0 {
+                format!("no HTTP response (conscrypt) — {}", snippet(&text, 300))
+            } else {
+                format!("HTTP {code} (conscrypt) — {}", snippet(&text, 300))
+            };
+            Ok(verdict)
+        })
+        .unwrap_or_else(|err| format!("request error (conscrypt) — {err:?}"))
     }
 
     /// Show a Toast on the Java main thread. Safe to call from any thread.
@@ -267,12 +383,13 @@ mod android_ui {
         android_logger::init_once(
             android_logger::Config::default().with_max_level(log::LevelFilter::Info),
         );
-        log::info!("android-probe: starting gate probe (rustls TLS)");
+        log::info!("android-probe: starting gate probe (conscrypt TLS via JNI)");
         toast(&app, "Probing free-tier gate…");
 
+        let jvm = unsafe { JavaVM::from_raw(app.vm_as_ptr() as _) };
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(probe());
+            let _ = tx.send(jni_probe(&jvm));
         });
 
         // Poll events while waiting so the activity stays responsive.

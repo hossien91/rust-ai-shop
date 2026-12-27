@@ -11,15 +11,16 @@ description = "Minimal Rust/Android app that probes OpenCode Zen's free-tier gat
 crate-type = ["cdylib"]
 
 [dependencies]
-log = "0.4.35"
 serde_json.workspace = true
-ureq = "3.6.0"
 
 [target.'cfg(target_os = "android")'.dependencies]
+# Logging is only used by the Android UI/probe code.
+log = "0.4.35"
 # NativeActivity base class: a pure-Rust app with no Java/Kotlin code.
 android-activity = { version = "0.6", features = ["native-activity"] }
 android_logger = "0.15"
-# JNI: used only to show a Toast with the probe verdict on screen.
+# JNI: shows the probe verdict as a Toast and rides the request through
+# javax.net.ssl.HttpsURLConnection (Conscrypt / BoringSSL-family TLS).
 jni = "0.22"
 
 [package.metadata.android]
