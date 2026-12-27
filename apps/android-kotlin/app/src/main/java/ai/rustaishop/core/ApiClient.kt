@@ -93,11 +93,14 @@ class ApiClient(
         input: JsonElement,
         serializer: KSerializer<T>,
         approvalToken: String? = null,
+        /** Pin the call to one plugin instead of whichever one owns the tool. */
+        plugin: String? = null,
     ): CallResult<T> = withContext(Dispatchers.IO) {
         val body = buildJsonObject {
             put("tool", tool)
             put("input", input)
             if (approvalToken != null) put("approval", approvalToken)
+            if (plugin != null) put("plugin", plugin)
         }
         val request = authedRequest("/call").post(body.toString().toRequestBody(JSON_MEDIA)).build()
         try {
@@ -115,7 +118,8 @@ class ApiClient(
         input: JsonElement,
         serializer: KSerializer<T>,
         approvalToken: String? = null,
-    ): CallResult<T> = call(tool, input, serializer, approvalToken)
+        plugin: String? = null,
+    ): CallResult<T> = call(tool, input, serializer, approvalToken, plugin)
 
     /**
      * Step 1 of the two-step gate: call a write tool without `approval`.
@@ -301,6 +305,59 @@ class ApiClient(
             CallResult.Error(ApiError.Network(e.toUserMessage()))
         }
     }
+
+    /**
+     * `GET /providers` — which plugin owns each role, plus every loaded
+     * plugin that can take it. This calls no plugin, so it answers before
+     * any provider is configured.
+     */
+    suspend fun providers(): CallResult<ProvidersState> = withContext(Dispatchers.IO) {
+        val request = authedRequest("/providers").get().build()
+        try {
+            client.newCall(request).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = resp.parseJsonOrNull(text)
+                if (resp.code !in 200..299) {
+                    return@use CallResult.Error(httpError(resp.code, root?.errorText()))
+                }
+                val result = root?.get("result")
+                    ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                CallResult.Ok(json.decodeFromJsonElement(ProvidersState.serializer(), result))
+            }
+        } catch (e: IOException) {
+            CallResult.Error(ApiError.Network(e.toUserMessage()))
+        }
+    }
+
+    /**
+     * `PUT /providers` — make [plugin] the provider for [role] and persist
+     * the choice. The host refuses a plugin that is not loaded or does not
+     * offer the role, so a refusal here is a real answer, not a formality.
+     */
+    suspend fun selectProvider(role: String, plugin: String): CallResult<ProvidersState> =
+        withContext(Dispatchers.IO) {
+            val body = buildJsonObject {
+                put("role", role)
+                put("plugin", plugin)
+            }
+            val request = authedRequest("/providers")
+                .put(body.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            try {
+                client.newCall(request).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    val root = resp.parseJsonOrNull(text)
+                    if (resp.code !in 200..299) {
+                        return@use CallResult.Error(httpError(resp.code, root?.errorText()))
+                    }
+                    val result = root?.get("result")
+                        ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                    CallResult.Ok(json.decodeFromJsonElement(ProvidersState.serializer(), result))
+                }
+            } catch (e: IOException) {
+                CallResult.Error(ApiError.Network(e.toUserMessage()))
+            }
+        }
 
     // ------------------------------------------------------------------
     // store-woo tools (via /call; writes go through the approval gate)

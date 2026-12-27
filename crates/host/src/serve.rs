@@ -91,6 +91,16 @@ pub trait ToolBackend: Send + Sync {
     fn select_provider(&self, _role: &str, _plugin_id: &str) -> Result<Value, String> {
         Err("this backend has no providers to select between".to_string())
     }
+    /// Run `tool` on a named plugin instead of whichever one owns it.
+    ///
+    /// The Providers page edits a provider that is *not* the active one —
+    /// configuring `model-openai` while `zenproxy` holds the `model` role —
+    /// and routing by tool name alone would always edit the selected
+    /// provider. The default ignores `plugin_id`: a backend with one plugin
+    /// per tool has only one place to run it.
+    fn call_from(&self, _plugin_id: &str, tool: &str, input: &[u8]) -> Result<Vec<u8>, String> {
+        self.call(tool, input)
+    }
 }
 
 /// How long an approval token stays valid.
@@ -580,6 +590,18 @@ impl ToolBackend for PluginRouter {
         }
     }
 
+    fn call_from(&self, plugin_id: &str, tool: &str, input: &[u8]) -> Result<Vec<u8>, String> {
+        let position = self
+            .bridges
+            .iter()
+            .position(|bridge| bridge.plugin_id() == plugin_id)
+            .ok_or_else(|| format!("no loaded plugin `{plugin_id}`"))?;
+        // A plugin that does not implement the tool answers with its own
+        // "unsupported" error, which is how the Providers page tells a
+        // configurable provider from one that has no settings.
+        self.bridges[position].call(tool, input)
+    }
+
     fn tools(&self) -> Vec<Value> {
         self.tools.clone()
     }
@@ -789,6 +811,11 @@ pub fn route(
             }
             let input = request.get("input").cloned().unwrap_or(Value::Null);
             let input_bytes = serde_json::to_vec(&input).unwrap_or_default();
+            // Optional: pin the call to one plugin instead of the one that
+            // owns the tool. The Providers page edits a provider that is not
+            // the active one, so routing by tool name alone would always edit
+            // whichever plugin currently holds the role.
+            let plugin = request.get("plugin").and_then(Value::as_str);
 
             // The approval gate: write tools run only with a matching,
             // unexpired, single-use token for this exact call.
@@ -818,7 +845,11 @@ pub fn route(
                 }
             }
 
-            match backend.call(tool, &input_bytes) {
+            let dispatched = match plugin {
+                Some(plugin_id) => backend.call_from(plugin_id, tool, &input_bytes),
+                None => backend.call(tool, &input_bytes),
+            };
+            match dispatched {
                 Ok(output) => {
                     // Surface the tool's JSON output when it is JSON, else the
                     // raw text, so the client never sees a bare byte blob.
@@ -1851,5 +1882,42 @@ mod tests {
             br#"{"role":"model"}"#,
         );
         assert_eq!(status, 400, "a missing plugin must be refused: {value}");
+    }
+
+    #[test]
+    fn a_call_can_be_pinned_to_one_plugin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = two_providers(dir.path());
+
+        // zenproxy owns `model.chat`, but a settings page still has to be
+        // able to configure the other provider.
+        let output = router
+            .call_from("model-openai", "model.chat", br#"{"messages":[]}"#)
+            .expect("an installed plugin can be addressed directly");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&output).unwrap()["from"],
+            json!("model-openai")
+        );
+
+        // An unknown plugin is an error, not a silent fallback to the owner.
+        let error = router.call_from("nope", "model.chat", b"{}").unwrap_err();
+        assert!(error.contains("nope"), "got: {error}");
+    }
+
+    #[test]
+    fn the_call_route_honours_a_pinned_plugin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = two_providers(dir.path());
+        let approvals = Approvals::new();
+
+        let (status, value) = route(
+            &router,
+            &approvals,
+            "POST",
+            "/call",
+            br#"{"tool":"model.chat","plugin":"model-openai","input":{}}"#,
+        );
+        assert_eq!(status, 200, "call failed: {value}");
+        assert_eq!(value["result"]["from"], json!("model-openai"));
     }
 }

@@ -23,6 +23,14 @@ val ShopSuccess = Color(0xFF15803D)
 val ShopSuccessBg = Color(0xFFE3F5E9)
 val ShopWarning = Color(0xFFB26A00)
 val ShopWarningBg = Color(0xFFFFF3D6)
+/** Field background — `.field` in the settings mockups. */
+val ShopInput = Color(0xFFFBFDFF)
+/** Connected / affirmative green: proxy connected, copy confirmed. */
+val ShopGreen = Color(0xFF16A34A)
+/** The full-width `🔄 بروز‌رسانی` bar under every shop section. */
+val ShopRefresh = Color(0xFF22C55E)
+/** Border of the amber `.note` callout. */
+val ShopAmberLine = Color(0xFFF0D9AE)
 
 private val LightColors = lightColorScheme(
     primary = ShopPrimary,

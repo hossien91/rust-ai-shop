@@ -67,6 +67,7 @@ import ai.rustaishop.ui.drawer.DrawerViewModel
 import ai.rustaishop.ui.drawer.ProxyUiState
 import ai.rustaishop.ui.drawer.QuickSetting
 import ai.rustaishop.ui.drawer.QuickSettingsDrawer
+import ai.rustaishop.ui.settings.ProvidersScreen
 import ai.rustaishop.ui.shop.ShopScreen
 import ai.rustaishop.ui.shop.ShopViewModel
 import ai.rustaishop.ui.theme.ShopCyan
@@ -97,9 +98,9 @@ fun AppNav(client: ApiClient, startError: String? = null) {
     var selectedTab by remember { mutableStateOf(ShopTab.Chat) }
     var drawerMode by remember { mutableStateOf(DrawerMode.Quick) }
     var proxyState by remember { mutableStateOf(ProxyUiState.Idle) }
-    // The providers row opens a real picker over the live /v1/models catalog
-    // instead of closing the drawer on a destination that does not exist.
-    var providersOpen by remember { mutableStateOf(false) }
+    // Quick-settings sub-pages (design 04/05). Non-null replaces the tab
+    // content while the top bar stays, which is how the mockups draw frame B.
+    var settingsPage by remember { mutableStateOf<SettingsPage?>(null) }
     // Same for the logs row: the host's JSONL log through `logs.read`.
     var logsOpen by remember { mutableStateOf(false) }
 
@@ -126,7 +127,7 @@ fun AppNav(client: ApiClient, startError: String? = null) {
     fun onQuickSetting(setting: QuickSetting) {
         scope.launch { quickDrawerState.close() }
         when (setting) {
-            QuickSetting.Providers -> providersOpen = true
+            QuickSetting.Providers -> settingsPage = SettingsPage.Providers
             QuickSetting.Logs -> logsOpen = true
             // Skills, MCP and full settings still have no destination screen;
             // they close the drawer rather than pretend to navigate.
@@ -210,7 +211,12 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                         topBar = {
                             TopBar(
                                 selectedTab = selectedTab,
-                                onTabSelected = { selectedTab = it },
+                                onTabSelected = {
+                                    // Picking a tab leaves any open sub-page,
+                                    // so the tab the user tapped is what they get.
+                                    selectedTab = it
+                                    settingsPage = null
+                                },
                                 onMenuClick = { openQuickDrawer() },
                                 onMoreClick = { openSessionsDrawer() },
                                 modelLabel = chatState.selectedModelId,
@@ -233,16 +239,22 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                     )
                                 }
                             }
-                            when (selectedTab) {
-                                ShopTab.Chat -> ChatScreen(viewModel = chatViewModel)
-                                // The shop's تنظیمات button takes the same quick-settings
-                                // panel the hamburger opens; it was passed the default
-                                // no-op lambda, so the button looked live and did nothing.
-                                ShopTab.Shop -> ShopScreen(
-                                    viewModel = shopViewModel,
-                                    onOpenSettings = { openQuickDrawer() },
+                            when (settingsPage) {
+                                SettingsPage.Providers -> ProvidersScreen(
+                                    client = client,
+                                    onBack = { settingsPage = null },
                                 )
-                                ShopTab.Assistant -> AssistantPlaceholder(onOpenShop = { selectedTab = ShopTab.Shop })
+                                null -> when (selectedTab) {
+                                    ShopTab.Chat -> ChatScreen(viewModel = chatViewModel)
+                                    // The shop's تنظیمات button takes the same quick-settings
+                                    // panel the hamburger opens; it was passed the default
+                                    // no-op lambda, so the button looked live and did nothing.
+                                    ShopTab.Shop -> ShopScreen(
+                                        viewModel = shopViewModel,
+                                        onOpenSettings = { openQuickDrawer() },
+                                    )
+                                    ShopTab.Assistant -> AssistantPlaceholder(onOpenShop = { selectedTab = ShopTab.Shop })
+                                }
                             }
                         }
                     }
@@ -251,20 +263,22 @@ fun AppNav(client: ApiClient, startError: String? = null) {
         }
     }
 
-    if (providersOpen) {
-        ProvidersDialog(
-            models = chatState.models,
-            selectedId = chatState.selectedModelId,
-            errorFa = chatState.modelsErrorFa,
-            onSelect = { id -> chatViewModel.selectModel(id) },
-            onReload = { chatViewModel.loadModels() },
-            onDismiss = { providersOpen = false },
-        )
-    }
-
     if (logsOpen) {
         LogsDialog(client = client, onDismiss = { logsOpen = false })
     }
+}
+
+/**
+ * A quick-settings sub-page (design `04-settings-quick` B/C/D and
+ * `05-settings-full`), shown in place of the tab content while the top bar
+ * stays — the way the mockups draw frame B.
+ *
+ * Only [Providers] exists so far. The other rows still close the drawer
+ * rather than naming a page that is not built, which is the honest failure
+ * mode this enum replaces for the one destination that does exist.
+ */
+private enum class SettingsPage {
+    Providers,
 }
 
 /**
@@ -283,74 +297,6 @@ private fun AssistantPlaceholder(onOpenShop: () -> Unit) {
         )
         TextButton(onClick = onOpenShop) { Text("رفتن به فروشگاه") }
     }
-}
-
-/**
- * "ارائه‌دهندگان" row: the live model catalog from `GET /v1/models`.
- *
- * The row used to close the drawer on nothing — none of the quick-settings
- * destinations have screens yet — so it read as a dead button. This picker is
- * backed by the same catalog the chat composer uses, and picking a row switches
- * the active model through [ChatViewModel.selectModel].
- */
-@Composable
-private fun ProvidersDialog(
-    models: List<String>,
-    selectedId: String?,
-    errorFa: String?,
-    onSelect: (String) -> Unit,
-    onReload: () -> Unit,
-    onDismiss: () -> Unit,
-) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text("ارائه‌دهندگان مدل") },
-        text = {
-            Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState())) {
-                if (errorFa != null) {
-                    Text(
-                        errorFa,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error,
-                        modifier = Modifier.padding(bottom = 8.dp),
-                    )
-                }
-                if (models.isEmpty()) {
-                    Text(
-                        if (errorFa == null) "مدلی از سرور نیامد." else "مدلی برای نمایش نیست.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 8.dp),
-                    )
-                }
-                models.forEach { id ->
-                    val selected = id == selectedId
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                if (selected) MaterialTheme.colorScheme.primaryContainer
-                                else Color.Transparent,
-                            )
-                            .clickable { onSelect(id) }
-                            .padding(horizontal = 4.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        RadioButton(selected = selected, onClick = { onSelect(id) })
-                        Text(
-                            id,
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Normal,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-        },
-        confirmButton = { TextButton(onClick = onReload) { Text("تازه‌سازی") } },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("بستن") } },
-    )
 }
 
 /**

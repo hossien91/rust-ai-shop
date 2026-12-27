@@ -284,3 +284,17 @@ data class LogEntryDto(
     val message: String? = null,
     val timestamp: String? = null,
 )
+
+/**
+ * `GET /providers`: the provider choice, plus the plugins that can take
+ * each role.
+ *
+ * [selection] is `role → plugin id` (only roles with a saved choice appear);
+ * [roles] is `role → every loaded plugin providing it` — exactly the choice
+ * a picker renders.
+ */
+@Serializable
+data class ProvidersState(
+    val selection: Map<String, String> = emptyMap(),
+    val roles: Map<String, List<String>> = emptyMap(),
+)

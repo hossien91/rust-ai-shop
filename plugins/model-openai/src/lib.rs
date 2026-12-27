@@ -54,6 +54,14 @@ pub const BASE_URL_KEY: &str = "model:base_url";
 /// KV key holding the configured default model id.
 pub const MODEL_KEY: &str = "model:id";
 
+/// KV key holding the display name the Providers page shows for this
+/// provider.
+pub const NAME_KEY: &str = "model:name";
+
+/// KV key holding the models the operator ticked in the extract popup, as a
+/// JSON array of ids. Absent means "just the default".
+pub const MODELS_KEY: &str = "model:list";
+
 /// Name of the host secret holding the OpenAI API key.
 pub const API_KEY_SECRET: &str = "openai_api_key";
 
@@ -75,11 +83,40 @@ pub const TOOLS: &[Tool] = &[
         r#"{"type":"object","properties":{}}"#,
     ),
     Tool::with_schema(
+        "model.list_models",
+        "Fetch the model ids the configured endpoint offers, so a provider's model list can be extracted.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
         "proxy.models",
         "List the model ids this provider offers.",
         r#"{"type":"object","properties":{}}"#,
     ),
 ];
+
+/// Model ids out of a `/models` response: OpenAI's `{"data":[{"id":…}]}`
+/// or a gateway's `{"models":["…"]}`. Anything else yields no ids, which
+/// the caller reports as an error rather than an empty success.
+fn model_ids(value: &serde_json::Value) -> Vec<String> {
+    let collect = |items: &[serde_json::Value]| -> Vec<String> {
+        items
+            .iter()
+            .filter_map(|item| {
+                item.get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| item.as_str().map(str::to_string))
+            })
+            .collect()
+    };
+    if let Some(items) = value.get("data").and_then(serde_json::Value::as_array) {
+        return collect(items);
+    }
+    if let Some(items) = value.get("models").and_then(serde_json::Value::as_array) {
+        return collect(items);
+    }
+    Vec::new()
+}
 
 /// Every tool above, as `{"tools":[…]}` — what `model.tools.list` returns so
 /// a UI can render the catalog without hardcoding it.
@@ -279,7 +316,8 @@ impl<C: Context> ModelPlugin<C> {
         format!("{}/chat/completions", self.base_url())
     }
 
-    /// Persist `base_url` and/or `model` and report the resulting config.
+    /// Persist `base_url`, `model` and/or `name` and report the resulting
+    /// config.
     ///
     /// Fields that are absent or `null` are left alone, so a UI can send only
     /// what the user edited. A Base URL must be an absolute http(s) URL — the
@@ -291,12 +329,19 @@ impl<C: Context> ModelPlugin<C> {
             base_url: Option<String>,
             #[serde(default)]
             model: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+            /// The ids ticked in the extract popup; an empty list clears the
+            /// choice so [`model_choices`](Self::model_choices) falls back
+            /// to the default model.
+            #[serde(default)]
+            models: Option<Vec<String>>,
         }
 
         let request: ConfigureRequest = serde_json::from_slice(input).map_err(|error| {
             PluginError::invalid_input(
                 "model.configure",
-                format!("expected base_url and/or model: {error}"),
+                format!("expected base_url, model, name and/or models: {error}"),
             )
         })?;
 
@@ -313,38 +358,138 @@ impl<C: Context> ModelPlugin<C> {
         if let Some(model) = request.model.filter(|value| !value.trim().is_empty()) {
             self.context.kv_set(MODEL_KEY, model.trim().as_bytes())?;
         }
+        if let Some(name) = request.name.filter(|value| !value.trim().is_empty()) {
+            self.context.kv_set(NAME_KEY, name.trim().as_bytes())?;
+        }
+        if let Some(models) = request.models {
+            let ids: Vec<String> = models
+                .into_iter()
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect();
+            let text = serde_json::to_string(&ids).map_err(|error| PluginError::Internal {
+                message: format!("encoding the model list: {error}"),
+            })?;
+            self.context.kv_set(MODELS_KEY, text.as_bytes())?;
+        }
 
         self.config_json()
     }
 
     /// The current configuration, as [`configure`] returns it.
+    ///
+    /// `secret` names the Keystore entry this provider reads its API key
+    /// from, so the UI can write the key straight to the Keystore instead of
+    /// carrying it across the local HTTP bridge.
     pub fn config_json(&mut self) -> Result<Vec<u8>, PluginError> {
         let base_url = self.base_url();
         let model = self.model_id();
+        let name = self.display_name();
+        let models = self.model_choices();
         serde_json::to_vec(&serde_json::json!({
+            "name": name,
             "base_url": base_url,
             "model": model,
+            "models": models,
             "endpoint": format!("{base_url}/chat/completions"),
+            "secret": API_KEY_SECRET,
         }))
         .map_err(|error| PluginError::Internal {
             message: format!("encoding the model configuration: {error}"),
         })
     }
 
+    /// Fetch `{base_url}/models` with the stored API key — the "extract
+    /// models" button in the Providers page.
+    ///
+    /// OpenAI answers `{"data":[{"id":…}]}` and some gateways answer
+    /// `{"models":["…"]}`; both are accepted rather than rejecting a working
+    /// endpoint over a shape difference.
+    pub fn list_models(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let url = format!("{}/models", self.base_url());
+        let secret = self.context.secret(API_KEY_SECRET)?;
+        let authorization = format!("Bearer {}", String::from_utf8_lossy(secret.expose()));
+        let headers = [("Authorization", authorization.as_str())];
+        let response = self.context.http(HttpRequest {
+            method: HttpMethod::Get,
+            url: &url,
+            headers: &headers,
+            body: b"",
+        })?;
+
+        if response.status != 200 {
+            let snippet: String = String::from_utf8_lossy(&response.body)
+                .chars()
+                .take(200)
+                .collect();
+            return Err(PluginError::Host {
+                operation: "GET /models",
+                message: format!("status {} from {url}: {snippet}", response.status),
+            });
+        }
+
+        let value: serde_json::Value = serde_json::from_slice(&response.body).map_err(|error| {
+            PluginError::Host {
+                operation: "GET /models",
+                message: format!("response was not JSON: {error}"),
+            }
+        })?;
+        let ids: Vec<String> = model_ids(&value);
+        if ids.is_empty() {
+            return Err(PluginError::Host {
+                operation: "GET /models",
+                message: format!("no model ids found in the response from {url}"),
+            });
+        }
+
+        let models: Vec<serde_json::Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "id": id, "name": id }))
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "models": models })).map_err(|error| {
+            PluginError::Internal {
+                message: format!("encoding the model list: {error}"),
+            }
+        })
+    }
+
+    /// The saved display name, or the plugin's own name.
+    pub fn display_name(&mut self) -> String {
+        self.context
+            .kv_get(NAME_KEY)
+            .ok()
+            .flatten()
+            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "OpenAI".to_string())
+    }
+
     /// The one model this provider offers, for `proxy.models`.
     pub fn proxy_models(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        let model = self.model_id();
         let provider = "openai";
-        serde_json::to_vec(&serde_json::json!({
-            "models": [{
-                "id": model,
-                "name": model,
-                "provider": provider,
-            }],
-        }))
-        .map_err(|error| PluginError::Internal {
-            message: format!("encoding the model list: {error}"),
+        let models: Vec<serde_json::Value> = self
+            .model_choices()
+            .into_iter()
+            .map(|id| serde_json::json!({ "id": id, "name": id, "provider": provider }))
+            .collect();
+        serde_json::to_vec(&serde_json::json!({ "models": models })).map_err(|error| {
+            PluginError::Internal {
+                message: format!("encoding the model list: {error}"),
+            }
         })
+    }
+
+    /// The models the operator ticked in the extract popup, or just the
+    /// configured default when nothing has been extracted yet.
+    pub fn model_choices(&mut self) -> Vec<String> {
+        let stored = self
+            .context
+            .kv_get(MODELS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+            .filter(|ids| !ids.is_empty());
+        stored.unwrap_or_else(|| vec![self.model_id()])
     }
 
     /// Parse `input` as a [`ChatCompletionRequest`], read the
@@ -474,6 +619,7 @@ impl<C: Context> Plugin for ModelPlugin<C> {
                 Ok(output)
             }
             "model.tools.list" => Ok(tools_list()),
+            "model.list_models" => self.list_models(input),
             "proxy.models" => self.proxy_models(input),
             other => Err(unsupported(other)),
         }
@@ -491,7 +637,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    use super::{API_KEY_SECRET, ModelPlugin, TOOLS};
+    use super::{API_KEY_SECRET, DEFAULT_MODEL, ModelPlugin, TOOLS};
 
     /// A request the context received, with owned fields so it outlives the
     /// call that produced it.
@@ -844,6 +990,7 @@ mod tests {
                 "model.chat",
                 "model.configure",
                 "model.tools.list",
+                "model.list_models",
                 "proxy.models"
             ]
         );
@@ -917,6 +1064,67 @@ mod tests {
         assert_eq!(kept["model"], json!("gpt-4o"));
     }
 
+    /// A context with every capability the model plugin asks for.
+    fn configured(secret: &str) -> RecordingContext {
+        RecordingContext::with(vec![
+            Capability::Kv,
+            Capability::Secrets,
+            Capability::Http(vec!["*".to_string()]),
+        ])
+        .with_secret(secret)
+    }
+
+    #[test]
+    fn list_models_reads_both_response_shapes() {
+        // OpenAI's `{"data":[{"id":…}]}`.
+        let mut openai = ModelPlugin::new(
+            configured("key").with_response(200, br#"{"data":[{"id":"gpt-4o-mini"},{"id":"gpt-4o"}]}"#),
+        );
+        let value: Value = serde_json::from_slice(&openai.list_models(b"{}").unwrap()).unwrap();
+        assert_eq!(value["models"].as_array().unwrap().len(), 2);
+        assert_eq!(value["models"][0]["id"], json!("gpt-4o-mini"));
+
+        // A gateway's plain `{"models":["…"]}`.
+        let mut gateway = ModelPlugin::new(
+            configured("key").with_response(200, br#"{"models":["qwen4-35b-a3b"]}"#),
+        );
+        let value: Value = serde_json::from_slice(&gateway.list_models(b"{}").unwrap()).unwrap();
+        assert_eq!(value["models"][0]["id"], json!("qwen4-35b-a3b"));
+    }
+
+    #[test]
+    fn list_models_reports_a_non_200_with_its_status_and_body() {
+        let mut plugin =
+            ModelPlugin::new(configured("key").with_response(401, br#"{"error":"bad key"}"#));
+        let error = plugin.list_models(b"{}").unwrap_err();
+        assert!(error.to_string().contains("401"), "got: {error}");
+        assert!(
+            error.to_string().contains("bad key"),
+            "the body must reach the user: {error}"
+        );
+    }
+
+    #[test]
+    fn list_models_reports_a_body_that_is_not_a_model_list() {
+        let mut plugin = ModelPlugin::new(configured("key").with_response(200, br#"{"ok":true}"#));
+        let error = plugin.list_models(b"{}").unwrap_err();
+        assert!(
+            error.to_string().contains("no model ids"),
+            "an empty success would look like a provider with no models: {error}"
+        );
+    }
+
+    #[test]
+    fn the_config_names_the_keystore_entry_the_ui_should_write() {
+        let mut plugin = ModelPlugin::new(configured(""));
+        let config: Value = serde_json::from_slice(&plugin.config_json().unwrap()).unwrap();
+        assert_eq!(
+            config["secret"], json!("openai_api_key"),
+            "the UI writes the key straight to the Keystore, so it must be told the entry name"
+        );
+        assert_eq!(config["name"], json!("OpenAI"));
+    }
+
     #[test]
     fn plugin_toml_matches_the_manifest() {
         #[derive(serde::Deserialize)]
@@ -953,5 +1161,36 @@ mod tests {
             .collect();
         from_manifest.sort();
         assert_eq!(from_file, from_manifest);
+    }
+
+    #[test]
+    fn the_extracted_model_list_round_trips_and_falls_back_to_the_default() {
+        let mut plugin = ModelPlugin::new(configured(""));
+
+        // Nothing extracted yet: the configured default is the whole list.
+        assert_eq!(plugin.model_choices(), vec![DEFAULT_MODEL.to_string()]);
+
+        let saved: Value = serde_json::from_slice(
+            &plugin
+                .configure(br#"{"models":["qwen4-35b-a3b","qwen3-32b"]}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["models"], json!(["qwen4-35b-a3b", "qwen3-32b"]));
+
+        // `proxy.models` is what the chat's model picker reads.
+        let listed: Value = serde_json::from_slice(&plugin.proxy_models(b"{}").unwrap()).unwrap();
+        let ids: Vec<&str> = listed["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["qwen4-35b-a3b", "qwen3-32b"]);
+
+        // Clearing the list falls back to the default rather than offering
+        // the chat an empty catalog.
+        plugin.configure(br#"{"models":[]}"#).unwrap();
+        assert_eq!(plugin.model_choices(), vec![DEFAULT_MODEL.to_string()]);
     }
 }
