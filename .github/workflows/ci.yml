@@ -233,3 +233,67 @@ jobs:
         with:
           name: android-kotlin-ui-apk
           path: apps/android-kotlin/app/build/outputs/apk/debug/*.apk
+
+  android-ui-embedded:
+    # Self-contained APK: Rust host (.so) + WASM plugins inside the APK.
+    # The plain android-ui job above stays untouched (Kotlin-only APK).
+    name: build embedded Kotlin UI APK (host .so + wasm plugins)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions-rust-lang/setup-rust-toolchain@v1
+        with:
+          toolchain: stable
+          target: wasm32-wasip1,aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android-ui-embedded
+      - name: Set up the Android SDK and NDK
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          SDKMANAGER=$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -1)
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found under $SDK/cmdline-tools" >&2
+            exit 1
+          fi
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" --install "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.0.12077973"
+          {
+            echo "ANDROID_HOME=$SDK"
+            echo "ANDROID_SDK_ROOT=$SDK"
+            echo "ANDROID_NDK_HOME=$SDK/ndk/27.0.12077973"
+          } >> "$GITHUB_ENV"
+      # Plugins are built by the script's own cargo invocations (per
+      # plugin dir, honoring each plugins/<dir>/.cargo/config.toml
+      # target-dir). Explicit pre-build:
+      #   cargo build -p zenproxy -p store-woo -p agent \
+      #     --target wasm32-wasip1 --release
+      # Package names verified against plugins/*/Cargo.toml; all three
+      # (zenproxy, store-woo, agent) are cdylib wasm plugins with a
+      # plugin.toml, so none is dropped. The script reuses these
+      # artifacts and stages them; host-android is built in-script:
+      #   cargo build -p host-android --target aarch64-linux-android --release
+      - name: Build embedded APK (host .so + wasm plugins + Gradle)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ env.ANDROID_HOME }}/ndk/27.0.12077973/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android26-clang
+          EMBEDDED_RUN_UNIT_TESTS: "1"
+        run: apps/android-kotlin/scripts/build-embedded-apk.sh
+      - name: Upload Kotlin UI test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-kotlin-ui-embedded-test-reports
+          path: |
+            apps/android-kotlin/app/build/reports/tests/
+            apps/android-kotlin/app/build/test-results/
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-kotlin-ui-embedded-apk
+          path: apps/android-kotlin/app/build/outputs/apk/debug/*.apk

@@ -21,6 +21,11 @@ android {
         versionName = "0.1.0"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables { useSupportLibrary = true }
+        // Native host: `libhost_android.so` is prebuilt by cargo
+        // (crates/host-android) and placed under src/main/jniLibs/<abi>/.
+        // No NDK/CMake build is wired here; abiFilters below keep the APK
+        // to the ABIs the Rust side currently produces.
+        ndk { abiFilters += listOf("arm64-v8a") }
     }
 
     buildTypes {
@@ -37,6 +42,14 @@ android {
     buildFeatures { compose = true }
     packaging {
         resources { excludes += "/META-INF/{AL2.0,LGPL2.1}" }
+        jniLibs {
+            // jniLibs at src/main/jniLibs/<abi>/libhost_android.so are
+            // loaded via System.loadLibrary("host_android").
+            keepDebugSymbols += "**/libhost_android.so"
+            // Single arm64 copy is staged by scripts/build-embedded-apk.sh;
+            // pickFirst guards against a duplicate from a transitive AAR.
+            pickFirsts += "**/libhost_android.so"
+        }
     }
     testOptions {
         unitTests.isReturnDefaultValues = true

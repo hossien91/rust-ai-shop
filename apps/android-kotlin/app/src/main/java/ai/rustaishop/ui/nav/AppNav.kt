@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -34,6 +36,9 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import ai.rustaishop.EmbeddedHostStarter
+import ai.rustaishop.EmbeddedHostState
+import ai.rustaishop.EmbeddedHostStatus
 import ai.rustaishop.core.ApiClient
 import ai.rustaishop.ui.chat.ChatScreen
 import ai.rustaishop.ui.chat.ChatViewModel
@@ -78,6 +83,16 @@ fun AppNav(client: ApiClient) {
     val drawerViewModel: DrawerViewModel = viewModel(factory = DrawerViewModel.factory(client))
     val chatState by chatViewModel.state.collectAsStateWithLifecycle()
 
+    // Embedded Rust host: started exactly once per composition on launch.
+    // Runs loadLibrary/startServer/health-check on IO (inside the starter);
+    // a missing native library degrades the UI (banner) instead of crashing.
+    // The bridge token is never held in Compose state (starter-internal only).
+    var embeddedHostStatus by remember { mutableStateOf<EmbeddedHostStatus?>(null) }
+    val appContext = LocalContext.current.applicationContext
+    LaunchedEffect(Unit) {
+        embeddedHostStatus = EmbeddedHostStarter.startEmbeddedHost(appContext, client)
+    }
+
     ModalNavigationDrawer(
         drawerState = drawerState,
         drawerContent = {
@@ -110,6 +125,8 @@ fun AppNav(client: ApiClient) {
             },
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
+                Column(Modifier.fillMaxSize()) {
+                    embeddedHostStatus?.let { EmbeddedHostBanner(it) }
                 when {
                     showSettings -> SettingsPlaceholder(
                         onBack = { showSettings = false; selectedTab = ShopTab.Chat },
@@ -124,6 +141,67 @@ fun AppNav(client: ApiClient) {
                         onOpenShop = { selectedTab = ShopTab.Shop },
                     )
                 }
+                }
+            }
+        }
+    }
+}
+
+
+/**
+ * Non-blocking status banner for the embedded Rust host.
+ * - `DEGRADED`: persistent, dismissible warning (server not running).
+ * - `RUNNING_NO_TOKEN`: dismissible info note (started without a bridge
+ *   token; acceptable on loopback, see EmbeddedHost KDoc).
+ * - `STARTING` / `RUNNING`: nothing (no chrome when all is well).
+ * Only presence of the token is shown, never its value.
+ */
+@Composable
+private fun EmbeddedHostBanner(status: EmbeddedHostStatus) {
+    val context = LocalContext.current
+    var dismissed by remember { mutableStateOf(false) }
+    if (dismissed) return
+    val isDegraded = status.state == EmbeddedHostState.DEGRADED
+    val isNoToken = status.state == EmbeddedHostState.RUNNING_NO_TOKEN
+    if (!isDegraded && !isNoToken) return
+    val container = if (isDegraded) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
+    Card(
+        modifier = Modifier.fillMaxWidth().padding(12.dp),
+        colors = CardDefaults.cardColors(containerColor = container),
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Text(
+                when {
+                    isDegraded -> "سرور داخلی اجرا نشد"
+                    else -> "سرور داخلی بدون توکن اتصال اجرا شد"
+                },
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Bold,
+            )
+            Text(
+                when {
+                    isDegraded -> status.messageFa.orEmpty()
+                    else -> "توکن اتصال (bridge_token) تنظیم نشده است؛ سرور فقط روی loopback پاسخ می‌دهد. " +
+                        "برای فعال‌کردن احراز از تنظیمات اتصال توکن بگذارید."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+            TextButton(
+                onClick = { dismissed = true },
+                modifier = Modifier.padding(top = 2.dp),
+            ) { Text("بستن") }
+            if (isDegraded && status.messageFa != null) {
+                Text(
+                    "پنل‌ها همچنان قابل استفاده‌اند؛ بخش‌های متصل به سرور ممکن است خطا بدهند.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
             }
         }
     }

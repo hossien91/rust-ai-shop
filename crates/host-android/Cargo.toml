@@ -5,13 +5,20 @@ edition.workspace = true
 license.workspace = true
 publish = false
 rust-version.workspace = true
-description = "JNI bridge for the Android shell: Keystore-backed Secrets source"
+description = "JNI bridge for the Android shell: Keystore-backed Secrets source and embedded multi-plugin HTTP host"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+host = { path = "../host" }
+kernel = { workspace = true }
 plugin-sdk = { path = "../plugin-sdk" }
+serde_json = { workspace = true }
+toml = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.22"
+
+[dev-dependencies]
+wat = "1.258.3"

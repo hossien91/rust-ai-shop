@@ -1087,8 +1087,13 @@ dependencies = [
 name = "host-android"
 version = "0.1.0"
 dependencies = [
+ "host",
  "jni",
+ "kernel",
  "plugin-sdk",
+ "serde_json",
+ "toml 0.8.23",
+ "wat",
 ]
 
 [[package]]
