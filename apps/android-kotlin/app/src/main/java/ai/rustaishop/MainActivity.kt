@@ -15,10 +15,12 @@ class MainActivity : ComponentActivity() {
         // Boot the in-process Rust bridge before any ApiClient call. It mints
         // its own bearer token, so nothing is configured by hand: no Keystore
         // secret to enter, no base URL to point at.
+        var startError: String? = null
         val bridgeToken = when (val r = NativeBackend.start(applicationContext)) {
             is NativeBackend.StartResult.Ok -> r.token
             is NativeBackend.StartResult.Error -> {
                 android.util.Log.e("MainActivity", "bridge failed to start: ${r.message}")
+                startError = r.message
                 null
             }
         }
@@ -29,7 +31,7 @@ class MainActivity : ComponentActivity() {
         )
         setContent {
             RustAiShopTheme {
-                AppNav(client = client)
+                AppNav(client = client, startError = startError)
             }
         }
     }

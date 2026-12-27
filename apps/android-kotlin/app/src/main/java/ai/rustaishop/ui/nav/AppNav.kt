@@ -22,6 +22,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.Surface
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
@@ -69,7 +70,7 @@ private enum class DrawerMode { Quick, Sessions }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AppNav(client: ApiClient) {
+fun AppNav(client: ApiClient, startError: String? = null) {
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableStateOf(ShopTab.Chat) }
@@ -153,6 +154,22 @@ fun AppNav(client: ApiClient) {
             },
         ) { padding ->
             Box(Modifier.fillMaxSize().padding(padding)) {
+                if (startError != null) {
+                    // Bridge failed to start: show the native diagnostic right
+                    // here instead of making the user dig through logcat.
+                    Surface(
+                        color = MaterialTheme.colorScheme.errorContainer,
+                        modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(12.dp),
+                    ) {
+                        Text(
+                            "سرور داخلی اجرا نشد:
+$startError",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
+                }
                 when (selectedTab) {
                     ShopTab.Chat -> ChatScreen(viewModel = chatViewModel)
                     ShopTab.Shop -> ShopScreen(viewModel = shopViewModel)
