@@ -218,22 +218,32 @@ jobs:
           done
       - name: Package plugin directories
         # The host loads a plugin from a directory holding plugin.toml plus a
-        # file named plugin.wasm, so ship exactly that shape.
+        # file named plugin.wasm, so ship exactly that shape. A plugin lands in
+        # its own target/ only when it carries a .cargo/config.toml (most do,
+        # tool-fs does not) — check both so the packer never depends on that.
         run: |
           set -euo pipefail
           mkdir -p plugin-pack
           for p in hello-tool model-openai agent tool-fs tool-shell tool-logs \
                    tool-system mcp store-woo zenproxy; do
             id=$(sed -n 's/^id *= *"\(.*\)".*/\1/p' "plugins/$p/plugin.toml" | head -1)
-            wasm="plugins/$p/target/wasm32-wasip1/release/$(echo "$p" | tr '-' '_').wasm"
-            if [ -z "$id" ] || [ ! -f "$wasm" ]; then
-              echo "cannot pack plugin '$p' (id='$id', wasm='$wasm')" >&2
+            crate=$(echo "$p" | tr '-' '_')
+            wasm=""
+            for candidate in \
+              "plugins/$p/target/wasm32-wasip1/release/$crate.wasm" \
+              "target/wasm32-wasip1/release/$crate.wasm"; do
+              if [ -f "$candidate" ]; then wasm="$candidate"; break; fi
+            done
+            if [ -z "$id" ] || [ -z "$wasm" ]; then
+              echo "cannot pack plugin '$p' (id='$id', crate='$crate')" >&2
+              ls -la "plugins/$p/target/wasm32-wasip1/release/" 2>/dev/null || true
+              ls -la "target/wasm32-wasip1/release/" 2>/dev/null || true
               exit 1
             fi
             mkdir -p "plugin-pack/$id"
             cp "plugins/$p/plugin.toml" "plugin-pack/$id/plugin.toml"
             cp "$wasm" "plugin-pack/$id/plugin.wasm"
-            echo "packed $id ($(stat -c%s "$wasm") bytes)"
+            echo "packed $id <- $wasm ($(stat -c%s "$wasm") bytes)"
           done
           echo "--- bundle ---"
           du -sh plugin-pack

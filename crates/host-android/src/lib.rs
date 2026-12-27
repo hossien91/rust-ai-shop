@@ -166,7 +166,7 @@ pub extern "system" fn JNI_OnLoad(
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
-    raw_env: *mut jni::sys::JNIEnv,
+    _raw_env: *mut jni::sys::JNIEnv,
     _instance: jni::sys::jobject,
     j_plugins_dir: jni::sys::jstring,
     j_data_dir: jni::sys::jstring,
@@ -174,21 +174,35 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     port: jni::sys::jint,
     j_token: jni::sys::jstring,
 ) -> jni::sys::jboolean {
-    // SAFETY: the JVM hands us a live JNIEnv for this call by contract.
-    let env = unsafe { jni::Env::from_raw(raw_env) };
+    // The raw JNIEnv is the JNI ABI's first argument but we never touch it:
+    // the VM handle JNI_OnLoad stored is the same path KeystoreSecrets uses,
+    // and `attach_current_thread` hands back a scoped Env on an already
+    // attached thread without detaching it.
+    let Some(vm) = JAVA_VM.get() else {
+        return 0;
+    };
 
-    // Every argument first: a null path is a caller mistake, not a server
-    // failure, and reading them up front keeps the borrow of `env` short.
-    let Some(plugins_dir) = jstring_to_owned(&env, j_plugins_dir) else {
+    // Every argument inside the attach scope: a null path is a caller mistake,
+    // not a server failure, and the owned Strings let the borrow of `env` end
+    // before the plugin is loaded.
+    let parsed = vm
+        .attach_current_thread(|env| -> jni::errors::Result<(
+            String,
+            String,
+            String,
+            Option<String>,
+        )> {
+            let plugins_dir = jstring_to_owned(env, j_plugins_dir)?;
+            let data_dir = jstring_to_owned(env, j_data_dir)?;
+            let plugin_id = jstring_to_owned(env, j_plugin_id)?;
+            // A null token is legitimate: the bridge then runs without auth.
+            let token = jstring_to_owned(env, j_token).ok();
+            Ok((plugins_dir, data_dir, plugin_id, token))
+        })
+        .ok();
+    let Some((plugins_dir, data_dir, plugin_id, token)) = parsed else {
         return 0;
     };
-    let Some(data_dir) = jstring_to_owned(&env, j_data_dir) else {
-        return 0;
-    };
-    let Some(plugin_id) = jstring_to_owned(&env, j_plugin_id) else {
-        return 0;
-    };
-    let token = jstring_to_owned(&env, j_token);
 
     let plugin_dir = std::path::Path::new(&plugins_dir).join(&plugin_id);
     let data_path = std::path::Path::new(&data_dir);
@@ -205,19 +219,26 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     1
 }
 
-/// Read a `jstring` argument into an owned `String`; `None` for a null one.
+/// Read a `jstring` argument into an owned `String`.
+///
+/// A null argument is [`jni::errors::Error::NullPtr`], so the caller can tell
+/// "the shell passed nothing" apart from a conversion failure.
 #[cfg(target_os = "android")]
-fn jstring_to_owned(env: &jni::Env, raw: jni::sys::jstring) -> Option<String> {
+fn jstring_to_owned(
+    env: &mut jni::Env,
+    raw: jni::sys::jstring,
+) -> jni::errors::Result<String> {
     use jni::objects::{JObject, JString};
 
     if raw.is_null() {
-        return None;
+        return Err(jni::errors::Error::NullPtr("jstring argument is null"));
     }
     // SAFETY: `raw` is a live argument the JVM passed to this call.
     let object = unsafe { JObject::from_raw(env, raw as jni::sys::jobject) };
-    let string: JString = env.cast_local(object).ok()?;
-    let chars = string.mutf8_chars(env).ok()?;
-    Some(String::from_utf8_lossy(chars.to_bytes()).into_owned())
+    let string: JString = env.cast_local::<JString>(object)?;
+    let chars = string.mutf8_chars(env)?;
+    // MUTF8Chars borrows `env`; copy to owned bytes before returning.
+    Ok(String::from_utf8_lossy(chars.to_bytes()).into_owned())
 }
 
 #[cfg(test)]
