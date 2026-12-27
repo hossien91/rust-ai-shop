@@ -2,7 +2,6 @@ package ai.rustaishop.ui.nav
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
@@ -23,14 +22,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -57,9 +54,9 @@ import kotlinx.serialization.json.jsonPrimitive
  * and a simple tab switch (no heavy navigation graph needed for MVP;
  * Navigation Compose is on the classpath if routes grow).
  *
- * All screens share ONE ApiClient. The bearer token comes from the
- * Android Keystore via KeystoreBridge (see core/KeystoreBridge.kt);
- * it is read per-request and never stored in UI state.
+ * All screens share ONE ApiClient. The bearer token is minted by the
+ * in-process Rust bridge (`core/NativeBackend`) at startup, so there is no
+ * credential to enter and nothing is kept in UI state.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -151,17 +148,7 @@ private fun AssistantPlaceholder(onOpenSettings: () -> Unit, onOpenShop: () -> U
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun SettingsPlaceholder(onBack: () -> Unit) {
-    val context = LocalContext.current
     val snackbar = remember { SnackbarHostState() }
-    // Bearer token lives in KeystoreBridge; the field only accepts input
-    // and hands it to the bridge — the value is never kept in Compose state.
-    var tokenInput by remember { mutableStateOf("") }
-    var saved by remember { mutableStateOf(false) }
-    LaunchedEffect(Unit) {
-        // Reflect only presence, never the value itself.
-        val present = runCatching { ai.rustaishop.core.KeystoreBridge.readSecret("bridge_token") }.getOrNull()
-        saved = !present.isNullOrBlank()
-    }
     Scaffold(
         topBar = {
             TopAppBar(
@@ -180,42 +167,22 @@ private fun SettingsPlaceholder(onBack: () -> Unit) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            // The bridge is in-process and mints its own token, so there is no
+            // credential to enter and nothing to store in the Keystore.
             SettingsField(
                 label = "توکن اتصال (Bearer)",
-                value = if (saved) "ذخیره شده در Keystore" else "تنظیم نشده",
-                isSecret = true,
+                value = "خودکار — بدون تنظیم",
                 modifier = Modifier.padding(top = 12.dp),
             )
-            androidx.compose.material3.OutlinedTextField(
-                value = tokenInput,
-                onValueChange = { tokenInput = it },
-                label = { Text("توکن جدید") },
-                modifier = Modifier.fillMaxWidth().padding(top = 12.dp),
-                singleLine = true,
-            )
-            TextButton(
-                onClick = {
-                    val v = tokenInput.trim()
-                    scopeSaveToken(context, v)
-                    tokenInput = ""
-                    saved = v.isNotEmpty()
-                },
-                modifier = Modifier.padding(top = 8.dp),
-            ) { Text("ذخیره در Keystore") }
             Icon(Icons.Filled.Settings, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
             Text(
-                "توکن فقط داخل Android Keystore ذخیره می‌شود و هیچ‌وقت در UI state یا لاگ نمایش داده نمی‌شود. آدرس پایهٔ پیش‌فرض: 127.0.0.1:8080 (روی دستگاه/شبیه‌ساز).",
+                "برنامه خودش به پل داخلی وصل می‌شود و توکن را می‌سازد؛ نیازی به رمز یا توکن دستی نیست. آدرس پیش‌فرض: 127.0.0.1:8080 (روی دستگاه/شبیه‌ساز).",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 12.dp),
             )
         }
     }
-}
-
-private fun scopeSaveToken(context: android.content.Context, token: String) {
-    if (token.isEmpty()) return
-    runCatching { ai.rustaishop.core.KeystoreBridge.writeSecret(context, "bridge_token", token) }
 }
 
 /**
