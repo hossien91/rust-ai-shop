@@ -122,6 +122,26 @@ pub const TOOLS: &[Tool] = &[
         "List product categories. Output: the WooCommerce categories array.",
         r#"{"type":"object"}"#,
     ),
+    Tool::with_schema(
+        "store.customers.list",
+        "List customers. Input (all optional): {\"page\":1,\"per_page\":20,\"status\":\"active\"}. Output: the WooCommerce customers array.",
+        r#"{"type":"object","properties":{"page":{"type":"integer"},"per_page":{"type":"integer"},"status":{"type":"string"}}}"#,
+    ),
+    Tool::with_schema(
+        "store.customers.get",
+        "Get one customer by id. Input: {\"id\":123}. Output: the customer object.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.coupons.list",
+        "List coupons. Input (all optional): {\"page\":1,\"per_page\":20,\"status\":\"active\"}. Output: the WooCommerce coupons array.",
+        r#"{"type":"object","properties":{"page":{"type":"integer"},"per_page":{"type":"integer"},"status":{"type":"string"}}}"#,
+    ),
+    Tool::with_schema(
+        "store.coupons.get",
+        "Get one coupon by code. Input: {\"code\":\"SUMMER20\"}. Output: the coupon object.",
+        r#"{"type":"object","properties":{"code":{"type":"string"}}}"#,
+    ),
 ];
 
 /// The shop configuration persisted in the host KV.
@@ -354,6 +374,10 @@ impl<C: Context> StoreWooPlugin<C> {
             "store.orders.update" => self.orders_update(input),
             "store.inventory.update" => self.inventory_update(input),
             "store.categories.list" => self.categories_list(),
+            "store.customers.list" => self.customers_list(input),
+            "store.customers.get" => self.customers_get(input),
+            "store.coupons.list" => self.coupons_list(input),
+            "store.coupons.get" => self.coupons_get(input),
             other => Err(unsupported(other)),
         }
     }

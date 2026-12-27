@@ -158,7 +158,11 @@ impl Context for ExtismContext {
         });
         let payload = request.to_string();
         let response = self.host_call("log_read", host_log_read, &payload)?;
-        // Parse the response as JSON array of objects
+        // The host answers `{"entries": [...]}` — one wrapper object, so the
+        // shape can grow without breaking callers. A bare array is accepted
+        // too: this plugin must keep reading whatever the host puts on the
+        // other side of the ABI, and refusing a shape it merely *expected*
+        // differently is what made every log read fail with a 502.
         let entries_json: Value = serde_json::from_str(
             std::str::from_utf8(&response).unwrap_or(""),
         )
@@ -166,10 +170,24 @@ impl Context for ExtismContext {
             operation: "log_read",
             message: format!("failed to parse log_read response: {error}"),
         })?;
-        let entries_array = entries_json.as_array().ok_or_else(|| PluginError::Host {
-            operation: "log_read",
-            message: "log_read response is not an array".to_string(),
-        })?;
+        let entries_array: &[Value] = match &entries_json {
+            Value::Array(array) => array,
+            Value::Object(object) => match object.get("entries") {
+                Some(Value::Array(array)) => array,
+                _ => {
+                    return Err(PluginError::Host {
+                        operation: "log_read",
+                        message: "log_read response object has no `entries` array".to_string(),
+                    });
+                }
+            },
+            _ => {
+                return Err(PluginError::Host {
+                    operation: "log_read",
+                    message: "log_read response is not an array".to_string(),
+                });
+            }
+        };
         let mut entries = Vec::new();
         for entry_json in entries_array {
             let level_str = entry_json

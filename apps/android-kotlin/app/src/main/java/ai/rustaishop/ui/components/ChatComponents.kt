@@ -2,10 +2,12 @@ package ai.rustaishop.ui.components
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -53,18 +55,34 @@ fun MessageBubble(
         bottomStart = if (isUser) 4.dp else 14.dp,
         bottomEnd = if (isUser) 14.dp else 4.dp,
     )
-    Column(modifier = modifier.fillMaxWidth(), horizontalAlignment = align) {
-        Surface(shape = shape, color = bg, modifier = Modifier.widthIn(max = 320.dp)) {
+    // Box wraps the bubble and places the copy button OUTSIDE it (floating
+    // at the top corner) so the button never adds padding/height to the
+    // bubble itself — matches design 01-main .copybtn{position:absolute}.
+    Box(modifier = modifier.fillMaxWidth()) {
+        Surface(
+            shape = shape,
+            color = bg,
+            modifier = Modifier
+                .align(if (isUser) Alignment.TopStart else Alignment.TopEnd)
+                .widthIn(max = 320.dp),
+        ) {
             Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
                 Text(text, color = fg, style = MaterialTheme.typography.bodyMedium)
-                if (onCopyClick != null) {
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text("", modifier = Modifier.weight(1f))
-                        IconButton(onClick = onCopyClick, modifier = Modifier.padding(top = 2.dp)) {
-                            Icon(Icons.Filled.ContentCopy, contentDescription = "کپی", tint = if (isUser) Color.White.copy(alpha = 0.85f) else MaterialTheme.colorScheme.primary)
-                        }
-                    }
-                }
+            }
+        }
+        if (onCopyClick != null) {
+            IconButton(
+                onClick = onCopyClick,
+                modifier = Modifier
+                    .align(if (isUser) Alignment.TopEnd else Alignment.TopStart)
+                    .padding(top = 4.dp, start = 4.dp, end = 4.dp),
+            ) {
+                Icon(
+                    Icons.Filled.ContentCopy,
+                    contentDescription = "کپی",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(14.dp),
+                )
             }
         }
     }

@@ -299,7 +299,16 @@ class ApiClient(
                 }
                 val result = root?.get("result")
                     ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
-                CallResult.Ok(json.decodeFromJsonElement(ListSerializer(LogEntryDto.serializer()), result))
+                // `logs.read` answers {"entries": [...]} — one wrapper object
+                // so the shape can grow. A bare array is accepted too, so
+                // neither shape can turn into "پاسخ نامعتبر".
+                val array: JsonArray = when (result) {
+                    is JsonArray -> result
+                    is JsonObject -> result["entries"] as? JsonArray
+                        ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                    else -> return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                }
+                CallResult.Ok(json.decodeFromJsonElement(ListSerializer(LogEntryDto.serializer()), array))
             }
         } catch (e: IOException) {
             CallResult.Error(ApiError.Network(e.toUserMessage()))

@@ -45,13 +45,68 @@ impl Log {
 
     pub fn write(&self, level: &str, message: &str) -> std::io::Result<()> {
         let _guard = self.lock.lock().unwrap_or_else(|error| error.into_inner());
-        let entry = serde_json::json!({ "level": level, "message": message });
+        let entry = serde_json::json!({
+            "level": level,
+            "timestamp": now_rfc3339(),
+            "message": message,
+        });
         let mut file = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)?;
         writeln!(file, "{entry}")
     }
+}
+
+/// The current UTC instant as RFC 3339, `2025-12-27T13:25:03Z`.
+///
+/// Every log line carries one, because a log copied into a bug report has to
+/// say *when* it happened. Deliberately dependency-free: `host` ships no date
+/// library and does not need one for a single field.
+fn now_rfc3339() -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_secs())
+        .unwrap_or(0);
+    let (year, month, day, hour, minute, second) = utc_fields(seconds);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Seconds since the epoch split into UTC calendar fields.
+///
+/// Days are converted with the `civil_from_days` algorithm (shifted epoch,
+/// era-based year-of-era), which is exact for every non-negative instant and
+/// avoids pulling a calendar library in for one timestamp.
+fn utc_fields(seconds: u64) -> (i64, u32, u32, u32, u32, u32) {
+    let days = (seconds / 86_400) as i64;
+    let rem = seconds % 86_400;
+    let shifted = days + 719_468;
+    let era = if shifted >= 0 {
+        shifted
+    } else {
+        shifted - 146_096
+    } / 146_097;
+    let day_of_era = (shifted - era * 146_097) as u64;
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let year = year_of_era as i64 + era * 400;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = (day_of_year - (153 * month_index + 2) / 5 + 1) as u32;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    } as u32;
+    let year = if month <= 2 { year + 1 } else { year };
+    (
+        year,
+        month,
+        day,
+        (rem / 3_600) as u32,
+        ((rem % 3_600) / 60) as u32,
+        (rem % 60) as u32,
+    )
 }
 
 /// A key-value store persisted as one JSON object, replaced atomically.
@@ -270,4 +325,27 @@ pub fn install_with(
         storage,
         secrets,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::utc_fields;
+
+    /// Known instants against the civil-from-days conversion — epoch, a new
+    /// year, a leap day, a century year that is *not* a leap year (2100) and
+    /// a leap day in a leap century (2000).
+    #[test]
+    fn utc_fields_splits_known_instants() {
+        let cases = [
+            (0, (1970, 1, 1, 0, 0, 0)),
+            (1_735_689_600, (2025, 1, 1, 0, 0, 0)),
+            (1_766_841_903, (2025, 12, 27, 13, 25, 3)),
+            (1_709_164_800, (2024, 2, 29, 0, 0, 0)),
+            (4_107_585_600, (2100, 3, 1, 12, 0, 0)),
+            (951_868_799, (2000, 2, 29, 23, 59, 59)),
+        ];
+        for (seconds, expected) in cases {
+            assert_eq!(utc_fields(seconds), expected, "at {seconds} seconds");
+        }
+    }
 }

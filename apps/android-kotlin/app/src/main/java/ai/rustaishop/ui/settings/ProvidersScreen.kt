@@ -97,6 +97,10 @@ fun ProvidersScreen(
     var keyField by remember { mutableStateOf("") }
     var saving by remember { mutableStateOf(false) }
 
+    // New: for adding a completely new provider by ID
+    var newProviderId by remember { mutableStateOf("") }
+    var addingNew by remember { mutableStateOf(false) }
+
     var extractOpen by remember { mutableStateOf(false) }
     var extracting by remember { mutableStateOf(false) }
     var extracted by remember { mutableStateOf<List<String>>(emptyList()) }
@@ -129,6 +133,30 @@ fun ProvidersScreen(
             when (val result = client.selectProvider("model", id)) {
                 is CallResult.Error -> noticeFa = result.messageFa
                 else -> refresh()
+            }
+        }
+    }
+
+    fun addNewProvider() {
+        val id = newProviderId.trim()
+        if (id.isEmpty()) {
+            noticeFa = "شناسهٔ Provider را وارد کنید."
+            return
+        }
+        scope.launch {
+            addingNew = true
+            noticeFa = null
+            when (val result = client.selectProvider("model", id)) {
+                is CallResult.Error -> {
+                    addingNew = false
+                    noticeFa = result.messageFa
+                }
+                else -> {
+                    addingNew = false
+                    newProviderId = ""
+                    noticeFa = "Provider `$id` اضافه شد."
+                    refresh()
+                }
             }
         }
     }
@@ -306,6 +334,39 @@ fun ProvidersScreen(
                 providers.forEach { provider ->
                     ProviderRow(provider = provider, onSelect = { select(provider.id) })
                 }
+            }
+        }
+
+        // New: Add a completely new provider by ID
+        SectionRow(title = "افزودن Provider جدید", modifier = Modifier.padding(top = 14.dp))
+        Surface(
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            shape = RoundedCornerShape(12.dp),
+            color = ShopInput,
+            border = BorderStroke(1.5.dp, ShopLine),
+        ) {
+            Column(Modifier.padding(horizontal = 11.dp, vertical = 9.dp)) {
+                OutlinedTextField(
+                    value = newProviderId,
+                    onValueChange = { newProviderId = it },
+                    label = { Text("شناسهٔ Provider") },
+                    placeholder = { Text("مثلاً: my-custom-provider") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp),
+                )
+                Text(
+                    "این شناسه باید با plugin.toml یک افزونهٔ بارگذاری‌شده مطابقت داشته باشد.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = ShopMuted,
+                    modifier = Modifier.padding(top = 4.dp),
+                )
+                PrimaryButton(
+                    text = if (addingNew) "در حال افزودن…" else "افزودن Provider",
+                    enabled = !addingNew && newProviderId.isNotBlank(),
+                    onClick = { addNewProvider() },
+                    modifier = Modifier.padding(top = 8.dp),
+                )
             }
         }
 

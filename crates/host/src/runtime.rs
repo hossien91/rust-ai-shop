@@ -726,36 +726,50 @@ impl RuntimeServices for BuiltinsServices {
     }
 
     fn log_read(&self, limit: usize) -> Vec<plugin_sdk::LogEntry> {
-        // Read from the log file if it exists; return empty vec otherwise.
-        let log_path = std::path::Path::new("logs").join("app.log");
-        if !log_path.exists() {
+        // The host's own JSONL log — the file `Log::write` appends to — one
+        // `{level, timestamp, message}` object per line. The old code read a
+        // `logs/app.log` pipe file that nothing writes, so every read came
+        // back empty even when the log was right there.
+        let Ok(content) = std::fs::read_to_string(self.builtins.log.path()) else {
             return Vec::new();
-        }
-        let content = std::fs::read_to_string(&log_path).unwrap_or_default();
+        };
         let entries: Vec<plugin_sdk::LogEntry> = content
             .lines()
             .filter_map(|line| {
-                let parts: Vec<&str> = line.splitn(3, '|').collect();
-                if parts.len() == 3 {
-                    Some(plugin_sdk::LogEntry {
-                        level: match parts[0].trim() {
-                            "ERROR" => plugin_sdk::LogLevel::Error,
-                            "WARN" => plugin_sdk::LogLevel::Warn,
-                            "INFO" => plugin_sdk::LogLevel::Info,
-                            "DEBUG" => plugin_sdk::LogLevel::Debug,
-                            "TRACE" => plugin_sdk::LogLevel::Trace,
-                            _ => plugin_sdk::LogLevel::Info,
-                        },
-                        message: parts[2].trim().to_string(),
-                        timestamp: parts[1].trim().to_string(),
-                    })
-                } else {
-                    None
+                let value: serde_json::Value = serde_json::from_str(line).ok()?;
+                if !value.is_object() {
+                    return None;
                 }
+                let level = match value
+                    .get("level")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("info")
+                {
+                    "error" => plugin_sdk::LogLevel::Error,
+                    "warn" => plugin_sdk::LogLevel::Warn,
+                    "debug" => plugin_sdk::LogLevel::Debug,
+                    "trace" => plugin_sdk::LogLevel::Trace,
+                    _ => plugin_sdk::LogLevel::Info,
+                };
+                Some(plugin_sdk::LogEntry {
+                    level,
+                    message: value
+                        .get("message")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    timestamp: value
+                        .get("timestamp")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                })
             })
-            .take(limit)
             .collect();
-        entries
+        // The dialog wants the newest events, not the oldest ones, and the
+        // file only ever grows.
+        let start = entries.len().saturating_sub(limit);
+        entries.into_iter().skip(start).collect()
     }
 
     fn system_info(&self) -> plugin_sdk::SystemInfo {

@@ -51,6 +51,20 @@ pub const READ_SECRET_SIG: &str = "(Ljava/lang/String;)Ljava/lang/String;";
 #[cfg(target_os = "android")]
 static JAVA_VM: OnceLock<jni::JavaVM> = OnceLock::new();
 
+/// Cached JNI global reference to `KeystoreBridge`, resolved once in
+/// [`JNI_OnLoad`] while the class loader is correct.
+///
+/// `find_class()` from a background thread (the server's accept loop) uses
+/// the *system* class loader, which on Android does **not** know about app
+/// classes — so every `KeystoreSecrets::get()` call failed with
+/// `NoClassDefFoundError` and surfaced as "jni error while reading secret".
+/// Resolving the class in `JNI_OnLoad` (where the loader is the app's) and
+/// keeping a `Global` reference makes every later call independent of the
+/// thread's class loader.
+#[cfg(target_os = "android")]
+static KEYSTORE_BRIDGE_CLASS: OnceLock<jni::objects::Global<jni::objects::JClass<'static>>> =
+    OnceLock::new();
+
 /// A [`Secrets`] source that asks the Kotlin `KeystoreBridge` for values.
 ///
 /// Construct it with [`KeystoreSecrets::new`] after the JVM has loaded this
@@ -106,6 +120,10 @@ impl Secrets for KeystoreSecrets {
 }
 
 /// The actual JNI call, executed inside an attached thread scope.
+///
+/// Uses the class reference cached by [`JNI_OnLoad`] so `find_class()` is
+/// never called from the server's background thread (which would use the
+/// wrong class loader and fail with NoClassDefFoundError).
 #[cfg(target_os = "android")]
 fn read_secret_via_jni(
     env: &mut jni::Env,
@@ -116,11 +134,15 @@ fn read_secret_via_jni(
 
     // Build the name argument.
     let java_name: JString = env.new_string(name)?;
-    // Find the Kotlin bridge class.
-    let class = env.find_class(jni_str!("ai/rustaishop/core/KeystoreBridge"))?;
+    // Use the class reference cached in JNI_OnLoad.
+    let class = KEYSTORE_BRIDGE_CLASS.get().ok_or_else(|| {
+        jni::errors::Error::NoSuchMethod(
+            "KeystoreBridge class not cached (JNI_OnLoad not run?)".into(),
+        )
+    })?;
     // Call readSecret(name) -> String?
     let result = env.call_static_method(
-        &class,
+        class,
         jni_str!("readSecret"),
         jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
         &[JValue::Object(&java_name)],
@@ -153,6 +175,22 @@ pub extern "system" fn JNI_OnLoad(
     use jni::sys::JNI_VERSION_1_6;
     // SAFETY: the JVM passes a valid JavaVM pointer here by contract.
     let vm = unsafe { jni::JavaVM::from_raw(vm) };
+
+    // Resolve the KeystoreBridge class while the class loader is correct
+    // (JNI_OnLoad runs on the thread that called System.loadLibrary, which
+    // has the app's class loader).  `find_class()` from the server's own
+    // background thread would use the *system* class loader and fail with
+    // NoClassDefFoundError on every secret lookup.
+    let class_result = vm.attach_current_thread(|env| {
+        use jni::objects::JClass;
+        let local_class: JClass =
+            env.find_class(jni::jni_str!("ai/rustaishop/core/KeystoreBridge"))?;
+        env.new_global_ref(local_class)
+    });
+    if let Ok(Ok(global_class)) = class_result {
+        let _ = KEYSTORE_BRIDGE_CLASS.set(global_class);
+    }
+
     let _ = JAVA_VM.set(vm);
     JNI_VERSION_1_6
 }

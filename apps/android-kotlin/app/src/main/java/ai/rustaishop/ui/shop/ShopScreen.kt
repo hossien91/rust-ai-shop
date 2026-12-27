@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
@@ -133,6 +134,17 @@ fun ShopScreen(
                     current = state.section,
                     onSelect = { viewModel.selectSection(it) },
                     onSettings = onOpenSettings,
+                )
+                // Green refresh button below the 5-item bar (design 02-shop: uprefresh)
+                RefreshBar(
+                    onRefresh = {
+                        when (state.section) {
+                            ShopSection.Dashboard -> viewModel.refreshDashboard()
+                            ShopSection.Products -> viewModel.refreshProducts()
+                            ShopSection.Orders -> viewModel.refreshOrders()
+                            ShopSection.Inventory -> viewModel.refreshProducts()
+                        }
+                    },
                 )
             }
             SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = 64.dp))
@@ -735,6 +747,38 @@ private fun ShopBarButton(label: String, icon: androidx.compose.ui.graphics.vect
     ) {
         Icon(icon, contentDescription = label, tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant)
         Text(label, style = MaterialTheme.typography.labelSmall, color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+/**
+ * Green full-width refresh button below the 5-item bottom bar.
+ * Design: 02-shop.html `.uprefresh` — #22C55E background, white text,
+ * padding 6px, border-radius 12px.
+ */
+@Composable
+private fun RefreshBar(onRefresh: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xFF22C55E))
+                .clickable { onRefresh() }
+                .padding(vertical = 6.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(Icons.Filled.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(16.dp))
+                Text("بروزرسانی", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Color.White)
+            }
+        }
     }
 }
 
