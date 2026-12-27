@@ -145,7 +145,14 @@ impl WasmInstance {
             extism_manifest = extism_manifest.with_allowed_hosts(http_hosts.into_iter());
         }
 
-        let mut builder = PluginBuilder::new(extism_manifest).with_wasi(true);
+        // wasmtime's default compilation cache resolves its config path via
+        // `ProjectDirs`, which returns `None` on Android (no $HOME) and fails
+        // instantiation with "config file not specified and failed to get the
+        // default". Disable the cache: one plugin per process recompiles
+        // cheaply, and the host stays honest on every platform.
+        let mut builder = PluginBuilder::new(extism_manifest)
+            .with_wasi(true)
+            .with_cache_disabled();
         if let Some(fuel) = sandbox.fuel {
             builder = builder.with_fuel_limit(fuel);
         }

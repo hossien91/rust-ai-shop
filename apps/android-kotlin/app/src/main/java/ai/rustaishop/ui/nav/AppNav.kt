@@ -162,8 +162,7 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                         modifier = Modifier.align(Alignment.TopCenter).fillMaxWidth().padding(12.dp),
                     ) {
                         Text(
-                            "سرور داخلی اجرا نشد:
-$startError",
+                            "سرور داخلی اجرا نشد:\n$startError",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onErrorContainer,
                             modifier = Modifier.padding(12.dp),
