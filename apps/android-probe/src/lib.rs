@@ -303,9 +303,10 @@ mod android_ui {
 
     /// One gate probe over Conscrypt (Android's system TLS, BoringSSL family)
     /// through `javax.net.ssl.HttpsURLConnection`, so the ClientHello carries
-    /// the same fingerprint family opencode's own client presents. Runs on
-    /// the calling thread (attaching it to the JVM first).
-    pub fn jni_probe(vm: &JavaVM) -> String {
+    /// the same fingerprint family opencode's own client presents. Returns the
+    /// verdict and the parsed `retry-after` seconds when the free tier answers
+    /// 429. Runs on the calling thread (attaching it to the JVM first).
+    fn single_probe(vm: &JavaVM) -> (String, Option<u64>) {
         let (session, project) = mint_identity(now_ms());
         let (trace, span, _b3_parent) = fresh_trace();
         let body = build_body();
@@ -315,7 +316,7 @@ mod android_ui {
         let traceparent = format!("00-{trace}-{span}-01");
         let b3 = trace.clone();
 
-        vm.attach_current_thread(move |env| -> jni::errors::Result<String> {
+        vm.attach_current_thread(move |env| -> jni::errors::Result<(String, Option<u64>)> {
             let url_spec = JString::new(env, CHAT_COMPLETIONS_URL)?;
             let url = Url::new(env, &url_spec)?;
             let base = url.open_connection(env)?;
@@ -377,25 +378,49 @@ mod android_ui {
             }
             conn.disconnect(env)?;
 
-            // The free tier answers 429 with a `retry-after` header; surface
-            // it so the user knows when the quota window resets.
-            let mut retry_note = String::new();
+            // The free tier answers 429 with a `retry-after` header; parse it so
+            // the retry loop can wait the cooldown window before trying again.
+            let mut retry_after: Option<u64> = None;
             if code == 429 {
                 let header = JString::new(env, "retry-after")?;
                 let value = conn.get_header_field(env, &header)?;
                 if !value.is_null() {
                     if let Ok(secs) = value.try_to_string(env) {
-                        retry_note = format!(" retry after {}s", secs.trim());
+                        retry_after = secs.trim().parse().ok();
                     }
                 }
             }
+            let retry_note = retry_after
+                .map(|s| format!(" retry after {s}s"))
+                .unwrap_or_default();
             let verdict = format!(
                 "HTTP {code} (conscrypt){retry_note} — {}",
                 snippet(&text, 200)
             );
-            Ok(verdict)
+            Ok((verdict, retry_after))
         })
-        .unwrap_or_else(|err| format!("request error (conscrypt) — {err:?}"))
+        .unwrap_or_else(|err| (format!("request error (conscrypt) — {err:?}"), None))
+    }
+
+    /// Probe the gate, retrying while the free tier answers 429
+    /// `FreeUsageLimitError`. That verdict is the shared-bucket cooldown, not a
+    /// personal allowance: the bucket lifts after a `retry-after` window, so
+    /// wait it (capped so the UI never hangs) and retry with a fresh identity
+    /// until it answers or the attempts run out.
+    pub fn jni_probe(vm: &JavaVM) -> String {
+        const MAX_ATTEMPTS: u32 = 4;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let (verdict, retry_after) = single_probe(vm);
+            if !verdict.starts_with("HTTP 429") {
+                return verdict;
+            }
+            if attempt == MAX_ATTEMPTS {
+                return format!("{verdict} [429 after {MAX_ATTEMPTS} attempts]");
+            }
+            let wait = retry_after.unwrap_or(8).clamp(3, 30);
+            std::thread::sleep(std::time::Duration::from_secs(wait));
+        }
+        unreachable!()
     }
 
     /// Show a Toast on the Java main thread. Safe to call from any thread.
@@ -438,8 +463,9 @@ mod android_ui {
             });
         }
 
-        // Poll events while waiting so the activity stays responsive.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        // Poll events while waiting so the activity stays responsive. The probe
+        // retries on 429 (shared-bucket cooldown), so allow up to ~2 minutes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let verdict = loop {
             let current = shared.lock().unwrap().clone();
             if !current.is_empty() {
@@ -447,7 +473,7 @@ mod android_ui {
             }
             app.poll_events(Some(std::time::Duration::from_millis(200)), |_| {});
             if std::time::Instant::now() >= deadline {
-                break "probe timed out after 30s".to_string();
+                break "probe timed out after 120s".to_string();
             }
         };
 
