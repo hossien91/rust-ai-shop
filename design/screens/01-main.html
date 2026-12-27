@@ -127,6 +127,22 @@
   .logline{display:flex;gap:8px;font-size:10.5px;padding:5px 6px;border-bottom:1px dashed var(--line);text-align:right}
   .logline .lt{color:var(--muted);white-space:nowrap;font-weight:700}
   .logline .lm{color:var(--ink)}
+  
+  /* composer جدید: ارسال داخل فیلد (چپ، آیکن برگشته/RTL) + ردیف دوم [فایل|دسترسی|توکن|مدل] */
+  .comp2{border-top:1px solid var(--line);padding:10px 12px 12px;background:#fff;display:flex;flex-direction:column;gap:8px}
+  .tawrap{position:relative}
+  .ta2{border:1.5px solid var(--line);border-radius:14px;padding:10px 12px;padding-inline-start:54px;font-size:12.5px;color:var(--muted);background:#FBFDFF;line-height:1.8}
+  .sendin{position:absolute;top:50%;transform:translateY(-50%);inset-inline-start:8px;width:38px;height:38px;border-radius:12px;background:var(--grad);color:#fff;border:none;font-size:16px;display:inline-flex;align-items:center;justify-content:center;cursor:pointer}
+  .row2new{display:flex;gap:6px;align-items:center;position:relative}
+  .ghost2{flex:none;height:32px;border:1.5px solid var(--line);background:#fff;border-radius:10px;padding:0 8px;font-size:12px;color:var(--ink);display:inline-flex;align-items:center;justify-content:center;gap:4px;font-family:inherit;cursor:pointer;white-space:nowrap}
+  .ghost2.model{flex:1;font-size:10.5px;font-weight:700}
+  .popabove{position:absolute;bottom:calc(100% + 6px);border:1px solid var(--line);border-radius:12px;background:#fff;box-shadow:0 8px 20px rgba(30,41,59,.12);padding:6px;z-index:11;font-size:10.5px}
+  .thinking{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:11px}
+  .tdots{display:inline-flex;gap:3px}
+  .tdots i{width:6px;height:6px;border-radius:50%;background:var(--blue);animation:tbounce 1.2s infinite ease-in-out}
+  .tdots i:nth-child(2){animation-delay:.15s}
+  .tdots i:nth-child(3){animation-delay:.3s}
+  @keyframes tbounce{0%,80%,100%{transform:translateY(0);opacity:.4}40%{transform:translateY(-4px);opacity:1}}
   .legend{margin-top:24px;font-size:12px;color:var(--muted);display:flex;gap:16px;flex-wrap:wrap}
 </style>
 </head>
@@ -159,18 +175,18 @@
           سفارش #1042 ← وضعیت «تکمیل‌شده» · هش 9f3a…c21d
           <div class="row"><button class="btn btn-ok">تأیید</button><button class="btn btn-no">رد</button></div>
         </div>
-      </div>
-      <div class="comp">
-        <div class="ta">چه کاری انجام بشه؟ / دستور، @فایل…</div>
-        <div class="row2">
-          <button class="send">➤</button>
-          <button class="ghost ghost-model" aria-label="انتخاب مدل">🤖 qwen4-35b ▾</button>
-          <button class="ghost" aria-label="سطح دسترسی">🔓 ▾</button>
-          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
+      <div class="thinking"><span class="tdots"><i></i><i></i><i></i></span><span>در حال فکر کردن…</span></div>
         </div>
-        <div class="row3">
-          <div class="stat">⚡ <b>توکن</b> 10,162,221 tok <span class="c">▾</span></div>
-          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▾</span></div>
+      <div class="comp2">
+        <div class="tawrap">
+          <div class="ta2">چه کاری انجام بشه؟ / دستور، @فایل…</div>
+          <button type="button" class="sendin" title="ارسال" style="transform:translateY(-50%) scaleX(-1)">➤</button>
+        </div>
+        <div class="row2new">
+          <button type="button" class="ghost2">📎 فایل ▾</button>
+          <button type="button" class="ghost2">🔓 دسترسی ▾</button>
+          <button type="button" class="ghost2">⚡ توکن ▾</button>
+          <button type="button" class="ghost2 model">🤖 qwen4-35b ▾</button>
         </div>
       </div>
     </div>
@@ -189,31 +205,16 @@
         <div class="bubblewrap"><div class="bubble b-user">سفارش‌های امروز رو نشون بده</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
         <div class="bubblewrap"><div class="bubble b-agent">امروز ۳ سفارش داری…</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
       </div>
-      <div class="comp">
-        <div class="ta">چه کاری انجام بشه؟</div>
-        <div class="row2">
-          <button class="send">➤</button>
-          <button class="ghost ghost-model" aria-label="انتخاب مدل">🤖 qwen4-35b ▾</button>
-          <button class="ghost" aria-label="سطح دسترسی">🔓 ▾</button>
-          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
+      <div class="comp2">
+        <div class="tawrap">
+          <div class="ta2">چه کاری انجام بشه؟ / دستور، @فایل…</div>
+          <button type="button" class="sendin" title="ارسال" style="transform:translateY(-50%) scaleX(-1)">➤</button>
         </div>
-        <div class="row3">
-          <div class="stat">⚡ <b>توکن</b> 10.1M <span class="c">▴</span></div>
-          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▴</span></div>
-          <div class="pop pop-up" style="inset-inline-start:0">
-            <div class="t">⚡ مصرف توکن <span style="color:var(--muted);font-weight:400">10,162,221 tok</span></div>
-            <div class="kv"><span class="l">Cache hit</span><span class="v">78%</span></div>
-            <div class="kv"><span class="l">Uncached input</span><span class="v">2,179,542 tok</span></div>
-            <div class="kv"><span class="l">Cached input</span><span class="v">7,949,044 tok</span></div>
-            <div class="kv"><span class="l">Output</span><span class="v">33,635 tok</span></div>
-          </div>
-          <div class="pop pop-up" style="inset-inline-end:0">
-            <div class="t">🧠 پنجرهٔ کانتکس <span style="color:var(--muted);font-weight:400">24% · ~251K / 1M</span></div>
-            <div class="bar"><i style="width:24%"></i></div>
-            <div class="kv"><span class="l">System prompt</span><span class="v">~2.2K</span></div>
-            <div class="kv"><span class="l">Tool definitions</span><span class="v">~133K</span></div>
-            <div class="kv"><span class="l">Messages</span><span class="v">~70K</span></div>
-          </div>
+        <div class="row2new">
+          <button type="button" class="ghost2">📎 فایل ▾</button>
+          <button type="button" class="ghost2">🔓 دسترسی ▾</button>
+          <button type="button" class="ghost2">⚡ توکن ▾</button>
+          <button type="button" class="ghost2 model">🤖 qwen4-35b ▾</button>
         </div>
       </div>
     </div>
@@ -231,24 +232,16 @@
       <div class="conv">
         <div class="bubblewrap"><div class="bubble b-agent">امروز ۳ سفارش داری…</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
       </div>
-      <div class="comp">
-        <div class="ta">چه کاری انجام بشه؟</div>
-        <div class="row2">
-          <button class="send">➤</button>
-          <button class="ghost ghost-model" style="border-color:var(--blue)" aria-label="انتخاب مدل">🤖 qwen4-35b ▴</button>
-          <button class="ghost" aria-label="سطح دسترسی">🔓 ▾</button>
-          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
-          <div class="popover-adj" style="inset-inline-end:88px">
-            <div class="mi on"><span class="e">🤖</span> qwen4-35b-a3b <small>فعلی</small></div>
-            <div class="mi"><span class="e">🤖</span> gpt-4o-mini</div>
-            <div class="mi"><span class="e">🤖</span> claude-sonnet</div>
-            <div class="sep"></div>
-            <div class="mi"><span class="e">⚙️</span> Providerها… <small>تنظیمات</small></div>
-          </div>
+      <div class="comp2">
+        <div class="tawrap">
+          <div class="ta2">چه کاری انجام بشه؟ / دستور، @فایل…</div>
+          <button type="button" class="sendin" title="ارسال" style="transform:translateY(-50%) scaleX(-1)">➤</button>
         </div>
-        <div class="row3">
-          <div class="stat">⚡ <b>توکن</b> 10.1M <span class="c">▾</span></div>
-          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▾</span></div>
+        <div class="row2new">
+          <button type="button" class="ghost2">📎 فایل ▾</button>
+          <button type="button" class="ghost2">🔓 دسترسی ▾</button>
+          <button type="button" class="ghost2">⚡ توکن ▾</button>
+          <button type="button" class="ghost2 model">🤖 qwen4-35b ▾</button>
         </div>
       </div>
     </div>
@@ -266,22 +259,16 @@
       <div class="conv">
         <div class="bubblewrap"><div class="bubble b-agent">امروز ۳ سفارش داری…</div><button type="button" class="copybtn" title="کپی پیام">📋 کپی</button></div>
       </div>
-      <div class="comp">
-        <div class="ta">چه کاری انجام بشه؟</div>
-        <div class="row2">
-          <button class="send">➤</button>
-          <button class="ghost ghost-model" aria-label="انتخاب مدل">🤖 qwen4-35b ▾</button>
-          <button class="ghost" style="border-color:var(--blue)" aria-label="سطح دسترسی">🔓 ▴</button>
-          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
-          <div class="popover-adj" style="inset-inline-end:44px">
-            <div class="mi on"><span class="e">🔓</span> دسترسی کامل <small>همهٔ ابزارها</small></div>
-            <div class="mi"><span class="e">👁️</span> فقط‌خواندنی <small>بدون نوشتن</small></div>
-            <div class="mi"><span class="e">❓</span> بپرس <small>تأیید هر عملیات</small></div>
-          </div>
+      <div class="comp2">
+        <div class="tawrap">
+          <div class="ta2">چه کاری انجام بشه؟ / دستور، @فایل…</div>
+          <button type="button" class="sendin" title="ارسال" style="transform:translateY(-50%) scaleX(-1)">➤</button>
         </div>
-        <div class="row3">
-          <div class="stat">⚡ <b>توکن</b> 10.1M <span class="c">▾</span></div>
-          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▾</span></div>
+        <div class="row2new">
+          <button type="button" class="ghost2">📎 فایل ▾</button>
+          <button type="button" class="ghost2">🔓 دسترسی ▾</button>
+          <button type="button" class="ghost2">⚡ توکن ▾</button>
+          <button type="button" class="ghost2 model">🤖 qwen4-35b ▾</button>
         </div>
       </div>
     </div>
@@ -306,17 +293,16 @@
           <div class="ditem"><span class="e">🆕</span><span>نشست جدید<small>شروع مکالمهٔ تازه</small></span><span class="c">‹</span></div>
         </div>
       </div>
-      <div class="comp">
-        <div class="ta">چه کاری انجام بشه؟</div>
-        <div class="row2">
-          <button class="send">➤</button>
-          <button class="ghost ghost-model" aria-label="انتخاب مدل">🤖 qwen4-35b ▾</button>
-          <button class="ghost" aria-label="سطح دسترسی">🔓 ▾</button>
-          <button class="ghost" aria-label="پیوست فایل">📎 ▾</button>
+      <div class="comp2">
+        <div class="tawrap">
+          <div class="ta2">چه کاری انجام بشه؟ / دستور، @فایل…</div>
+          <button type="button" class="sendin" title="ارسال" style="transform:translateY(-50%) scaleX(-1)">➤</button>
         </div>
-        <div class="row3">
-          <div class="stat">⚡ <b>توکن</b> 10.1M <span class="c">▾</span></div>
-          <div class="stat">🧠 <b>کانتکس</b> 24% <span class="c">▾</span></div>
+        <div class="row2new">
+          <button type="button" class="ghost2">📎 فایل ▾</button>
+          <button type="button" class="ghost2">🔓 دسترسی ▾</button>
+          <button type="button" class="ghost2">⚡ توکن ▾</button>
+          <button type="button" class="ghost2 model">🤖 qwen4-35b ▾</button>
         </div>
       </div>
     </div>

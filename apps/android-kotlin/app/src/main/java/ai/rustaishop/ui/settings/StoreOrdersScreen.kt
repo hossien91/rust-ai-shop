@@ -17,13 +17,11 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ShoppingCart
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -40,7 +38,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.rustaishop.core.ApiClient
-import ai.rustaishop.core.ApprovalRequest
 import ai.rustaishop.core.CallResult
 import ai.rustaishop.core.Order
 import ai.rustaishop.ui.shop.customerLabelOf
@@ -52,11 +49,7 @@ import ai.rustaishop.ui.theme.ShopPrimary
 import ai.rustaishop.ui.theme.ShopPrimaryDark
 import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
-import kotlinx.serialization.json.JsonElement
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 
 /**
@@ -65,10 +58,10 @@ import kotlinx.serialization.json.put
  *
  * Reads are plain calls pinned to the store plugin (the id is resolved from
  * `client.plugins()` the same way [StoreSettingsScreen] does, so renaming the
- * bundle cannot silently detach this page). Opening a card re-reads the row
- * through `store.orders.get`; changing the status goes through
- * `store.orders.update`, which is a write — the server mints an approval and
- * the second dialog executes exactly that input once.
+ * bundle cannot silently detach this page). Opening a card hands the id to
+ * [onOpenDetail] — the full-page [OrderDetailScreen] re-reads it through
+ * `store.orders.get` and owns the (write) status change with its approval
+ * gate, so this list only ever reads. [onCreateOrder] opens [OrderCreateScreen].
  *
  * The list response carries no total, so "صفحهٔ بعد" is offered whenever a
  * full page comes back — the honest limit of what the bridge reports.
@@ -78,26 +71,21 @@ fun StoreOrdersScreen(
     client: ApiClient,
     onBack: () -> Unit,
     modifier: Modifier = Modifier,
+    /** Opens the full-page detail for one order id. */
+    onOpenDetail: (Long) -> Unit = {},
+    /** Opens the manual new-order form. */
+    onCreateOrder: () -> Unit = {},
 ) {
     val scope = rememberCoroutineScope()
 
     var loading by remember { mutableStateOf(true) }
     var errorFa by remember { mutableStateOf<String?>(null) }
-    var noticeFa by remember { mutableStateOf<String?>(null) }
     var storeId by remember { mutableStateOf<String?>(null) }
 
     var orders by remember { mutableStateOf<List<Order>>(emptyList()) }
     var page by remember { mutableStateOf(1) }
     var hasMore by remember { mutableStateOf(false) }
     var statusFilter by remember { mutableStateOf<String?>(null) }
-
-    // Detail dialog state.
-    var selected by remember { mutableStateOf<Order?>(null) }
-    var detailLoading by remember { mutableStateOf(false) }
-    var changing by remember { mutableStateOf(false) }
-    var dialogErrorFa by remember { mutableStateOf<String?>(null) }
-    var confirmStatus by remember { mutableStateOf<Pair<String, String>?>(null) }
-    var pendingApproval by remember { mutableStateOf<ApprovalRequest?>(null) }
 
     val perPage = 10
 
@@ -127,92 +115,6 @@ fun StoreOrdersScreen(
                     loading = false
                 }
                 is CallResult.ApprovalRequired -> loading = false
-            }
-        }
-    }
-
-    fun openOrder(order: Order) {
-        selected = order
-        dialogErrorFa = null
-        confirmStatus = null
-        pendingApproval = null
-        val id = storeId ?: return
-        // Fresh detail: the list row is a subset, and the dialog is the place
-        // to notice a status that changed since the page was loaded.
-        detailLoading = true
-        scope.launch {
-            when (val result = client.call(
-                tool = "store.orders.get",
-                input = buildJsonObject { put("id", order.id) },
-                serializer = Order.serializer(),
-                plugin = id,
-            )) {
-                is CallResult.Ok -> {
-                    val fresh = result.value
-                    if (selected?.id == fresh.id) selected = fresh
-                    detailLoading = false
-                }
-                is CallResult.Error -> detailLoading = false
-                is CallResult.ApprovalRequired -> detailLoading = false
-            }
-        }
-    }
-
-    fun changeStatus(code: String) {
-        val id = storeId ?: return
-        val order = selected ?: return
-        scope.launch {
-            changing = true
-            dialogErrorFa = null
-            when (val result = client.call(
-                tool = "store.orders.update",
-                input = buildJsonObject {
-                    put("id", order.id)
-                    put("status", code)
-                },
-                serializer = Order.serializer(),
-                plugin = id,
-            )) {
-                is CallResult.Ok -> {
-                    changing = false
-                    selected = result.value
-                    noticeFa = "وضعیت سفارش به‌روز شد."
-                    loadPage(page, statusFilter)
-                }
-                is CallResult.Error -> {
-                    changing = false
-                    dialogErrorFa = result.messageFa
-                }
-                // Writes mint a token instead of running: the confirm step
-                // below executes exactly that input once.
-                is CallResult.ApprovalRequired -> {
-                    changing = false
-                    pendingApproval = result.request
-                }
-            }
-        }
-    }
-
-    fun confirmChange() {
-        val pending = pendingApproval ?: return
-        scope.launch {
-            changing = true
-            pendingApproval = null
-            when (val result = client.confirmApproved(pending, Order.serializer())) {
-                is CallResult.Ok -> {
-                    changing = false
-                    selected = result.value
-                    noticeFa = "وضعیت سفارش به‌روز شد."
-                    loadPage(page, statusFilter)
-                }
-                is CallResult.Error -> {
-                    changing = false
-                    dialogErrorFa = result.messageFa
-                }
-                is CallResult.ApprovalRequired -> {
-                    changing = false
-                    dialogErrorFa = "تأیید دوباره لازم است؛ عملیات را از اول شروع کنید."
-                }
             }
         }
     }
@@ -256,6 +158,14 @@ fun StoreOrdersScreen(
                 color = ShopPrimaryDark,
             )
         }
+
+        // Manual new order: the form lives on its own page, so the list
+        // keeps only the read path and one obvious way in.
+        PrimaryButton(
+            text = "+ سفارش جدید",
+            modifier = Modifier.padding(top = 6.dp),
+            onClick = onCreateOrder,
+        )
 
         // Status filter chips: همه / در انتظار / در حال پردازش / تکمیل‌شده / لغو شده.
         Row(
@@ -308,14 +218,6 @@ fun StoreOrdersScreen(
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
-        noticeFa?.let { message ->
-            Text(
-                message,
-                style = MaterialTheme.typography.bodySmall,
-                color = ShopPrimaryDark,
-                modifier = Modifier.padding(top = 8.dp),
-            )
-        }
 
         when {
             loading && orders.isEmpty() -> Box(
@@ -337,7 +239,7 @@ fun StoreOrdersScreen(
                 orders.forEach { order ->
                     OrderCard(
                         order = order,
-                        onClick = { openOrder(order) },
+                        onClick = { onOpenDetail(order.id) },
                     )
                 }
             }
@@ -402,193 +304,11 @@ fun StoreOrdersScreen(
         }
 
         Note(
-            text = "تغییر وضعیت، عملیات نوشتاری است؛ پس از انتخاب وضعیت جدید، کارت تأیید نمایش داده می‌شود و فقط پس از تأیید، فروشگاه به‌روز می‌شود.",
+            text = "این صفحه فقط فهرست می‌خواند؛ برای دیدن جزئیات سفارش و تغییر وضعیت (عملیات نوشتاری با کارت تأیید)، روی یکی از سفارش‌ها بزنید.",
             modifier = Modifier.padding(top = 14.dp),
         )
     }
 
-    // ---------------------------------------------------------- detail dialog
-
-    val order = selected
-    if (order != null) {
-        AlertDialog(
-            onDismissRequest = {
-                if (!changing) {
-                    selected = null
-                    pendingApproval = null
-                }
-            },
-            title = {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        "سفارش #${order.number ?: order.id}",
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.ExtraBold,
-                    )
-                    if (detailLoading) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        PillBadge(
-                            text = orderStatusFa(order.status),
-                            tone = statusToneOf(order.status),
-                        )
-                    }
-                }
-            },
-            text = {
-                Column(
-                    Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    KvRow(label = "مشتری", value = customerLabelOf(order))
-                    KvRow(label = "مبلغ", value = orderTotalLabel(order))
-                    KvRow(label = "وضعیت", value = orderStatusFa(order.status))
-                    KvRow(label = "تاریخ", value = order.date_created?.take(16)?.replace('T', ' ') ?: "—")
-                    KvRow(label = "تعداد اقلام", value = "${order.line_items.size} قلم")
-
-                    Text(
-                        "اقلام سفارش",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = ShopMuted,
-                        modifier = Modifier.padding(top = 4.dp),
-                    )
-                    if (order.line_items.isEmpty()) {
-                        Text(
-                            "اقلامی برای این سفارش گزارش نشده است.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = ShopMuted,
-                        )
-                    } else {
-                        order.line_items.forEach { item -> OrderItemRow(item) }
-                    }
-
-                    Text(
-                        "تغییر وضعیت",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = ShopMuted,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                    Text(
-                        "انتخاب وضعیت جدید، کارت تأیید را باز می‌کند؛ با تأیید شما سفارش در ووکامرس به‌روز می‌شود.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = ShopMuted,
-                    )
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        ORDER_STATUS_CHOICES.forEach { (code, labelFa) ->
-                            val current = code == order.status
-                            OutlinedButton(
-                                onClick = { if (!current && !changing) confirmStatus = code to labelFa },
-                                enabled = !current && !changing,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(12.dp),
-                            ) {
-                                Text(if (current) "$labelFa (فعلی)" else labelFa)
-                            }
-                        }
-                    }
-
-                    dialogErrorFa?.let { message ->
-                        Text(
-                            message,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.error,
-                        )
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        if (!changing) {
-                            selected = null
-                            pendingApproval = null
-                        }
-                    },
-                ) { Text("بستن") }
-            },
-        )
-    }
-
-    // The status change itself only runs after this second, explicit confirmation.
-    val pendingConfirm = confirmStatus
-    if (pendingConfirm != null) {
-        val (code, labelFa) = pendingConfirm
-        AlertDialog(
-            onDismissRequest = { if (!changing) confirmStatus = null },
-            title = { Text("تغییر وضعیت سفارش") },
-            text = {
-                Column {
-                    Text(
-                        "سفارش #${selected?.number ?: selected?.id} به وضعیت «$labelFa» تغییر کند؟",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        "پس از تأیید، این تغییر مستقیماً روی فروشگاه اعمال می‌شود.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ShopMuted,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        confirmStatus = null
-                        changeStatus(code)
-                    },
-                    enabled = !changing,
-                ) { Text("ادامه", fontWeight = FontWeight.ExtraBold) }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { if (!changing) confirmStatus = null },
-                    enabled = !changing,
-                ) { Text("انصراف") }
-            },
-        )
-    }
-
-    // Writes mint a token instead of running: this third dialog executes it.
-    val pending = pendingApproval
-    if (pending != null) {
-        AlertDialog(
-            onDismissRequest = { if (!changing) pendingApproval = null },
-            title = { Text("تأیید عملیات نوشتاری") },
-            text = {
-                Column {
-                    Text(
-                        "وضعیت سفارش #${selected?.number ?: selected?.id} در فروشگاه ووکامرس تغییر می‌کند.",
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
-                    Text(
-                        "پس از تأیید، این تغییر مستقیماً روی فروشگاه اعمال می‌شود.",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = ShopMuted,
-                        modifier = Modifier.padding(top = 6.dp),
-                    )
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { confirmChange() }, enabled = !changing) {
-                    if (changing) {
-                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp)
-                    } else {
-                        Text("تأیید و اعمال", fontWeight = FontWeight.ExtraBold)
-                    }
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { if (!changing) pendingApproval = null },
-                    enabled = !changing,
-                ) { Text("انصراف") }
-            },
-        )
-    }
 }
 
 // ---------------------------------------------------------------- pieces
@@ -653,18 +373,22 @@ private fun OrderCard(order: Order, onClick: () -> Unit) {
     }
 }
 
-/** One line item of the detail dialog: name, quantity and line total. */
+/**
+ * One line item row of an order: name, quantity and line total.
+ *
+ * Typed on purpose — [OrderDetailScreen] owns a decoded line-item list, and
+ * a typed row is the whole reason the old dialog's `JsonElement` scraping is
+ * gone. Shared with the detail page so both render an item identically.
+ */
 @Composable
-private fun OrderItemRow(item: JsonElement) {
-    val obj = item as? JsonObject ?: return
-    fun field(key: String): String? = (obj[key] as? JsonPrimitive)?.contentOrNull
+internal fun OrderItemRow(name: String, quantity: Long, total: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            field("name")?.ifBlank { null } ?: "قلم ناشناخته",
+            name.ifBlank { "قلم ناشناخته" },
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.Bold,
             modifier = Modifier.weight(1f),
@@ -672,12 +396,12 @@ private fun OrderItemRow(item: JsonElement) {
             overflow = TextOverflow.Ellipsis,
         )
         Text(
-            "×${field("quantity") ?: "1"}",
+            "×$quantity",
             style = MaterialTheme.typography.bodySmall,
             color = ShopMuted,
         )
         Text(
-            field("total")?.takeIf { it.isNotBlank() } ?: "—",
+            total.ifBlank { "—" },
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.ExtraBold,
             color = ShopPrimaryDark,
@@ -694,16 +418,14 @@ private val ORDER_FILTERS: List<Pair<String?, String>> = listOf(
     "cancelled" to "لغو شده",
 )
 
-/** The statuses offered in the detail dialog (subset the page filters on). */
-private val ORDER_STATUS_CHOICES: List<Pair<String, String>> = listOf(
-    "pending" to "در انتظار",
-    "processing" to "در حال پردازش",
-    "completed" to "تکمیل‌شده",
-    "cancelled" to "لغو شده",
-)
-
-/** WooCommerce status → the Persian label the pill and cards show. */
-private fun orderStatusFa(status: String): String = when (status.lowercase()) {
+/**
+ * WooCommerce status → the Persian label the pill, cards and the detail
+ * page's status buttons show.
+ *
+ * `internal` (not `private`) because [OrderDetailScreen] reuses it — one
+ * mapping, so a label can never drift between the list and the detail page.
+ */
+internal fun orderStatusFa(status: String): String = when (status.lowercase()) {
     "pending" -> "در انتظار"
     "processing" -> "در حال پردازش"
     "on-hold" -> "در تعلیق"

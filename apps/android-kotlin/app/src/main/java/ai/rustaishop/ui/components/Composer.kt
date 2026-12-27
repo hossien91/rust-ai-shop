@@ -11,19 +11,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.LockOpen
-import androidx.compose.material.icons.filled.Send
-import androidx.compose.material.icons.filled.SmartToy
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
@@ -42,17 +37,17 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import ai.rustaishop.ui.theme.RustAiShopTheme
-import ai.rustaishop.ui.theme.ShopChip
-import ai.rustaishop.ui.theme.ShopLine
-import ai.rustaishop.ui.theme.ShopPrimary
-import ai.rustaishop.ui.theme.ShopPrimaryDark
 import ai.rustaishop.ui.theme.ShopCyan
+import ai.rustaishop.ui.theme.ShopLine
+import ai.rustaishop.ui.theme.ShopPrimaryDark
 
 /**
- * Composer per design 01-main.html:
- *  row1: text area
- *  row2: send (gradient) → model ghost (flex:1, shows name) → access ghost (36×32) → file ghost (36×32)
- *  row3: token chip + context chip, popovers open ABOVE the chips
+ * Composer (design 01-main, revised):
+ *  - Send button sits INSIDE the text field on the LEFT edge, with an
+ *    auto-mirrored icon for RTL and the blue gradient.
+ *  - Row 2: فایل | دسترسی | توکن | مدل. Every button's popover opens
+ *    ABOVE the button itself. مدل is the wide flex button and keeps
+ *    the model name. ورودی/خروجی/کش/جمع/دلار live in the توکن popover.
  */
 @Composable
 fun Composer(
@@ -62,8 +57,7 @@ fun Composer(
     isStreaming: Boolean = false,
     modelName: String = "qwen4-35b",
     accessLabel: String = "کامل",
-    tokenLabel: String? = null,
-    contextLabel: String? = null,
+    tokenLabel: String? = "10.1M توکن",
     placeholder: String = "چه کاری انجام بشه؟ / دستور، @فایل…",
     onSend: () -> Unit = {},
     onStop: () -> Unit = {},
@@ -76,34 +70,31 @@ fun Composer(
     selectedModelId: String? = null,
     onSelectModel: (String) -> Unit = {},
 ) {
-    var modelMenuOpen by remember { mutableStateOf(false) }
+    var fileMenuOpen by remember { mutableStateOf(false) }
     var accessMenuOpen by remember { mutableStateOf(false) }
-    var tokenPopoverOpen by remember { mutableStateOf(false) }
-    var contextPopoverOpen by remember { mutableStateOf(false) }
+    var tokenMenuOpen by remember { mutableStateOf(false) }
+    var modelMenuOpen by remember { mutableStateOf(false) }
 
     Surface(color = MaterialTheme.colorScheme.surface, modifier = modifier.fillMaxWidth()) {
         Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-            // Text area
-            OutlinedTextField(
-                value = value,
-                onValueChange = onValueChange,
-                modifier = Modifier.fillMaxWidth().border(1.5.dp, ShopLine, RoundedCornerShape(14.dp)),
-                placeholder = { Text(placeholder) },
-                shape = RoundedCornerShape(14.dp),
-                maxLines = 4,
-                leadingIcon = null,
-            )
-
-            // Row 2: send + model ghost + access ghost + file ghost
-            Row(
-                Modifier.fillMaxWidth().padding(top = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                // Send button — gradient blue (design .send)
+            // ── Text field with send inside it (LEFT edge in RTL) ──
+            Box(Modifier.fillMaxWidth()) {
+                OutlinedTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.5.dp, ShopLine, RoundedCornerShape(14.dp)),
+                    placeholder = { Text(placeholder) },
+                    shape = RoundedCornerShape(14.dp),
+                    maxLines = 4,
+                    leadingIcon = null,
+                )
                 if (isStreaming) {
                     Box(
                         Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 6.dp)
                             .size(38.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(MaterialTheme.colorScheme.error)
@@ -115,208 +106,150 @@ fun Composer(
                 } else {
                     Box(
                         Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 6.dp)
                             .size(38.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(Brush.linearGradient(listOf(ShopPrimaryDark, Color(0xFF3B82F6), ShopCyan)))
                             .clickable(enabled = value.isNotBlank()) { onSend() },
                         contentAlignment = Alignment.Center,
                     ) {
-                        Icon(Icons.Filled.Send, contentDescription = "ارسال", tint = Color.White, modifier = Modifier.size(18.dp))
-                    }
-                }
-
-                // Model ghost — takes remaining width (design .ghost-model flex:1)
-                Box(
-                    Modifier
-                        .weight(1f)
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .border(1.5.dp, ShopLine, RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .clickable { modelMenuOpen = true }
-                        .padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Text("🤖", style = MaterialTheme.typography.labelSmall)
-                        Text(
-                            modelName,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                        )
-                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(14.dp))
-                    }
-                    // Model picker popover — opens ABOVE the button
-                    DropdownMenu(
-                        expanded = modelMenuOpen,
-                        onDismissRequest = { modelMenuOpen = false },
-                        modifier = Modifier.padding(bottom = 4.dp),
-                    ) {
-                        if (models.isEmpty()) {
-                            DropdownMenuItem(
-                                text = { Text("مدلی در دسترس نیست") },
-                                onClick = { modelMenuOpen = false },
-                            )
-                        } else {
-                            models.forEach { id ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text("🤖")
-                                            Text(id)
-                                            if (id == selectedModelId) Text("فعلی", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                                        }
-                                    },
-                                    onClick = { onSelectModel(id); modelMenuOpen = false },
-                                )
-                            }
-                        }
-                    }
-                }
-
-                // Access ghost — 36×32 fixed (design .ghost)
-                Box(
-                    Modifier
-                        .width(36.dp)
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .border(1.5.dp, ShopLine, RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .clickable { accessMenuOpen = true },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text("🔓", style = MaterialTheme.typography.labelSmall)
-                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(12.dp))
-                    }
-                    // Access popover — opens ABOVE
-                    DropdownMenu(
-                        expanded = accessMenuOpen,
-                        onDismissRequest = { accessMenuOpen = false },
-                        modifier = Modifier.padding(bottom = 4.dp),
-                    ) {
-                        listOf(
-                            "دسترسی کامل" to "همهٔ ابزارها",
-                            "فقط‌خواندنی" to "بدون نوشتن",
-                            "بپرس" to "تأیید هر عملیات",
-                        ).forEach { (label, hint) ->
-                            DropdownMenuItem(
-                                text = { Text("$label · $hint") },
-                                onClick = { accessMenuOpen = false; onAccessClick() },
-                            )
-                        }
-                    }
-                }
-
-                // File ghost — 36×32 fixed
-                Box(
-                    Modifier
-                        .width(36.dp)
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .border(1.5.dp, ShopLine, RoundedCornerShape(10.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .clickable { onAttachClick() },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    ) {
-                        Text("📎", style = MaterialTheme.typography.labelSmall)
-                        Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(12.dp))
+                        Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "ارسال", tint = Color.White, modifier = Modifier.size(18.dp))
                     }
                 }
             }
 
-            // Row 3: token + context chips (popovers open above)
-            if (!tokenLabel.isNullOrBlank() || !contextLabel.isNullOrBlank()) {
-                Row(
-                    Modifier.fillMaxWidth().padding(top = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+            // ── Row 2 ──
+            Row(
+                Modifier.fillMaxWidth().padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                // مدل — wide flex button, keeps the name
+                GhostButton(
+                    label = "🤖 $modelName",
+                    expanded = modelMenuOpen,
+                    onClick = { modelMenuOpen = !modelMenuOpen },
+                    onDismiss = { modelMenuOpen = false },
+                    modifier = Modifier.weight(1f),
                 ) {
-                    if (!tokenLabel.isNullOrBlank()) {
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .border(1.dp, ShopLine, RoundedCornerShape(10.dp))
-                                .background(Color(0xFFF6F9FF))
-                                .clickable { tokenPopoverOpen = true }
-                                .padding(horizontal = 8.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text("⚡", style = MaterialTheme.typography.labelSmall)
-                                Text("توکن $tokenLabel", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface)
-                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(12.dp))
-                            }
-                            // Token popover — opens ABOVE the chip (design .pop-up)
-                            DropdownMenu(
-                                expanded = tokenPopoverOpen,
-                                onDismissRequest = { tokenPopoverOpen = false },
-                                modifier = Modifier.padding(bottom = 4.dp),
-                            ) {
-                                Column(Modifier.padding(8.dp)) {
-                                    Text("⚡ مصرف توکن", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                                    TokenRow("Cache hit", "78%")
-                                    TokenRow("Uncached input", "2,179,542 tok")
-                                    TokenRow("Cached input", "7,949,044 tok")
-                                    TokenRow("Output", "33,635 tok")
-                                }
-                            }
+                    if (models.isEmpty()) {
+                        DropdownMenuItem(
+                            text = { Text("مدلی در دسترس نیست") },
+                            onClick = { modelMenuOpen = false },
+                        )
+                    } else {
+                        models.forEach { id ->
+                            DropdownMenuItem(
+                                text = {
+                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text("🤖")
+                                        Text(id)
+                                        if (id == selectedModelId) Text("فعلی", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                    }
+                                },
+                                onClick = { onSelectModel(id); modelMenuOpen = false },
+                            )
                         }
                     }
-                    if (!contextLabel.isNullOrBlank()) {
-                        Box(
-                            Modifier
-                                .weight(1f)
-                                .height(30.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .border(1.dp, ShopLine, RoundedCornerShape(10.dp))
-                                .background(Color(0xFFF6F9FF))
-                                .clickable { contextPopoverOpen = true }
-                                .padding(horizontal = 8.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Text("🧠", style = MaterialTheme.typography.labelSmall)
-                                Text("کانتکس $contextLabel", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurface)
-                                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(12.dp))
-                            }
-                            // Context popover — opens ABOVE
-                            DropdownMenu(
-                                expanded = contextPopoverOpen,
-                                onDismissRequest = { contextPopoverOpen = false },
-                                modifier = Modifier.padding(bottom = 4.dp),
-                            ) {
-                                Column(Modifier.padding(8.dp)) {
-                                    Text("🧠 پنجرهٔ کانتکس", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                                    TokenRow("System prompt", "~2.2K")
-                                    TokenRow("Tool definitions", "~133K")
-                                    TokenRow("Messages", "~70K")
-                                }
-                            }
-                        }
+                }
+
+                GhostButton(
+                    label = "⚡ توکن",
+                    expanded = tokenMenuOpen,
+                    onClick = { tokenMenuOpen = !tokenMenuOpen },
+                    onDismiss = { tokenMenuOpen = false },
+                ) {
+                    Column(Modifier.padding(8.dp)) {
+                        Text("⚡ مصرف توکن", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                        TokenRow("ورودی (بدون کش)", "2,179,542 tok")
+                        TokenRow("خروجی", "33,635 tok")
+                        TokenRow("کش (هیت)", "7,949,044 tok · 78%")
+                        TokenRow("جمع مصرف", "10,162,221 tok")
+                        TokenRow("قیمت تقریبی", "$0.42")
+                        DropdownMenuItem(
+                            text = { Text("کانتکس: 24% · ~251K / 1M") },
+                            onClick = { tokenMenuOpen = false; onContextClick?.invoke() },
+                        )
                     }
+                }
+
+                GhostButton(
+                    label = "🔓 $accessLabel",
+                    expanded = accessMenuOpen,
+                    onClick = { accessMenuOpen = !accessMenuOpen },
+                    onDismiss = { accessMenuOpen = false },
+                ) {
+                    listOf(
+                        "دسترسی کامل" to "همهٔ ابزارها",
+                        "فقط‌خواندنی" to "بدون نوشتن",
+                        "بپرس" to "تأیید هر عملیات",
+                    ).forEach { (label, hint) ->
+                        DropdownMenuItem(
+                            text = { Text("$label · $hint") },
+                            onClick = { accessMenuOpen = false; onAccessClick() },
+                        )
+                    }
+                }
+
+                GhostButton(
+                    label = "📎",
+                    expanded = fileMenuOpen,
+                    onClick = { fileMenuOpen = !fileMenuOpen },
+                    onDismiss = { fileMenuOpen = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("🖼️ انتخاب عکس") },
+                        onClick = { fileMenuOpen = false; onAttachClick() },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("📄 انتخاب فایل") },
+                        onClick = { fileMenuOpen = false; onAttachClick() },
+                    )
                 }
             }
         }
+    }
+}
+
+/**
+ * One ghost button of row 2 with its popover anchored to the button.
+ * Material3 anchors DropdownMenu to the Box — placing the anchor Box
+ * around the button makes the menu open from the button (design
+ * .popabove: above the button).
+ */
+@Composable
+private fun GhostButton(
+    label: String,
+    expanded: Boolean,
+    onClick: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Box(modifier) {
+        Box(
+            Modifier
+                .height(32.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .border(1.5.dp, ShopLine, RoundedCornerShape(10.dp))
+                .background(MaterialTheme.colorScheme.surface)
+                .clickable { onClick() },
+            contentAlignment = Alignment.Center,
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                modifier = Modifier.padding(horizontal = 8.dp),
+            ) {
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurface, maxLines = 1)
+                Icon(Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(13.dp))
+            }
+        }
+        DropdownMenu(
+            expanded = expanded,
+            onDismissRequest = onDismiss,
+        ) { content() }
     }
 }
 
@@ -339,8 +272,7 @@ private fun ComposerLightPreview() {
             value = "سفارش‌ها رو نشون بده",
             onValueChange = {},
             modelName = "qwen4-35b",
-            tokenLabel = "10.1M",
-            contextLabel = "24%",
+            tokenLabel = "10.1M توکن",
             models = listOf("qwen4-35b", "gpt-4o-mini"),
             selectedModelId = "qwen4-35b",
         )
@@ -356,8 +288,7 @@ private fun ComposerDarkPreview() {
             onValueChange = {},
             isStreaming = true,
             modelName = "qwen4-35b",
-            tokenLabel = "10.1M",
-            contextLabel = "24%",
+            tokenLabel = "10.1M توکن",
         )
     }
 }

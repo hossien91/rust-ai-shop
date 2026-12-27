@@ -81,19 +81,6 @@ fun TopBar(
                 Icon(Icons.Filled.MoreVert, contentDescription = "بیشتر", tint = Color.White)
             }
         }
-        if (healthLabel != null || modelLabel != null) {
-            Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-                if (healthLabel != null) {
-                    Text(healthLabel, style = MaterialTheme.typography.labelSmall, color = Color.White.copy(alpha = 0.95f))
-                }
-                if (modelLabel != null) {
-                    Row(Modifier.padding(start = 10.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.SmartToy, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
-                        Text(modelLabel, style = MaterialTheme.typography.labelSmall, color = Color.White, modifier = Modifier.padding(start = 4.dp))
-                    }
-                }
-            }
-        }
     }
 }
 

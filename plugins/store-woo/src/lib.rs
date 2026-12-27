@@ -13,7 +13,8 @@
 //! - `store.configure` — set the shop base URL (stored in KV)
 //! - `store.tools.list` — list this plugin's tools
 //! - `store.products.list` / `.get` / `.create` / `.update` / `.delete`
-//! - `store.orders.list` / `.get` / `.update`
+//! - `store.media.upload` — upload a product image through `wp/v2/media`
+//! - `store.orders.list` / `.get` / `.create` / `.update`
 //! - `store.inventory.update` — update a product's stock
 //! - `store.categories.list`
 //!
@@ -89,18 +90,26 @@ pub const TOOLS: &[Tool] = &[
     ),
     Tool::with_schema(
         "store.products.create",
-        "Create a product. Input: {\"name\":\"...\",\"type\":\"simple\",\"regular_price\":\"990000\",\"status\":\"publish\",\"description\":\"...\",\"images\":[...],\"categories\":[...]}. Output: the created product.",
-        r#"{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string"},"regular_price":{"type":"string"},"sale_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"},"short_description":{"type":"string"},"sku":{"type":"string"},"images":{"type":"array"},"categories":{"type":"array"}},"required":["name"]}"#,
+        "Create a product. Input: {\"name\":\"...\",\"type\":\"simple\",\"regular_price\":\"990000\",\"status\":\"publish\",\"description\":\"...\",\"images\":[...],\"categories\":[...],\"tags\":[...],\"stock_quantity\":10}. Output: the created product.",
+        r#"{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string"},"regular_price":{"type":"string"},"sale_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"},"short_description":{"type":"string"},"sku":{"type":"string"},"images":{"type":"array"},"categories":{"type":"array"},"tags":{"type":"array"},"stock_quantity":{"type":"integer"},"manage_stock":{"type":"boolean"},"stock_status":{"type":"string","enum":["instock","outofstock","onbackorder"]},"catalog_visibility":{"type":"string","enum":["visible","catalog","search","hidden"]}},"required":["name"]}"#,
     ),
     Tool::with_schema(
         "store.products.update",
         "Update an existing product. Input: {\"id\":123, ...fields to change}. Output: the updated product.",
-        r#"{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"regular_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"}},"required":["id"]}"#,
+        r#"{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"regular_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"},"tags":{"type":"array"},"stock_quantity":{"type":"integer"},"manage_stock":{"type":"boolean"},"stock_status":{"type":"string","enum":["instock","outofstock","onbackorder"]},"catalog_visibility":{"type":"string","enum":["visible","catalog","search","hidden"]}},"required":["id"]}"#,
     ),
     Tool::with_schema(
         "store.products.delete",
         "Delete a product. Input: {\"id\":123}. Output: {\"deleted\":true,\"id\":123}.",
         r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.media.upload",
+        "Upload a product image to the WordPress media library and return its id / URL, \
+         for the `images` array of a product. Input: {\"filename\":\"photo.jpg\",\
+         \"mime_type\":\"image/jpeg\",\"data_base64\":\"<base64 of the file bytes>\"}. \
+         Output: {\"id\":123,\"url\":\"...\"}.",
+        r#"{"type":"object","properties":{"filename":{"type":"string"},"mime_type":{"type":"string"},"data_base64":{"type":"string"}},"required":["filename","mime_type","data_base64"]}"#,
     ),
     Tool::with_schema(
         "store.orders.list",
@@ -113,9 +122,18 @@ pub const TOOLS: &[Tool] = &[
         r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
     ),
     Tool::with_schema(
+        "store.orders.create",
+        "Create an order manually (phone / in-person sale). Input (any of): \
+         {\"line_items\":[{\"product_id\":1,\"quantity\":2}],\"billing\":{...},\
+         \"shipping\":{...},\"customer_note\":\"...\",\"payment_method\":\"bacs\",\
+         \"payment_method_title\":\"...\",\"status\":\"pending\",\"currency\":\"...\"}. \
+         Output: the created order.",
+        r#"{"type":"object","properties":{"line_items":{"type":"array"},"billing":{"type":"object"},"shipping":{"type":"object"},"customer_note":{"type":"string"},"payment_method":{"type":"string"},"payment_method_title":{"type":"string"},"status":{"type":"string"},"currency":{"type":"string"}}"#,
+    ),
+    Tool::with_schema(
         "store.orders.update",
-        "Update an order (e.g. its status). Input: {\"id\":456,\"status\":\"completed\"}. Output: the updated order.",
-        r#"{"type":"object","properties":{"id":{"type":"integer"},"status":{"type":"string"}},"required":["id"]}"#,
+        "Update an order (e.g. its status or its lines). Input: {\"id\":456,\"status\":\"completed\"}. Output: the updated order.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"},"status":{"type":"string"},"currency":{"type":"string"},"customer_note":{"type":"string"},"line_items":{"type":"array"},"billing":{"type":"object"},"shipping":{"type":"object"},"payment_method":{"type":"string"},"payment_method_title":{"type":"string"},"coupon_lines":{"type":"array"}},"required":["id"]}"#,
     ),
     Tool::with_schema(
         "store.inventory.update",
@@ -212,14 +230,40 @@ impl<C: Context> StoreWooPlugin<C> {
 
     /// One WooCommerce / WordPress REST request. `path` is relative to
     /// `{base_url}/wp-json/wc/v3/` (or `wp/v2/` when `wordpress` is true).
-    /// Returns the parsed JSON body, or a typed error carrying the shop's
-    /// own `code` / `message` on a non-2xx response.
+    /// The optional `body` is sent as JSON; everything else — URL, auth,
+    /// anti-bot replay, error mapping — is shared with [`Self::woo_request_bytes`].
     fn woo_request(
         &mut self,
         method: HttpMethod,
         path: &str,
         wordpress: bool,
         body: Option<&Value>,
+    ) -> Result<Value, PluginError> {
+        let body_bytes =
+            body.map(serde_json::to_vec)
+                .transpose()
+                .map_err(|e| PluginError::Host {
+                    operation: "http",
+                    message: format!("encoding the request body: {e}"),
+                })?;
+        let body_slice = body_bytes.as_deref().unwrap_or(&[]);
+        self.woo_request_bytes(method, path, wordpress, "application/json", &[], body_slice)
+    }
+
+    /// One WooCommerce / WordPress REST request carrying raw bytes.
+    ///
+    /// The WordPress media endpoint takes the file itself rather than JSON,
+    /// so the content type and the extra headers (the image's
+    /// `Content-Disposition`) come from the caller while the URL building,
+    /// Basic auth and the anti-bot replay stay in one place.
+    fn woo_request_bytes(
+        &mut self,
+        method: HttpMethod,
+        path: &str,
+        wordpress: bool,
+        content_type: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
     ) -> Result<Value, PluginError> {
         let base = self.base_url()?;
         let api = if wordpress { "wp/v2" } else { "wc/v3" };
@@ -229,25 +273,18 @@ impl<C: Context> StoreWooPlugin<C> {
             path.trim_start_matches('/')
         );
         let auth = self.basic_auth()?;
-        let body_bytes =
-            body.map(serde_json::to_vec)
-                .transpose()
-                .map_err(|e| PluginError::Host {
-                    operation: "http",
-                    message: format!("encoding the request body: {e}"),
-                })?;
-        let body_slice = body_bytes.as_deref().unwrap_or(&[]);
-        let headers = [
+        let mut headers = vec![
             ("Authorization", auth.as_str()),
-            ("Content-Type", "application/json"),
+            ("Content-Type", content_type),
             ("Accept", "application/json"),
             ("User-Agent", BROWSER_USER_AGENT),
         ];
+        headers.extend_from_slice(extra_headers);
         let request = HttpRequest {
             method,
             url: &url,
             headers: &headers,
-            body: body_slice,
+            body,
         };
         let mut response = self.context.http(request).map_err(|e| PluginError::Host {
             operation: "http",
@@ -266,18 +303,15 @@ impl<C: Context> StoreWooPlugin<C> {
                         .to_string(),
                 })?;
             let cookie_header = format!("__test={cookie}");
-            let retry_headers = [
-                ("Authorization", auth.as_str()),
-                ("Content-Type", "application/json"),
-                ("Accept", "application/json"),
-                ("User-Agent", BROWSER_USER_AGENT),
-                ("Cookie", cookie_header.as_str()),
-            ];
+            // A fresh list so the cookie reference cannot outlive the header
+            // vector that carries it into the replayed request.
+            let mut retry_headers = headers.clone();
+            retry_headers.push(("Cookie", cookie_header.as_str()));
             let retry_request = HttpRequest {
                 method,
                 url: &url,
                 headers: &retry_headers,
-                body: body_slice,
+                body,
             };
             response = self
                 .context
@@ -375,8 +409,10 @@ impl<C: Context> StoreWooPlugin<C> {
             "store.products.create" => self.products_create(input),
             "store.products.update" => self.products_update(input),
             "store.products.delete" => self.products_delete(input),
+            "store.media.upload" => self.media_upload(input),
             "store.orders.list" => self.orders_list(input),
             "store.orders.get" => self.orders_get(input),
+            "store.orders.create" => self.orders_create(input),
             "store.orders.update" => self.orders_update(input),
             "store.inventory.update" => self.inventory_update(input),
             "store.categories.list" => self.categories_list(),
@@ -587,6 +623,66 @@ impl<C: Context> StoreWooPlugin<C> {
         Ok(serde_json::to_vec(&json!({ "deleted": true, "id": deleted })).unwrap_or_default())
     }
 
+    /// Upload an image to the WordPress media library.
+    ///
+    /// The WooCommerce product endpoint only accepts references
+    /// (`{"id": …}`), never the bytes themselves, so a photo has to become a
+    /// media item first and only then can it be attached to a product.
+    fn media_upload(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.media.upload")?;
+        let filename = request
+            .get("filename")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| {
+                PluginError::invalid_input("store.media.upload", "missing `filename`")
+            })?;
+        let mime_type = request
+            .get("mime_type")
+            .and_then(Value::as_str)
+            .filter(|mime| !mime.is_empty())
+            .ok_or_else(|| {
+                PluginError::invalid_input("store.media.upload", "missing `mime_type`")
+            })?;
+        let data = request
+            .get("data_base64")
+            .and_then(Value::as_str)
+            .filter(|encoded| !encoded.is_empty())
+            .ok_or_else(|| {
+                PluginError::invalid_input("store.media.upload", "missing `data_base64`")
+            })?;
+        let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data)
+            .map_err(|e| {
+                PluginError::invalid_input(
+                    "store.media.upload",
+                    format!("`data_base64` is not valid base64: {e}"),
+                )
+            })?;
+        // The filename rides inside one header value, so quotes and newlines
+        // would cut it open; an upload name never legitimately holds them.
+        let safe_name: String = filename
+            .chars()
+            .map(|c| {
+                if matches!(c, '"' | '\r' | '\n') {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let disposition = format!("attachment; filename=\"{safe_name}\"");
+        let extra = [("Content-Disposition", disposition.as_str())];
+        // Raw bytes, not JSON: `wp/v2/media` reads the body as the file.
+        let value =
+            self.woo_request_bytes(HttpMethod::Post, "media", true, mime_type, &extra, &bytes)?;
+        let id = value.get("id").and_then(Value::as_i64).unwrap_or_default();
+        let url = value
+            .get("source_url")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        Ok(serde_json::to_vec(&json!({ "id": id, "url": url })).unwrap_or_default())
+    }
+
     /// List orders.
     fn orders_list(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let request = Self::parse(input, "store.orders.list")?;
@@ -605,6 +701,31 @@ impl<C: Context> StoreWooPlugin<C> {
         let request = Self::parse(input, "store.orders.get")?;
         let id = Self::require_id(&request, "store.orders.get")?;
         let value = self.woo_request(HttpMethod::Get, &format!("orders/{id}"), false, None)?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Create an order manually — a phone or in-person sale that never went
+    /// through the checkout, so it has no order id to update afterwards.
+    fn orders_create(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.orders.create")?;
+        // The same whitelist as an update: an order's shape is identical
+        // whether it is posted for the first time or edited later.
+        let mut body = json!({});
+        copy_fields(&request, &mut body, ORDER_FIELDS);
+        // WooCommerce would accept an order with nothing in it, but it could
+        // never be paid for; refuse rather than create that dead record.
+        if body
+            .as_object()
+            .map(|fields| fields.is_empty())
+            .unwrap_or(true)
+        {
+            return Err(PluginError::invalid_input(
+                "store.orders.create",
+                "no order fields given; pass at least one of line_items, billing, shipping, \
+                 customer_note, payment_method, payment_method_title, status or currency",
+            ));
+        }
+        let value = self.woo_request(HttpMethod::Post, "orders", false, Some(&body))?;
         Ok(serde_json::to_vec(&value).unwrap_or_default())
     }
 
@@ -663,10 +784,25 @@ const PRODUCT_FIELDS: &[&str] = &[
     "length",
     "images",
     "categories",
+    "tags",
+    "stock_quantity",
+    "manage_stock",
+    "stock_status",
+    "catalog_visibility",
 ];
 
 /// Order fields copied from the input into the request body.
-const ORDER_FIELDS: &[&str] = &["status", "currency", "customer_note"];
+const ORDER_FIELDS: &[&str] = &[
+    "status",
+    "currency",
+    "customer_note",
+    "line_items",
+    "billing",
+    "shipping",
+    "payment_method",
+    "payment_method_title",
+    "coupon_lines",
+];
 
 /// Copy `fields` from `from` into `into` when present.
 fn copy_fields(from: &Value, into: &mut Value, fields: &[&str]) {
@@ -801,6 +937,9 @@ mod tests {
         assert_eq!(from_file, from_manifest);
     }
 
+    /// A recorded request: method, url, headers, body.
+    type RecordedRequest = (String, String, Vec<(String, String)>, Vec<u8>);
+
     /// A minimal test context: log + kv + http + secrets, with a fake KV and
     /// a canned WooCommerce response.
     struct TestContext {
@@ -809,8 +948,8 @@ mod tests {
         kv: Vec<(String, Vec<u8>)>,
         /// Canned response body for the next `http` call.
         response: Value,
-        /// Recorded requests (method, url, body) for assertions.
-        requests: Vec<(String, String, Vec<u8>)>,
+        /// Recorded requests for assertions.
+        requests: Vec<RecordedRequest>,
     }
 
     impl TestContext {
@@ -870,6 +1009,11 @@ mod tests {
             self.requests.push((
                 format!("{:?}", request.method),
                 request.url.to_string(),
+                request
+                    .headers
+                    .iter()
+                    .map(|(name, value)| (name.to_string(), value.to_string()))
+                    .collect(),
                 request.body.to_vec(),
             ));
             Ok(HttpResponse {
@@ -953,7 +1097,7 @@ mod tests {
         assert_eq!(value[0]["name"], "Hat");
         // The request went to the WooCommerce products endpoint with the query.
         let ctx = plugin.context;
-        assert!(ctx.requests.iter().any(|(method, url, _)| {
+        assert!(ctx.requests.iter().any(|(method, url, _, _)| {
             method == "Get"
                 && url.starts_with("https://shop.example.com/")
                 && url.contains("/wp-json/wc/v3/products")
@@ -982,11 +1126,173 @@ mod tests {
         let value: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(value["id"], 42);
         let ctx = plugin.context;
-        assert!(ctx.requests.iter().any(|(method, url, body)| {
+        assert!(ctx.requests.iter().any(|(method, url, _, body)| {
             method == "Post"
                 && url.ends_with("/wp-json/wc/v3/products")
                 && serde_json::from_slice::<Value>(body)
                     .map(|b| b["name"] == "Cap")
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[test]
+    fn media_upload_posts_raw_bytes_to_the_media_endpoint() {
+        let ctx = TestContext::new().with_response(json!({
+            "id": 7,
+            "source_url": "https://shop.example.com/wp-content/uploads/photo.jpg",
+        }));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        // The decoded bytes — not the base64 text — have to reach WordPress.
+        let payload: &[u8] = b"\xff\xd8\xff\xe0jpeg-bytes";
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, payload);
+        let input = json!({
+            "filename": "photo.jpg",
+            "mime_type": "image/jpeg",
+            "data_base64": encoded,
+        });
+        let out = plugin
+            .call(
+                "store.media.upload",
+                serde_json::to_string(&input).unwrap().as_bytes(),
+            )
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["id"], 7);
+        assert_eq!(
+            value["url"],
+            "https://shop.example.com/wp-content/uploads/photo.jpg"
+        );
+
+        let ctx = plugin.context;
+        let (_, url, headers, body) = ctx
+            .requests
+            .iter()
+            .find(|(method, _, _, _)| method == "Post")
+            .expect("the upload is one POST");
+        assert!(
+            url.ends_with("/wp-json/wp/v2/media"),
+            "wrong endpoint: {url}"
+        );
+        assert_eq!(body.as_slice(), payload, "the body must be the file bytes");
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name.as_str() == "Content-Type" && value == "image/jpeg"),
+            "wrong Content-Type: {headers:?}"
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| name.as_str() == "Content-Disposition"
+                    && value == "attachment; filename=\"photo.jpg\""),
+            "wrong Content-Disposition: {headers:?}"
+        );
+        assert!(
+            headers.iter().any(
+                |(name, value)| name.as_str() == "Authorization" && value.starts_with("Basic ")
+            ),
+            "the upload must carry the same auth as every other call: {headers:?}"
+        );
+    }
+
+    #[test]
+    fn media_upload_rejects_empty_image_data() {
+        let mut plugin = StoreWooPlugin::new(TestContext::new());
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let err = plugin
+            .call(
+                "store.media.upload",
+                br#"{"filename":"photo.jpg","mime_type":"image/jpeg","data_base64":""}"#,
+            )
+            .unwrap_err();
+        assert!(matches!(err, PluginError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn orders_create_posts_line_items() {
+        let ctx = TestContext::new().with_response(json!({ "id": 9, "status": "pending" }));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin
+            .call(
+                "store.orders.create",
+                br#"{"line_items":[{"product_id":4,"quantity":2}],"status":"pending"}"#,
+            )
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["id"], 9);
+
+        let ctx = plugin.context;
+        assert!(ctx.requests.iter().any(|(method, url, _, body)| {
+            method == "Post"
+                && url.ends_with("/wp-json/wc/v3/orders")
+                && serde_json::from_slice::<Value>(body)
+                    .map(|b| {
+                        b["line_items"][0]["product_id"] == 4
+                            && b["line_items"][0]["quantity"] == 2
+                            && b["status"] == "pending"
+                    })
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[test]
+    fn orders_create_rejects_an_order_with_no_fields() {
+        let mut plugin = StoreWooPlugin::new(TestContext::new());
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        // WooCommerce would store this empty order; nothing could ever pay it.
+        let err = plugin.call("store.orders.create", b"{}").unwrap_err();
+        assert!(matches!(err, PluginError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn products_update_forwards_stock_and_visibility_fields() {
+        let ctx = TestContext::new().with_response(json!({ "id": 42, "stock_quantity": 5 }));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        plugin
+            .call(
+                "store.products.update",
+                br#"{"id":42,"stock_quantity":5,"manage_stock":true,"catalog_visibility":"hidden"}"#,
+            )
+            .unwrap();
+
+        let ctx = plugin.context;
+        assert!(ctx.requests.iter().any(|(method, url, _, body)| {
+            method == "Put"
+                && url.ends_with("/wp-json/wc/v3/products/42")
+                && serde_json::from_slice::<Value>(body)
+                    .map(|b| {
+                        b["stock_quantity"] == 5
+                            && b["manage_stock"] == true
+                            && b["catalog_visibility"] == "hidden"
+                    })
                     .unwrap_or(false)
         }));
     }

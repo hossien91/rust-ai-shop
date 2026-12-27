@@ -32,6 +32,7 @@ import ai.rustaishop.ui.components.ApprovalCard
 import ai.rustaishop.ui.components.Composer
 import ai.rustaishop.ui.components.MessageBubble
 import ai.rustaishop.ui.components.ToolStepChip
+import ai.rustaishop.ui.components.ThinkingIndicator
 import kotlinx.coroutines.flow.collectLatest
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -60,22 +61,6 @@ fun ChatScreen(
 
     Box(modifier = modifier.fillMaxSize()) {
         Column(Modifier.fillMaxSize()) {
-            // Top status row under the shared TopBar (health/model are in TopBar).
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    state.sessionTitle,
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.weight(1f),
-                )
-                if (state.isStreaming) {
-                    Text("در حال پاسخ…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                }
-            }
-
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f).fillMaxWidth().padding(horizontal = 14.dp),
@@ -115,6 +100,9 @@ fun ChatScreen(
                                 { clipboard.setText(AnnotatedString(msg.text)) }
                             } else null,
                         )
+                        if (msg.isStreaming) {
+                            ThinkingIndicator()
+                        }
                         if (isError) {
                             Text(
                                 "پیام خطا نمایش داده شد؛ دوباره تلاش کنید.",

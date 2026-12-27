@@ -231,7 +231,7 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                 },
                                 onMenuClick = { openQuickDrawer() },
                                 onMoreClick = { openSessionsDrawer() },
-                                modelLabel = chatState.selectedModelId,
+                                // model name is NOT shown under the tabs (design)
                             )
                         },
                     ) { padding ->

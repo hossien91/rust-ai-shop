@@ -13,6 +13,8 @@ write_tools = [
     "store.products.create",
     "store.products.update",
     "store.products.delete",
+    "store.media.upload",
+    "store.orders.create",
     "store.orders.update",
     "store.inventory.update",
 ]

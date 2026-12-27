@@ -1,5 +1,14 @@
 package ai.rustaishop.ui.components
 
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Box
@@ -51,40 +60,69 @@ fun MessageBubble(
     val fg = if (isUser) Color.White else MaterialTheme.colorScheme.onSurface
     val align = if (isUser) Alignment.Start else Alignment.End
     val shape = RoundedCornerShape(
-        topStart = 14.dp, topEnd = 14.dp,
-        bottomStart = if (isUser) 4.dp else 14.dp,
-        bottomEnd = if (isUser) 14.dp else 4.dp,
+        topStart = 12.dp, topEnd = 12.dp,
+        bottomStart = if (isUser) 4.dp else 12.dp,
+        bottomEnd = if (isUser) 12.dp else 4.dp,
     )
-    // Box wraps the bubble and places the copy button OUTSIDE it (floating
-    // at the top corner) so the button never adds padding/height to the
-    // bubble itself — matches design 01-main .copybtn{position:absolute}.
-    Box(modifier = modifier.fillMaxWidth()) {
-        Surface(
-            shape = shape,
-            color = bg,
-            modifier = Modifier
-                .align(if (isUser) Alignment.TopStart else Alignment.TopEnd)
-                .widthIn(max = 320.dp),
-        ) {
-            Column(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
-                Text(text, color = fg, style = MaterialTheme.typography.bodyMedium)
-            }
+    Column(modifier = modifier.fillMaxWidth(), horizontalAlignment = align) {
+        Surface(shape = shape, color = bg, modifier = Modifier.widthIn(max = 320.dp)) {
+            Text(
+                text,
+                color = fg,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+            )
         }
+        // Copy button OUTSIDE the bubble: tiny icon-only row underneath.
         if (onCopyClick != null) {
             IconButton(
                 onClick = onCopyClick,
-                modifier = Modifier
-                    .align(if (isUser) Alignment.TopEnd else Alignment.TopStart)
-                    .padding(top = 4.dp, start = 4.dp, end = 4.dp),
+                modifier = Modifier.size(20.dp).padding(top = 1.dp),
             ) {
                 Icon(
                     Icons.Filled.ContentCopy,
                     contentDescription = "کپی",
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.size(14.dp),
+                    modifier = Modifier.size(11.dp),
                 )
             }
         }
+    }
+}
+
+/**
+ * "در حال فکر کردن…" indicator: three bouncing dots + label (design
+ * 01-main .thinking/.tdots). Shown while the assistant bubble streams.
+ */
+@Composable
+fun ThinkingIndicator(modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "thinking")
+    Row(
+        modifier = modifier.padding(top = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+            repeat(3) { i ->
+                val bounce by transition.animateFloat(
+                    initialValue = 0f,
+                    targetValue = -4f,
+                    animationSpec = infiniteRepeatable(
+                        animation = tween(600, delayMillis = i * 150, easing = LinearEasing),
+                        repeatMode = RepeatMode.Reverse,
+                    ),
+                    label = "dot$i",
+                )
+                Box(
+                    Modifier
+                        .size(6.dp)
+                        .offset(y = bounce.dp)
+                        .clip(CircleShape)
+                        .background(ShopPrimary),
+                )
+            }
+        }
+        Text("در حال فکر کردن…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 
