@@ -1,7 +1,9 @@
 package ai.rustaishop.core
 
 import android.content.Context
+import android.util.Log
 import java.io.File
+import java.net.URL
 import java.util.UUID
 
 /**
@@ -12,8 +14,15 @@ import java.util.UUID
  * in-process on `127.0.0.1`. [ai.rustaishop.core.ApiClient] therefore reaches
  * `/health`, `/tools`, `/call`, `/v1/chat/completions` and the plugin's own
  * routes with no external backend binary on the device.
+ *
+ * On failure the native side returns a diagnostic string (which step failed);
+ * it is logged under the `NativeBackend` tag and returned to the caller as
+ * [StartResult.Error] instead of the bare boolean the old version used, so a
+ * broken bundle no longer surfaces later as a client `ConnectException`.
  */
 object NativeBackend {
+
+    private const val TAG = "NativeBackend"
 
     /** Bearer token the in-process bridge requires on every route but `/health`. */
     val token: String = UUID.randomUUID().toString() +
@@ -25,44 +34,76 @@ object NativeBackend {
         System.loadLibrary("host_android")
     }
 
+    /** Result of [start]: [Ok] carries the token, [Error] the diagnostic. */
+    sealed interface StartResult {
+        data class Ok(val token: String) : StartResult
+        data class Error(val message: String) : StartResult
+    }
+
+    // Returns null once the accept loop is spawned, or a diagnostic string
+    // describing which step (argument read / plugin load) failed.
     private external fun startServer(
         pluginsDir: String,
         dataDir: String,
         pluginId: String,
         port: Int,
         token: String,
-    ): Boolean
+    ): String?
 
     /**
-     * Extract the plugin bundle and start the bridge. Idempotent: returns the
-     * token once the accept loop is running, or `null` when the library is
-     * missing or the bundle cannot be loaded (the shell then falls back to
-     * whatever backend it had configured before).
+     * Extract the plugin bundle, start the bridge and wait until `/health`
+     * answers (the accept loop binds on a background thread, so the first
+     * client call would otherwise race it and see a ConnectException).
+     * Idempotent: once [StartResult.Ok] is returned the token is reused.
      */
     @Synchronized
-    fun start(context: Context, port: Int = 8080, pluginId: String = "store-woo"): String? {
-        if (started) return token
+    fun start(context: Context, port: Int = 8080, pluginId: String = "store-woo"): StartResult {
+        if (started) return StartResult.Ok(token)
 
         val root = File(context.filesDir, "plugins")
         if (!File(root, "$pluginId/plugin.wasm").exists()) {
             for (id in context.assets.list("plugins").orEmpty()) {
                 val dir = File(root, id).apply { mkdirs() }
                 for (name in arrayOf("plugin.toml", "plugin.wasm")) {
-                    // A missing asset is not fatal here: the bridge reports the
-                    // unload failure through startServer's return value.
+                    // A missing asset is reported by the bridge load step below.
                     runCatching {
                         context.assets.open("plugins/$id/$name").use { input ->
                             File(dir, name).outputStream().use { output -> input.copyTo(output) }
                         }
-                    }
+                    }.onFailure { e -> Log.w(TAG, "could not extract $id/$name: ${e.message}") }
                 }
             }
         }
 
         val data = File(context.filesDir, "bridge-data").apply { mkdirs() }
-        started = runCatching {
+        val diagnostic = runCatching {
             startServer(root.absolutePath, data.absolutePath, pluginId, port, token)
-        }.getOrDefault(false)
-        return token.takeIf { started }
+        }.getOrElse { e ->
+            Log.e(TAG, "startServer threw", e)
+            "native startServer threw: ${e.message}"
+        }
+        if (diagnostic != null) {
+            Log.e(TAG, "bridge did not start: $diagnostic")
+            return StartResult.Error(diagnostic)
+        }
+
+        // The loop binds on a background thread; poll /health until it answers
+        // (or give up loudly so the UI says why).
+        val deadline = System.currentTimeMillis() + 10_000
+        while (System.currentTimeMillis() < deadline) {
+            val healthy = runCatching {
+                (URL("http://127.0.0.1:$port/health").openConnection() as java.net.HttpURLConnection)
+                    .run { connectTimeout = 500; readTimeout = 500; responseCode in 200..299 }
+            }.getOrDefault(false)
+            if (healthy) {
+                started = true
+                Log.i(TAG, "bridge healthy on 127.0.0.1:$port")
+                return StartResult.Ok(token)
+            }
+            Thread.sleep(150)
+        }
+        val message = "bridge started but /health on 127.0.0.1:$port never answered within 10s"
+        Log.e(TAG, message)
+        return StartResult.Error(message)
     }
 }

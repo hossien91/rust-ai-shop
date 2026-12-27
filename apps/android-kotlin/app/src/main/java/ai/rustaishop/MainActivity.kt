@@ -15,7 +15,13 @@ class MainActivity : ComponentActivity() {
         // Boot the in-process Rust bridge before any ApiClient call. It mints
         // its own bearer token, so nothing is configured by hand: no Keystore
         // secret to enter, no base URL to point at.
-        val bridgeToken = runCatching { NativeBackend.start(applicationContext) }.getOrNull()
+        val bridgeToken = when (val r = NativeBackend.start(applicationContext)) {
+            is NativeBackend.StartResult.Ok -> r.token
+            is NativeBackend.StartResult.Error -> {
+                android.util.Log.e("MainActivity", "bridge failed to start: ${r.message}")
+                null
+            }
+        }
 
         val client = ApiClient(
             baseUrl = ApiClient.DEFAULT_BASE_URL,

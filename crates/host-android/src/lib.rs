@@ -159,53 +159,68 @@ pub extern "system" fn JNI_OnLoad(
 /// `/tools`, `/call`, `/v1/chat/completions` and the plugin's own routes with
 /// no external backend binary on the device.
 ///
-/// The plugin is loaded on the calling thread: a broken bundle then fails this
-/// call (returns `false`) instead of dying inside the accept loop where the
-/// shell cannot see it. Returns `true` once the loop is spawned.
+/// Returns `null` once the accept loop is spawned. On failure it returns a
+/// diagnostic string instead of staying silent — which step failed, with the
+/// underlying error — so the shell can show it rather than the client timing
+/// out later with a bare `ConnectException`. The plugin is loaded on the
+/// calling thread: a broken bundle fails this call instead of dying inside
+/// the accept loop where the shell cannot see it.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
-    _raw_env: *mut jni::sys::JNIEnv,
+    raw_env: *mut jni::sys::JNIEnv,
     _instance: jni::sys::jobject,
     j_plugins_dir: jni::sys::jstring,
     j_data_dir: jni::sys::jstring,
     j_plugin_id: jni::sys::jstring,
     port: jni::sys::jint,
     j_token: jni::sys::jstring,
-) -> jni::sys::jboolean {
-    // The raw JNIEnv is the JNI ABI's first argument but we never touch it:
-    // the VM handle JNI_OnLoad stored is the same path KeystoreSecrets uses,
-    // and `attach_current_thread` hands back a scoped Env on an already
-    // attached thread without detaching it.
-    let Some(vm) = JAVA_VM.get() else {
-        return false;
-    };
-
-    // Every argument inside the attach scope: a null path is a caller mistake,
-    // not a server failure, and the owned Strings let the borrow of `env` end
-    // before the plugin is loaded.
-    let parsed = vm
-        .attach_current_thread(
-            |env| -> jni::errors::Result<(String, String, String, Option<String>)> {
-                let plugins_dir = jstring_to_owned(env, j_plugins_dir)?;
-                let data_dir = jstring_to_owned(env, j_data_dir)?;
-                let plugin_id = jstring_to_owned(env, j_plugin_id)?;
+) -> jni::sys::jstring {
+    // The JVM hands a native method its own JNIEnv: `EnvUnowned::with_env` is
+    // the jni crate's sanctioned way to borrow it for this call (the main
+    // thread is already attached; re-attaching would also work but needlessly
+    // hides which call actually failed).
+    // SAFETY: `raw_env` is the live JNIEnv of this native call.
+    let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
+    let outcome = unowned.with_env(
+        |env| -> jni::errors::Result<(String, String, String, Option<String>)> {
+            Ok((
+                jstring_to_owned(env, j_plugins_dir)?,
+                jstring_to_owned(env, j_data_dir)?,
+                jstring_to_owned(env, j_plugin_id)?,
                 // A null token is legitimate: the bridge then runs without auth.
-                let token = jstring_to_owned(env, j_token).ok();
-                Ok((plugins_dir, data_dir, plugin_id, token))
-            },
-        )
-        .ok();
-    let Some((plugins_dir, data_dir, plugin_id, token)) = parsed else {
-        return false;
+                jstring_to_owned(env, j_token).ok(),
+            ))
+        },
+    );
+
+    let (plugins_dir, data_dir, plugin_id, token) = match outcome.into_outcome() {
+        jni::Outcome::Ok(tuple) => tuple,
+        jni::Outcome::Err(err) => {
+            return error_to_jstring(
+                raw_env,
+                &format!("failed to read startServer arguments: {err:?}"),
+            );
+        }
+        jni::Outcome::Panic(_) => {
+            return error_to_jstring(raw_env, "panicked reading startServer arguments");
+        }
     };
 
     let plugin_dir = std::path::Path::new(&plugins_dir).join(&plugin_id);
     let data_path = std::path::Path::new(&data_dir);
     let bridge = match host::serve::WasmBridge::load(&plugin_dir, data_path) {
         Ok(bridge) => bridge,
-        Err(_) => return false,
+        Err(err) => {
+            return error_to_jstring(
+                raw_env,
+                &format!(
+                    "loading plugin {plugin_id} from {}: {err}",
+                    plugin_dir.display()
+                ),
+            );
+        }
     };
     let backend: std::sync::Arc<dyn host::serve::ToolBackend> = std::sync::Arc::new(bridge);
     let server = host::serve::Server::new(backend, token);
@@ -213,7 +228,23 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     std::thread::spawn(move || {
         let _ = server.run(&addr);
     });
-    true
+    // Success: a null jstring.
+    std::ptr::null_mut()
+}
+
+/// Build a `jstring` carrying `message` so the Kotlin shell can surface why
+/// the bridge did not start. Returns null if even that fails.
+#[cfg(target_os = "android")]
+fn error_to_jstring(raw_env: *mut jni::sys::JNIEnv, message: &str) -> jni::sys::jstring {
+    // SAFETY: same live JNIEnv as the caller.
+    let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
+    match unowned
+        .with_env(|env| env.new_string(message))
+        .into_outcome()
+    {
+        jni::Outcome::Ok(s) => s.into_raw(),
+        _ => std::ptr::null_mut(),
+    }
 }
 
 /// Read a `jstring` argument into an owned `String`.
