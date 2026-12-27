@@ -8,6 +8,8 @@
 //!
 //! ## Routes
 //!
+//! - `GET /live` — process liveness: answers `{"status":"ok"}` without
+//!   calling a plugin, no auth. This is what a startup probe should wait on.
 //! - `GET /health` — the plugin's health (`proxy.health`) or a liveness
 //!   probe, no auth.
 //! - `GET /tools` — the plugin's tool list (calls its `*.tools.list` tool);
@@ -25,8 +27,8 @@
 //!
 //! ## Auth
 //!
-//! Every route except `/health` requires `Authorization: Bearer <token>`.
-//! The token is configured on the [`Server`] (from `--token` or an
+//! Every route except `/health` and `/live` requires `Authorization: Bearer
+//! <token>`. The token is configured on the [`Server`] (from `--token` or an
 //! environment variable by the binary).
 //!
 //! ## Secrets
@@ -326,6 +328,108 @@ impl ToolBackend for WasmBridge {
     }
 }
 
+/// A [`ToolBackend`] that fans a tool call out to whichever loaded plugin
+/// provides it.
+///
+/// One socket, several bundles: the Android shell ships the store plugin
+/// *and* the model provider, and the bridge has to answer `store.*` from
+/// `store-woo` while `model.chat` / `proxy.*` go to `zenproxy`. The routing
+/// index is built at load time by asking each plugin for its own tool list —
+/// the same `*.tools.list` convention [`WasmBridge::tools`] already uses —
+/// so a plugin never has to declare its tools twice.
+pub struct PluginRouter {
+    bridges: Vec<WasmBridge>,
+    /// Tool name → index into `bridges`. First plugin to list a name wins.
+    index: HashMap<String, usize>,
+    /// Every loaded plugin's tools, de-duplicated, for `GET /tools`.
+    tools: Vec<Value>,
+}
+
+impl PluginRouter {
+    /// Load every plugin directory under `plugins_dir` (each holding
+    /// `plugin.toml` plus a `plugin.wasm`) and build the routing index.
+    ///
+    /// Failing to open a shipped bundle is an error, not a warning: the shell
+    /// extracts exactly the bundles it packages, so a load failure means the
+    /// APK is broken and the caller should say so rather than boot a server
+    /// that 502s on half its routes.
+    pub fn load_all(
+        plugins_dir: &Path,
+        data_dir: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(plugins_dir)?
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir() && path.join("plugin.toml").is_file())
+            .collect();
+        // Sorted so the load order (and therefore which plugin wins a name
+        // collision) does not depend on the filesystem.
+        dirs.sort();
+        if dirs.is_empty() {
+            return Err(format!(
+                "no plugin bundle (plugin.toml) found under {}",
+                plugins_dir.display()
+            )
+            .into());
+        }
+
+        let mut bridges = Vec::with_capacity(dirs.len());
+        let mut index = HashMap::new();
+        let mut tools: Vec<Value> = Vec::new();
+        for dir in dirs {
+            let bridge = WasmBridge::load(&dir, data_dir)
+                .map_err(|error| format!("loading plugin from {}: {error}", dir.display()))?;
+            let position = bridges.len();
+            for tool in bridge.tools() {
+                let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                index.entry(name.to_string()).or_insert(position);
+                if !tools
+                    .iter()
+                    .any(|seen| seen.get("name").and_then(Value::as_str) == Some(name))
+                {
+                    tools.push(tool);
+                }
+            }
+            bridges.push(bridge);
+        }
+        Ok(Self {
+            bridges,
+            index,
+            tools,
+        })
+    }
+}
+
+impl ToolBackend for PluginRouter {
+    fn call(&self, tool: &str, input: &[u8]) -> Result<Vec<u8>, String> {
+        match self.index.get(tool) {
+            Some(&position) => self.bridges[position].call(tool, input),
+            None => Err(format!(
+                "no loaded plugin provides the tool `{tool}` ({} plugin(s) loaded)",
+                self.bridges.len()
+            )),
+        }
+    }
+
+    fn tools(&self) -> Vec<Value> {
+        self.tools.clone()
+    }
+
+    fn is_write(&self, tool: &str) -> bool {
+        self.index
+            .get(tool)
+            .is_some_and(|&position| self.bridges[position].is_write(tool))
+    }
+
+    fn routes(&self) -> Vec<plugin_sdk::Route> {
+        self.bridges
+            .iter()
+            .flat_map(|bridge| bridge.routes())
+            .collect()
+    }
+}
+
 /// Route one request: `(method, path, body)` → `(status, json body)`.
 ///
 /// Pure and backend-injected so it is testable without a socket or a plugin.
@@ -348,6 +452,11 @@ pub fn route(
     // Strip query string for built-in route matching.
     let path = path.split('?').next().unwrap_or("/");
     match (method, path) {
+        // Liveness, answered without touching a plugin: the shell's startup
+        // probe must not wait on an upstream health check (zenproxy's
+        // `proxy.health` does a real round-trip, which can outlive the
+        // probe's read timeout and fail startup on a slow network).
+        ("GET", "/live") => (200, json!({ "status": "ok" })),
         ("GET", "/health") => health_route(backend),
         ("GET", "/tools") => {
             let tools: Vec<Value> = backend
@@ -806,9 +915,10 @@ fn serve_connection(
         reader.read_exact(&mut body)?;
     }
 
-    // Auth: every route except /health needs the bearer token.
+    // Auth: every route except /health and /live needs the bearer token.
     if let Some(token) = token
         && path != "/health"
+        && path != "/live"
     {
         let ok = headers.iter().any(|(name, value)| {
             name.eq_ignore_ascii_case("authorization") && authorized(value, token)
@@ -936,6 +1046,26 @@ mod tests {
         }
         let approvals = Approvals::new();
         let (status, value) = route(&StoreOnlyBackend, &approvals, "GET", "/health", b"");
+        assert_eq!(status, 200);
+        assert_eq!(value["status"], "ok");
+    }
+
+    #[test]
+    fn live_never_calls_a_plugin() {
+        // The startup probe has a short read timeout: /live must answer from
+        // the host alone, even when the backend's health tool would block on
+        // a real upstream round-trip.
+        struct SlowHealthBackend;
+        impl ToolBackend for SlowHealthBackend {
+            fn call(&self, tool: &str, _input: &[u8]) -> Result<Vec<u8>, String> {
+                Err(format!("{tool} would block on the network"))
+            }
+            fn tools(&self) -> Vec<Value> {
+                Vec::new()
+            }
+        }
+        let approvals = Approvals::new();
+        let (status, value) = route(&SlowHealthBackend, &approvals, "GET", "/live", b"");
         assert_eq!(status, 200);
         assert_eq!(value["status"], "ok");
     }

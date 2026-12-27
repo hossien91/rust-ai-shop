@@ -308,19 +308,29 @@ jobs:
         # host-android links host::serve, so this compiles the HTTP bridge,
         # the WASM runtime and the plugin host into one JNI library.
         run: cargo build -p host-android --release --target aarch64-linux-android
-      - name: Build the store-woo plugin for the device
-        run: (cd plugins/store-woo && cargo build -p store-woo --release --target wasm32-wasip1)
-      - name: Stage jniLibs and the plugin bundle
+      - name: Build the plugin bundles for the device
+        # store-woo serves the shop tools; zenproxy serves model.chat and
+        # proxy.models. The bridge loads every bundle it finds, so the chat
+        # route 502s for a tool nobody implements unless both ship.
+        run: |
+          set -euo pipefail
+          (cd plugins/store-woo && cargo build -p store-woo --release --target wasm32-wasip1)
+          (cd plugins/zenproxy && cargo build -p zenproxy --release --target wasm32-wasip1)
+      - name: Stage jniLibs and the plugin bundles
         run: |
           set -euo pipefail
           jni=apps/android-kotlin/app/src/main/jniLibs/arm64-v8a
           mkdir -p "$jni"
           cp target/aarch64-linux-android/release/libhost_android.so "$jni/"
-          bundle=apps/android-kotlin/app/src/main/assets/plugins/store-woo
-          mkdir -p "$bundle"
-          cp plugins/store-woo/plugin.toml "$bundle/plugin.toml"
-          cp plugins/store-woo/target/wasm32-wasip1/release/store_woo.wasm "$bundle/plugin.wasm"
-          ls -la "$jni" "$bundle"
+          for p in store-woo zenproxy; do
+            bundle="apps/android-kotlin/app/src/main/assets/plugins/$p"
+            mkdir -p "$bundle"
+            cp "plugins/$p/plugin.toml" "$bundle/plugin.toml"
+            crate=$(echo "$p" | tr '-' '_')
+            cp "plugins/$p/target/wasm32-wasip1/release/$crate.wasm" "$bundle/plugin.wasm"
+            echo "staged $p -> $bundle/plugin.wasm"
+          done
+          find apps/android-kotlin/app/src/main/jniLibs apps/android-kotlin/app/src/main/assets -type f | sort
       - name: Build the APK
         working-directory: apps/android-kotlin
         run: ./gradlew :app:assembleDebug --stacktrace

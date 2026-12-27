@@ -154,15 +154,21 @@ pub extern "system" fn JNI_OnLoad(
 }
 
 /// Entry point the Kotlin shell calls (`NativeBackend.startServer`): load
-/// `plugin_id` out of `plugins_dir` and run [`host::serve::Server`] on
-/// `127.0.0.1:port` in a background thread, so `ApiClient` reaches `/health`,
-/// `/tools`, `/call`, `/v1/chat/completions` and the plugin's own routes with
-/// no external backend binary on the device.
+/// **every** plugin bundle under `plugins_dir` and run [`host::serve::Server`]
+/// on `127.0.0.1:port` in a background thread, so `ApiClient` reaches
+/// `/health`, `/tools`, `/call`, `/v1/chat/completions` and the plugins' own
+/// routes with no external backend binary on the device.
+///
+/// Loading all bundles (rather than one named plugin) is what makes chat work
+/// on the device: the store plugin provides `store.*` while the model provider
+/// provides `model.chat` / `proxy.models`, and [`host::serve::PluginRouter`]
+/// sends each tool to the plugin that lists it. Shipping only one of them
+/// leaves `/v1/chat/completions` answering `502` for a tool nobody implements.
 ///
 /// Returns `null` once the accept loop is spawned. On failure it returns a
 /// diagnostic string instead of staying silent — which step failed, with the
 /// underlying error — so the shell can show it rather than the client timing
-/// out later with a bare `ConnectException`. The plugin is loaded on the
+/// out later with a bare `ConnectException`. The plugins are loaded on the
 /// calling thread: a broken bundle fails this call instead of dying inside
 /// the accept loop where the shell cannot see it.
 #[cfg(target_os = "android")]
@@ -173,7 +179,6 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     _instance: jni::sys::jobject,
     j_plugins_dir: jni::sys::jstring,
     j_data_dir: jni::sys::jstring,
-    j_plugin_id: jni::sys::jstring,
     port: jni::sys::jint,
     j_token: jni::sys::jstring,
 ) -> jni::sys::jstring {
@@ -184,18 +189,17 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     // SAFETY: `raw_env` is the live JNIEnv of this native call.
     let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
     let outcome = unowned.with_env(
-        |env| -> jni::errors::Result<(String, String, String, Option<String>)> {
+        |env| -> jni::errors::Result<(String, String, Option<String>)> {
             Ok((
                 jstring_to_owned(env, j_plugins_dir)?,
                 jstring_to_owned(env, j_data_dir)?,
-                jstring_to_owned(env, j_plugin_id)?,
                 // A null token is legitimate: the bridge then runs without auth.
                 jstring_to_owned(env, j_token).ok(),
             ))
         },
     );
 
-    let (plugins_dir, data_dir, plugin_id, token) = match outcome.into_outcome() {
+    let (plugins_dir, data_dir, token) = match outcome.into_outcome() {
         jni::Outcome::Ok(tuple) => tuple,
         jni::Outcome::Err(err) => {
             return error_to_jstring(
@@ -208,21 +212,18 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
         }
     };
 
-    let plugin_dir = std::path::Path::new(&plugins_dir).join(&plugin_id);
+    let plugins_path = std::path::Path::new(&plugins_dir);
     let data_path = std::path::Path::new(&data_dir);
-    let bridge = match host::serve::WasmBridge::load(&plugin_dir, data_path) {
-        Ok(bridge) => bridge,
+    let router = match host::serve::PluginRouter::load_all(plugins_path, data_path) {
+        Ok(router) => router,
         Err(err) => {
             return error_to_jstring(
                 raw_env,
-                &format!(
-                    "loading plugin {plugin_id} from {}: {err}",
-                    plugin_dir.display()
-                ),
+                &format!("loading plugins from {}: {err}", plugins_path.display()),
             );
         }
     };
-    let backend: std::sync::Arc<dyn host::serve::ToolBackend> = std::sync::Arc::new(bridge);
+    let backend: std::sync::Arc<dyn host::serve::ToolBackend> = std::sync::Arc::new(router);
     let server = host::serve::Server::new(backend, token);
     let addr = format!("127.0.0.1:{}", port.clamp(1, 65_535));
     std::thread::spawn(move || {

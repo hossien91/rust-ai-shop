@@ -39,7 +39,8 @@ import java.util.concurrent.TimeUnit
  *
  * Routes actually served by the bridge (plus plugin routes from
  * `plugins/store-woo/plugin.toml`):
- * - GET  /health                 (no auth)
+ * - GET  /live                  (no auth; process liveness, no plugin call)
+ * - GET  /health                (no auth; plugin upstream health)
  * - GET  /tools                  (Bearer)
  * - POST /call                   (Bearer; write tools need the two-step
  *                                 approval gate: mint -> confirm, 10 min TTL)
@@ -851,7 +852,14 @@ fun httpError(code: Int, serverError: String?): ApiError = when (code) {
     401 -> ApiError.Unauthorized()
     403 -> ApiError.Forbidden(serverError)
     404 -> ApiError.NotFound()
-    502 -> ApiError.BadGateway()
+    // 502 carries the tool's own message ("no loaded plugin provides the
+    // tool `model.chat`", an upstream failure, ...). Dropping it left the UI
+    // showing a bare (۵۰۲) for every distinct server-side cause.
+    502 -> ApiError.BadGateway(
+        serverError?.takeIf { it.isNotBlank() }?.let { detail ->
+            "${ApiError.BadGateway().messageFa} ${detail.take(160)}"
+        } ?: ApiError.BadGateway().messageFa,
+    )
     503 -> ApiError.Unavailable()
     else -> ApiError.Server(
         code = code,
