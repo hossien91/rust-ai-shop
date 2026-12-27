@@ -427,7 +427,9 @@ private fun LogsDialog(client: ApiClient, onDismiss: () -> Unit) {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        if (entries.isNullOrEmpty()) "—" else "${entries.size} رخداد",
+                        // orEmpty(): `entries` is a delegated property, so the
+                        // compiler cannot smart-cast it after isNullOrEmpty.
+                        if (entries.isNullOrEmpty()) "—" else "${entries.orEmpty().size} رخداد",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.weight(1f),
