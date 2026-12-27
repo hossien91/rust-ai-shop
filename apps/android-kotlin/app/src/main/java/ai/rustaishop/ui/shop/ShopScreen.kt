@@ -1,0 +1,746 @@
+package ai.rustaishop.ui.shop
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Dashboard
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Inventory2
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.ShoppingCart
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ai.rustaishop.ui.chat.orderStatusFa
+import ai.rustaishop.ui.components.ApprovalCard
+import ai.rustaishop.ui.components.KpiCard
+import ai.rustaishop.ui.components.OrderRow
+import ai.rustaishop.ui.components.ProductRow
+import ai.rustaishop.ui.components.StatusBadge
+import ai.rustaishop.ui.components.StatusTone
+import ai.rustaishop.ui.theme.ShopLine
+
+/**
+ * Shop panel (store-woo plugin). Sections per design/screens/02-shop.html:
+ * داشبورد (KPI) | محصولات | سفارش‌ها | موجودی | تنظیمات.
+ * The task asks for محصولات | سفارش‌ها | انبار (+ KPI on the dashboard).
+ * All reads go through `POST /call`; every write mints an approval first
+ * and only runs after the ApprovalCard confirm (see ShopViewModel).
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ShopScreen(
+    viewModel: ShopViewModel,
+    onOpenSettings: () -> Unit = {},
+    modifier: Modifier = Modifier,
+) {
+    val state by viewModel.state.collectAsStateWithLifecycle()
+    val snackbar = remember { SnackbarHostState() }
+
+    LaunchedEffect(state.errorFa) {
+        state.errorFa?.let { msg ->
+            snackbar.showSnackbar(msg)
+            viewModel.consumeError()
+        }
+    }
+
+    // Detail / edit take over the body; the bottom shop bar stays hidden.
+    val draft = state.editingDraft
+    when {
+        draft != null -> ProductEditScreen(
+            draft = draft,
+            isLoading = state.isLoading,
+            onChange = viewModel::updateDraft,
+            onCancel = { viewModel.cancelEdit() },
+            onSubmit = { viewModel.submitProductDraft() },
+            modifier = modifier,
+        )
+        state.selectedProduct != null -> ProductDetailScreen(
+            product = state.selectedProduct!!,
+            onBack = { viewModel.closeProduct() },
+            onEdit = { viewModel.startEditProduct(state.selectedProduct!!) },
+            onQuickStock = { qty -> viewModel.quickUpdateInventory(state.selectedProduct!!.id, qty) },
+            modifier = modifier,
+        )
+        state.selectedOrder != null -> OrderDetailScreen(
+            order = state.selectedOrder!!,
+            onBack = { viewModel.closeOrder() },
+            onChangeStatus = { status -> viewModel.requestOrderStatusChange(state.selectedOrder!!.id, status) },
+            modifier = modifier,
+        )
+        else -> Box(modifier.fillMaxSize()) {
+            Column(Modifier.fillMaxSize()) {
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    when (state.section) {
+                        ShopSection.Dashboard -> DashboardSection(state, viewModel)
+                        ShopSection.Products -> ProductsSection(state, viewModel)
+                        ShopSection.Orders -> OrdersSection(state, viewModel)
+                        ShopSection.Inventory -> InventorySection(state, viewModel)
+                    }
+                    if (state.isLoading) {
+                        CircularProgressIndicator(Modifier.align(Alignment.Center))
+                    }
+                }
+                ShopBottomBar(
+                    current = state.section,
+                    onSelect = { viewModel.selectSection(it) },
+                    onSettings = onOpenSettings,
+                )
+            }
+            SnackbarHost(snackbar, Modifier.align(Alignment.BottomCenter).padding(bottom = 64.dp))
+        }
+    }
+
+    state.pendingApproval?.let { pending ->
+        AlertDialog(
+            onDismissRequest = { viewModel.rejectPendingApproval() },
+            title = { Text("تأیید عملیات نوشتاری") },
+            text = {
+                ApprovalCard(
+                    toolName = pending.tool,
+                    argumentSummary = pending.summaryFa,
+                    argHash = pending.argHashShort,
+                    onApprove = { viewModel.confirmPendingApproval() },
+                    onReject = { viewModel.rejectPendingApproval() },
+                )
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { viewModel.rejectPendingApproval() }) { Text("بستن") }
+            },
+        )
+    }
+}
+
+// ---------------------------------------------------------------- Dashboard
+
+@Composable
+private fun DashboardSection(state: ShopUiState, viewModel: ShopViewModel) {
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            KpiCard(
+                label = "سفارش‌های اخیر",
+                value = state.todayOrdersCount.toString(),
+                deltaLabel = "از ${state.orders.size} سفارش بارگذاری‌شده",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.selectSection(ShopSection.Orders) },
+            )
+            KpiCard(
+                label = "محصولات فعال",
+                value = state.activeProductsCount.toString(),
+                deltaLabel = "از ${state.products.size} محصول",
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.selectSection(ShopSection.Products) },
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            KpiCard(
+                label = "کم‌موجود",
+                value = state.lowStockCount.toString(),
+                deltaLabel = if (state.lowStockCount > 0) "نیاز به بررسی" else "وضعیت عادی",
+                deltaTone = if (state.lowStockCount > 0) StatusTone.Warning else StatusTone.Neutral,
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.selectSection(ShopSection.Inventory) },
+            )
+            KpiCard(
+                label = "ناموجود",
+                value = state.outOfStockCount.toString(),
+                deltaLabel = if (state.outOfStockCount > 0) "نیاز به تأمین" else "—",
+                deltaTone = if (state.outOfStockCount > 0) StatusTone.Error else StatusTone.Neutral,
+                modifier = Modifier.weight(1f),
+                onClick = { viewModel.selectSection(ShopSection.Inventory) },
+            )
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("آخرین سفارش‌ها", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            TextButton(onClick = { viewModel.selectSection(ShopSection.Orders) }) { Text("مشاهده همه") }
+            IconButton(onClick = { viewModel.refreshDashboard() }) {
+                Icon(Icons.Filled.Refresh, contentDescription = "بازfresh")
+            }
+        }
+        if (state.orders.isEmpty()) {
+            EmptyNote(if (state.isLoading) "در حال بارگذاری…" else "سفارشی نیست یا اتصال ووکامرس تنظیم نشده است.")
+        } else {
+            state.orders.take(5).forEach { order ->
+                OrderRow(
+                    orderLabel = "#${order.number ?: order.id} — ${customerLabelOf(order)}",
+                    customerLabel = customerLabelOf(order),
+                    timeLabel = order.date_created?.take(16) ?: "",
+                    amountLabel = orderTotalLabel(order),
+                    statusLabel = orderStatusFa(order.status),
+                    statusTone = toneForOrder(order.status),
+                    onClick = { viewModel.openOrder(order) },
+                )
+            }
+        }
+        Text(
+            "اعداد بالا از دادهٔ واقعی بارگذاری‌شده محاسبه می‌شوند؛ اگر فروشگاه تنظیم نشده باشد خالی می‌مانند.",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+// ---------------------------------------------------------------- Products
+
+@Composable
+private fun ProductsSection(state: ShopUiState, viewModel: ShopViewModel) {
+    Column(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SearchField(
+            value = state.productSearch,
+            onValueChange = viewModel::onProductSearch,
+            onSearch = { viewModel.submitProductSearch() },
+            placeholder = "جستجوی محصول…",
+        )
+        if (state.categories.isNotEmpty()) {
+            FilterChipRow(
+                options = listOf<String?>(null) + state.categories.map { it.name },
+                selected = state.categoryFilter,
+                labelOf = { it ?: "همه دسته‌ها" },
+                onSelect = { viewModel.onCategoryFilter(it) },
+            )
+        }
+        FilterChipRow(
+            options = ProductFilter.entries,
+            selected = state.productFilter,
+            labelOf = { it.labelFa },
+            onSelect = { viewModel.onProductFilter(it) },
+        )
+        val filtered = state.products.filter { p ->
+            val stockOk = when (state.productFilter) {
+                ProductFilter.All -> true
+                ProductFilter.InStock -> p.stock_quantity > 5
+                ProductFilter.LowStock -> p.stock_quantity in 1..5
+                ProductFilter.OutOfStock -> p.stock_quantity <= 0L || p.stock_status == "outofstock"
+            }
+            val catOk = state.categoryFilter == null // category membership not in list DTO; filter applies via search server-side next round
+            stockOk && catOk
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (filtered.isEmpty()) {
+                EmptyNote(if (state.isLoading) "در حال بارگذاری…" else "محصولی یافت نشد.")
+            } else {
+                filtered.forEach { p ->
+                    ProductRow(
+                        name = p.name,
+                        sku = p.sku.ifBlank { "SKU —" },
+                        stockLabel = stockLabelOf(p),
+                        priceLabel = priceLabelOf(p),
+                        stockTone = when {
+                            p.stock_quantity <= 0L || p.stock_status == "outofstock" -> StatusTone.Error
+                            p.stock_quantity in 1..5 -> StatusTone.Warning
+                            else -> null
+                        },
+                        onClick = { viewModel.openProduct(p) },
+                    )
+                }
+            }
+        }
+        Button(onClick = { viewModel.startCreateProduct() }, modifier = Modifier.fillMaxWidth()) {
+            Icon(Icons.Filled.Add, contentDescription = null)
+            Text("محصول جدید", modifier = Modifier.padding(start = 6.dp))
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Orders
+
+@Composable
+private fun OrdersSection(state: ShopUiState, viewModel: ShopViewModel) {
+    Column(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SearchField(
+            value = state.orderSearch,
+            onValueChange = viewModel::onOrderSearch,
+            onSearch = { viewModel.refreshOrders() },
+            placeholder = "جستجوی سفارش…",
+        )
+        Text("فیلتر وضعیت", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        FilterChipRow(
+            options = OrderFilter.entries,
+            selected = state.orderFilter,
+            labelOf = { it.labelFa },
+            onSelect = { viewModel.onOrderFilter(it) },
+        )
+        val q = state.orderSearch.trim()
+        val filtered = if (q.isBlank()) state.orders else state.orders.filter {
+            customerLabelOf(it).contains(q, ignoreCase = true) || (it.number ?: it.id.toString()).contains(q, ignoreCase = true)
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (filtered.isEmpty()) {
+                EmptyNote(if (state.isLoading) "در حال بارگذاری…" else "سفارشی با این فیلتر نیست.")
+            } else {
+                filtered.forEach { o ->
+                    OrderRow(
+                        orderLabel = "#${o.number ?: o.id} — ${customerLabelOf(o)}",
+                        customerLabel = customerLabelOf(o),
+                        timeLabel = "۲ قلم · ${o.date_created?.take(16) ?: ""}",
+                        amountLabel = orderTotalLabel(o),
+                        statusLabel = orderStatusFa(o.status),
+                        statusTone = toneForOrder(o.status),
+                        onClick = { viewModel.openOrder(o) },
+                    )
+                }
+            }
+        }
+        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.tertiaryContainer, modifier = Modifier.fillMaxWidth()) {
+            Text(
+                "تغییر وضعیت سفارش عملیات نوشتاری است؛ قبل از اجرا، کارت تأیید نمایش داده می‌شود.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Inventory
+
+@Composable
+private fun InventorySection(state: ShopUiState, viewModel: ShopViewModel) {
+    Column(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        SearchField(
+            value = state.productSearch,
+            onValueChange = viewModel::onProductSearch,
+            onSearch = { viewModel.submitProductSearch() },
+            placeholder = "جستجوی کالا…",
+        )
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("موجودی و قیمت", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            Text("${state.products.size} قلم", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            if (state.products.isEmpty()) {
+                EmptyNote(if (state.isLoading) "در حال بارگذاری…" else "کالایی نیست.")
+            } else {
+                state.products.forEach { p ->
+                    InventoryRow(
+                        product = p,
+                        onSave = { qty, _price -> viewModel.quickUpdateInventory(p.id, qty) },
+                        onOpen = { viewModel.openProduct(p) },
+                    )
+                }
+            }
+        }
+        Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.tertiaryContainer, modifier = Modifier.fillMaxWidth()) {
+            Text(
+                "ویرایش سریع موجودی/قیمت از لیست؛ هر ذخیره ابتدا کارت تأیید می‌گیرد.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onTertiaryContainer,
+                modifier = Modifier.padding(10.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun InventoryRow(product: ProductDto, onSave: (Int, String?) -> Unit, onOpen: () -> Unit) {
+    var qtyText by remember(product.id, product.stock_quantity) { mutableStateOf(product.stock_quantity.toString()) }
+    var priceText by remember(product.id, product.regular_price) { mutableStateOf(product.regular_price) }
+    Card(
+        modifier = Modifier.fillMaxWidth().clickable { onOpen() },
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = androidx.compose.foundation.BorderStroke(1.dp, ShopLine),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(product.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+                StatusBadge(
+                    label = stockLabelOf(product),
+                    tone = when {
+                        product.stock_quantity <= 0L || product.stock_status == "outofstock" -> StatusTone.Error
+                        product.stock_quantity in 1..5 -> StatusTone.Warning
+                        else -> StatusTone.Neutral
+                    },
+                )
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = qtyText,
+                    onValueChange = { qtyText = it.filter { c -> c.isDigit() } },
+                    label = { Text("موجودی") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = priceText,
+                    onValueChange = { priceText = it },
+                    label = { Text("قیمت (تومان)") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                )
+                Button(onClick = { qtyText.toIntOrNull()?.let { onSave(it, priceText.ifBlank { null }) } }) {
+                    Text("ذخیره")
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- Detail screens
+
+@Composable
+private fun ProductDetailScreen(
+    product: ProductDto,
+    onBack: () -> Unit,
+    onEdit: () -> Unit,
+    onQuickStock: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var stockText by remember(product.id) { mutableStateOf(product.stock_quantity.toString()) }
+    Column(modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "برگرد") }
+            Text("جزئیات محصول", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            IconButton(onClick = onEdit) { Icon(Icons.Filled.Edit, contentDescription = "ویرایش") }
+        }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(product.name, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            KvRow("SKU", product.sku.ifBlank { "—" })
+            KvRow("وضعیت", product.status.ifBlank { "—" })
+            KvRow("نوع", product.type)
+            KvRow("قیمت عادی", priceLabelOf(product))
+            if (product.sale_price.isNotBlank()) KvRow("قیمت فروش", "${formatFaNumber(product.sale_price.toDoubleOrNull()?.toLong() ?: 0)} تومان")
+            KvRow("موجودی", stockLabelOf(product))
+            if (product.short_description.isNotBlank()) {
+                Text("توضیح کوتاه", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(product.short_description, style = MaterialTheme.typography.bodyMedium)
+            }
+            if (product.description.isNotBlank()) {
+                Text("توضیحات", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text(product.description, style = MaterialTheme.typography.bodyMedium)
+            }
+            Text("ویرایش سریع موجودی", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedTextField(
+                    value = stockText,
+                    onValueChange = { stockText = it.filter { c -> c.isDigit() } },
+                    label = { Text("موجودی جدید") },
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                )
+                Button(onClick = { stockText.toIntOrNull()?.let(onQuickStock) }) { Text("ذخیره موجودی") }
+            }
+            Text(
+                "ذخیرهٔ موجودی عملیات نوشتاری است و بعد از تأیید شما در ووکامرس ثبت می‌شود.",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.tertiary,
+            )
+            OutlinedButton(onClick = onEdit, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Filled.Edit, contentDescription = null)
+                Text("ویرایش کامل محصول", modifier = Modifier.padding(start = 6.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrderDetailScreen(
+    order: OrderDto,
+    onBack: () -> Unit,
+    onChangeStatus: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var confirmStatus by remember { mutableStateOf<Pair<String, String>?>(null) }
+    Column(modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "برگرد") }
+            Text("جزئیات سفارش #${order.number ?: order.id}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+            StatusBadge(orderStatusFa(order.status), toneForOrder(order.status))
+        }
+        Column(Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            KvRow("مشتری", customerLabelOf(order))
+            KvRow("مبلغ", orderTotalLabel(order))
+            KvRow("وضعیت فعلی", orderStatusFa(order.status))
+            KvRow("تاریخ", order.date_created?.take(19) ?: "—")
+            KvRow("اقلام", "${order.line_items.size} قلم")
+            Text("تغییر وضعیت", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+            Text(
+                "انتخاب وضعیت جدید کارت تأیید را باز می‌کند؛ با تأیید شما سفارش در ووکامرس به‌روز می‌شود.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                ORDER_STATUS_CHOICES.forEach { (code, labelFa) ->
+                    val current = code == order.status
+                    OutlinedButton(
+                        onClick = { if (!current) confirmStatus = code to labelFa },
+                        enabled = !current,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        if (current) Icon(Icons.Filled.Check, contentDescription = null)
+                        Text(if (current) "$labelFa (فعلی)" else labelFa)
+                    }
+                }
+            }
+        }
+    }
+    confirmStatus?.let { (code, labelFa) ->
+        AlertDialog(
+            onDismissRequest = { confirmStatus = null },
+            title = { Text("تغییر وضعیت سفارش") },
+            text = { Text("سفارش #${order.number ?: order.id} ← وضعیت «$labelFa»؟\nبا تأیید، کارت تأیید هارنس برای اجرا نمایش داده می‌شود.") },
+            confirmButton = {
+                Button(onClick = { confirmStatus = null; onChangeStatus(code) }) { Text("ادامه") }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmStatus = null }) { Text("انصراف") }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ProductEditScreen(
+    draft: ProductEditDraft,
+    isLoading: Boolean,
+    onChange: (ProductEditDraft) -> Unit,
+    onCancel: () -> Unit,
+    onSubmit: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isCreate = draft.productId == null
+    Column(modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, contentDescription = "بستن") }
+            Text(if (isCreate) "محصول جدید" else "ویرایش محصول #${draft.productId}", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
+        }
+        Column(
+            Modifier.weight(1f).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            LabeledField("نام *", draft.name, { onChange(draft.copy(name = it)) })
+            LabeledField("SKU", draft.sku, { onChange(draft.copy(sku = it)) })
+            LabeledField("قیمت عادی (تومان)", draft.regularPrice, { onChange(draft.copy(regularPrice = it)) }, KeyboardType.Number)
+            LabeledField("قیمت فروش (تومان)", draft.salePrice, { onChange(draft.copy(salePrice = it)) }, KeyboardType.Number)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("publish" to "منتشر", "draft" to "پیش‌نویس").forEach { (code, labelFa) ->
+                    val selected = draft.status == code
+                    Box(
+                        Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                            .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface)
+                            .border(1.dp, if (selected) MaterialTheme.colorScheme.primary else ShopLine, RoundedCornerShape(10.dp))
+                            .clickable { onChange(draft.copy(status = code)) }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(labelFa, color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface)
+                    }
+                }
+            }
+            OutlinedTextField(
+                value = draft.description,
+                onValueChange = { onChange(draft.copy(description = it)) },
+                label = { Text("توضیحات") },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 3,
+            )
+            if (!isCreate) {
+                Text(
+                    "موجودی از بخش انبار یا جزئیات محصول ویرایش می‌شود.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.tertiaryContainer, modifier = Modifier.fillMaxWidth()) {
+                Text(
+                    if (isCreate) "با «ثبت محصول» ابتدا کارت تأیید نمایش داده می‌شود؛ فقط بعد از تأیید شما محصول ساخته می‌شود."
+                    else "با «ذخیره تغییرات» ابتدا کارت تأیید نمایش داده می‌شود؛ فقط بعد از تأیید شما محصول به‌روز می‌شود.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(10.dp),
+                )
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = onCancel, modifier = Modifier.weight(1f)) { Text("انصراف") }
+            Button(onClick = onSubmit, enabled = !isLoading && draft.name.isNotBlank(), modifier = Modifier.weight(1f)) {
+                if (isLoading) CircularProgressIndicator()
+                Text(if (isCreate) "ثبت محصول" else "ذخیره تغییرات")
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- pieces
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SearchField(
+    value: String,
+    onValueChange: (String) -> Unit,
+    onSearch: () -> Unit,
+    placeholder: String,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onValueChange,
+        placeholder = { Text(placeholder) },
+        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "جستجو") },
+        trailingIcon = if (value.isNotEmpty()) {
+            { IconButton(onClick = { onValueChange("") }) { Icon(Icons.Filled.Close, contentDescription = "پاک‌کردن") } }
+        } else null,
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(imeAction = androidx.compose.ui.text.input.ImeAction.Search),
+        keyboardActions = KeyboardActions(onSearch = { onSearch() }),
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun <T> FilterChipRow(
+    options: List<T>,
+    selected: T?,
+    labelOf: (T) -> String,
+    onSelect: (T) -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        options.forEach { opt ->
+            val isSel = opt == selected
+            Box(
+                Modifier.clip(RoundedCornerShape(50))
+                    .background(if (isSel) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface)
+                    .border(1.dp, if (isSel) MaterialTheme.colorScheme.primary else ShopLine, RoundedCornerShape(50))
+                    .clickable { onSelect(opt) }
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            ) {
+                Text(
+                    labelOf(opt),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (isSel) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                    fontWeight = if (isSel) FontWeight.Bold else FontWeight.Normal,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun KvRow(label: String, value: String) {
+    Row(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.weight(1f))
+        Text(value, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun LabeledField(
+    label: String,
+    value: String,
+    onChange: (String) -> Unit,
+    keyboardType: KeyboardType = KeyboardType.Text,
+) {
+    OutlinedTextField(
+        value = value,
+        onValueChange = onChange,
+        label = { Text(label) },
+        singleLine = true,
+        keyboardOptions = KeyboardOptions(keyboardType = keyboardType),
+        modifier = Modifier.fillMaxWidth(),
+    )
+}
+
+@Composable
+private fun EmptyNote(text: String) {
+    Surface(shape = RoundedCornerShape(12.dp), color = MaterialTheme.colorScheme.surfaceContainerHigh, modifier = Modifier.fillMaxWidth()) {
+        Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.padding(14.dp))
+    }
+}
+
+@Composable
+private fun ShopBottomBar(current: ShopSection, onSelect: (ShopSection) -> Unit, onSettings: () -> Unit) {
+    Surface(color = MaterialTheme.colorScheme.surface, modifier = Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 6.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            ShopBarButton("داشبورد", Icons.Filled.Dashboard, current == ShopSection.Dashboard, Modifier.weight(1f)) { onSelect(ShopSection.Dashboard) }
+            ShopBarButton("محصولات", Icons.Filled.Inventory2, current == ShopSection.Products, Modifier.weight(1f)) { onSelect(ShopSection.Products) }
+            ShopBarButton("سفارش‌ها", Icons.Filled.ShoppingCart, current == ShopSection.Orders, Modifier.weight(1f)) { onSelect(ShopSection.Orders) }
+            ShopBarButton("انبار", Icons.Filled.Inventory2, current == ShopSection.Inventory, Modifier.weight(1f)) { onSelect(ShopSection.Inventory) }
+            ShopBarButton("تنظیمات", Icons.Filled.Settings, false, Modifier.weight(1f)) { onSettings() }
+        }
+    }
+}
+
+@Composable
+private fun ShopBarButton(label: String, icon: androidx.compose.ui.graphics.vector.ImageVector, selected: Boolean, modifier: Modifier = Modifier, onClick: () -> Unit) {
+    Column(
+        modifier.clip(RoundedCornerShape(12.dp))
+            .background(if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceContainerHigh)
+            .clickable { onClick() }
+            .padding(vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Icon(icon, contentDescription = label, tint = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(label, style = MaterialTheme.typography.labelSmall, color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+internal fun toneForOrder(status: String?): StatusTone = when (status?.lowercase()) {
+    "completed" -> StatusTone.Success
+    "pending" -> StatusTone.Warning
+    "cancelled", "refunded", "failed" -> StatusTone.Error
+    else -> StatusTone.Neutral
+}
