@@ -317,6 +317,26 @@ source = "env""#,
     }
 
     #[test]
+    fn keystore_source_round_trips() {
+        let tmpdir = tempfile::tempdir().unwrap();
+        let path = tmpdir.path().join("config.toml");
+        fs::write(
+            &path,
+            r#"[secrets]
+source = "keystore""#,
+        )
+        .unwrap();
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.secrets.source, SecretsSource::Keystore);
+        assert_eq!(cfg.secrets.source.as_str(), "keystore");
+        assert!(
+            cfg.summary().ends_with("secrets=keystore"),
+            "{}",
+            cfg.summary()
+        );
+    }
+
+    #[test]
     fn summary_and_as_str_describe_the_config() {
         let tmpdir = tempfile::tempdir().unwrap();
         let path = tmpdir.path().join("config.toml");

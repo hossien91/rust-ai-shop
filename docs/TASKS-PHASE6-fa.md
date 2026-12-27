@@ -2,7 +2,8 @@
 
 این سند کار انجام‌شدهٔ فاز ۶ را ثبت می‌کند: کلاینت مدل، پلی که پلاگین‌ها را
 به هم وصل می‌کند، دستور اجرای ابزار، و حلقهٔ ایجنت. بخش `host-android`
-(JNI و Keystore) این فاز هنوز مانده است.
+(JNI و Keystore) در `crates/host-android` ساخته شد؛ فقط اجرای نوبت واقعی
+روی دستگاه/شبیه‌ساز (پذیرش نهایی فاز) مانده است.
 
 ## ۱. تصمیم‌ها
 
@@ -92,8 +93,12 @@
 
 ## ۵. باقی‌ماندهٔ فاز ۶ و بعد
 
-- **`host-android`**: پل JNI، Keystore برای `Secrets`، و اجرای نوبت واقعی
-  روی شبیه‌ساز/دستگاه (پذیرش فاز ۶).
+- **`host-android`**: پل JNI (`crates/host-android`، cdylib با `JNI_OnLoad` و
+  `KeystoreSecrets` روی قرارداد `KeystoreBridge.readSecret`) و
+  `SecretsSource::Keystore` در config ساخته شد؛ سیم‌کشی دسکتاپ fail-closed
+  است و منبع واقعی از پوستهٔ Kotlin می‌آید. مانده: پوستهٔ Kotlin واقعی و
+  اجرای نوبت واقعی روی شبیه‌ساز/دستگاه (پذیرش نهایی فاز ۶) — این بخش نیازمند
+  دستگاه است و در CI با cross-compile تا `aarch64-linux-android` تأیید می‌شود.
 - جریان تأیید (approval) در حلقهٔ ایجنت — registry ابزار فعلاً فیلدی برای
   آن ندارد.
 - ابزارهای فاز ۷ (`tool-fs`/`tool-shell`/`tool-logs`/`tool-system`) که به
