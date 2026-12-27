@@ -4,6 +4,8 @@ import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
@@ -33,6 +35,10 @@ object NativeBackend {
         UUID.randomUUID().toString().replace("-", "")
 
     private var started = false
+
+    // Suspending functions cannot use @Synchronized; a Mutex keeps startup
+    // single-flight without blocking a thread while the caller suspends.
+    private val startMutex = Mutex()
 
     init {
         System.loadLibrary("host_android")
@@ -65,59 +71,59 @@ object NativeBackend {
      * `NetworkOnMainThreadException`, which a `runCatching` would silently
      * swallow into "never healthy" — exactly the failure this avoids.
      */
-    @Synchronized
-    suspend fun start(context: Context, port: Int = 8080, pluginId: String = "store-woo"): StartResult {
-        if (started) return StartResult.Ok(token)
+    suspend fun start(context: Context, port: Int = 8080, pluginId: String = "store-woo"): StartResult =
+        startMutex.withLock {
+            if (started) return@withLock StartResult.Ok(token)
 
-        return withContext(Dispatchers.IO) {
-            val root = File(context.filesDir, "plugins")
-            if (!File(root, "$pluginId/plugin.wasm").exists()) {
-                for (id in context.assets.list("plugins").orEmpty()) {
-                    val dir = File(root, id).apply { mkdirs() }
-                    for (name in arrayOf("plugin.toml", "plugin.wasm")) {
-                        // A missing asset is reported by the bridge load step below.
-                        runCatching {
-                            context.assets.open("plugins/$id/$name").use { input ->
-                                File(dir, name).outputStream().use { output -> input.copyTo(output) }
-                            }
-                        }.onFailure { e -> Log.w(TAG, "could not extract $id/$name: ${e.message}") }
+            withContext(Dispatchers.IO) {
+                val root = File(context.filesDir, "plugins")
+                if (!File(root, "$pluginId/plugin.wasm").exists()) {
+                    for (id in context.assets.list("plugins").orEmpty()) {
+                        val dir = File(root, id).apply { mkdirs() }
+                        for (name in arrayOf("plugin.toml", "plugin.wasm")) {
+                            // A missing asset is reported by the bridge load step below.
+                            runCatching {
+                                context.assets.open("plugins/$id/$name").use { input ->
+                                    File(dir, name).outputStream().use { output -> input.copyTo(output) }
+                                }
+                            }.onFailure { e -> Log.w(TAG, "could not extract $id/$name: ${e.message}") }
+                        }
                     }
                 }
-            }
 
-            val data = File(context.filesDir, "bridge-data").apply { mkdirs() }
-            val diagnostic = runCatching {
-                startServer(root.absolutePath, data.absolutePath, pluginId, port, token)
-            }.getOrElse { e ->
-                Log.e(TAG, "startServer threw", e)
-                "native startServer threw: ${e.message}"
-            }
-            if (diagnostic != null) {
-                Log.e(TAG, "bridge did not start: $diagnostic")
-                return@withContext StartResult.Error(diagnostic)
-            }
-
-            // The loop binds on a background thread; poll /health until it answers
-            // (or give up loudly so the UI says why).
-            val deadline = System.currentTimeMillis() + 10_000
-            var lastError: String? = null
-            while (System.currentTimeMillis() < deadline) {
-                val healthy = runCatching {
-                    (URL("http://127.0.0.1:$port/health").openConnection() as HttpURLConnection)
-                        .run { connectTimeout = 500; readTimeout = 500; responseCode in 200..299 }
-                }.onFailure { e -> lastError = "${e.javaClass.simpleName}: ${e.message}" }
-                 .getOrDefault(false)
-                if (healthy) {
-                    started = true
-                    Log.i(TAG, "bridge healthy on 127.0.0.1:$port")
-                    return@withContext StartResult.Ok(token)
+                val data = File(context.filesDir, "bridge-data").apply { mkdirs() }
+                val diagnostic = runCatching {
+                    startServer(root.absolutePath, data.absolutePath, pluginId, port, token)
+                }.getOrElse { e ->
+                    Log.e(TAG, "startServer threw", e)
+                    "native startServer threw: ${e.message}"
                 }
-                delay(150)
+                if (diagnostic != null) {
+                    Log.e(TAG, "bridge did not start: $diagnostic")
+                    return@withContext StartResult.Error(diagnostic)
+                }
+
+                // The loop binds on a background thread; poll /health until it answers
+                // (or give up loudly so the UI says why).
+                val deadline = System.currentTimeMillis() + 10_000
+                var lastError: String? = null
+                while (System.currentTimeMillis() < deadline) {
+                    val healthy = runCatching {
+                        (URL("http://127.0.0.1:$port/health").openConnection() as HttpURLConnection)
+                            .run { connectTimeout = 500; readTimeout = 500; responseCode in 200..299 }
+                    }.onFailure { e -> lastError = "${e.javaClass.simpleName}: ${e.message}" }
+                     .getOrDefault(false)
+                    if (healthy) {
+                        started = true
+                        Log.i(TAG, "bridge healthy on 127.0.0.1:$port")
+                        return@withContext StartResult.Ok(token)
+                    }
+                    delay(150)
+                }
+                val message = "bridge started but /health on 127.0.0.1:$port never answered within 10s" +
+                    (lastError?.let { " (last error: $it)" } ?: "")
+                Log.e(TAG, message)
+                StartResult.Error(message)
             }
-            val message = "bridge started but /health on 127.0.0.1:$port never answered within 10s" +
-                (lastError?.let { " (last error: $it)" } ?: "")
-            Log.e(TAG, message)
-            StartResult.Error(message)
         }
-    }
 }
