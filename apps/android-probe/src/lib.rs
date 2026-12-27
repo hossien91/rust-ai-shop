@@ -183,7 +183,7 @@ mod android_ui {
     };
     use android_activity::{AndroidApp, MainEvent, PollEvent};
     use jni::{JavaVM, objects::JString, refs::Global};
-    use std::sync::mpsc;
+    use std::sync::{Arc, Mutex};
 
     // --- UI bindings -------------------------------------------------------
 
@@ -250,6 +250,7 @@ mod android_ui {
             // Integer — binding it as `Integer` yields the wrong JNI
             // descriptor and a NoSuchMethodError at runtime.
             fn get_response_code() -> i32,
+            fn get_header_field(name: JString) -> JString,
         }
     }
     jni::bind_java_type! {
@@ -340,7 +341,22 @@ mod android_ui {
             }
             conn.disconnect(env)?;
 
-            let verdict = format!("HTTP {code} (conscrypt) — {}", snippet(&text, 300));
+            // The free tier answers 429 with a `retry-after` header; surface
+            // it so the user knows when the quota window resets.
+            let mut retry_note = String::new();
+            if code == 429 {
+                let header = JString::new(env, "retry-after")?;
+                let value = conn.get_header_field(env, &header)?;
+                if !value.is_null() {
+                    if let Ok(secs) = value.try_to_string(env) {
+                        retry_note = format!(" retry after {}s", secs.trim());
+                    }
+                }
+            }
+            let verdict = format!(
+                "HTTP {code} (conscrypt){retry_note} — {}",
+                snippet(&text, 200)
+            );
             Ok(verdict)
         })
         .unwrap_or_else(|err| format!("request error (conscrypt) — {err:?}"))
@@ -374,23 +390,28 @@ mod android_ui {
         toast(&app, "Probing free-tier gate…");
 
         let jvm = unsafe { JavaVM::from_raw(app.vm_as_ptr() as _) };
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = tx.send(jni_probe(&jvm));
-        });
+        let shared = Arc::new(Mutex::new(String::new()));
+
+        // First probe on a background thread; it stores the verdict.
+        {
+            let s = shared.clone();
+            let j = jvm.clone();
+            std::thread::spawn(move || {
+                let v = jni_probe(&j);
+                *s.lock().unwrap() = v;
+            });
+        }
 
         // Poll events while waiting so the activity stays responsive.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         let verdict = loop {
-            match rx.try_recv() {
-                Ok(v) => break v,
-                Err(mpsc::TryRecvError::Disconnected) => break "probe thread died".to_string(),
-                Err(mpsc::TryRecvError::Empty) => {
-                    app.poll_events(Some(std::time::Duration::from_millis(200)), |_| {});
-                    if std::time::Instant::now() >= deadline {
-                        break "probe timed out after 30s".to_string();
-                    }
-                }
+            let current = shared.lock().unwrap().clone();
+            if !current.is_empty() {
+                break current;
+            }
+            app.poll_events(Some(std::time::Duration::from_millis(200)), |_| {});
+            if std::time::Instant::now() >= deadline {
+                break "probe timed out after 30s".to_string();
             }
         };
 
@@ -398,14 +419,27 @@ mod android_ui {
         println!("android-probe RESULT: {verdict}");
         toast(&app, &verdict);
 
-        // Keep the activity alive until the user closes it. Re-show the
-        // verdict whenever the app resumes, so a missed Toast can be seen
-        // again just by switching away and back.
+        // Keep the activity alive. On every resume, re-show the verdict; if
+        // it was a 429, kick off a fresh probe — the free quota may have
+        // reset by the time the user comes back.
         loop {
-            let shown = verdict.clone();
             app.poll_events(Some(std::time::Duration::from_millis(500)), |event| {
                 if let PollEvent::Main(MainEvent::Resume { .. }) = event {
-                    toast(&app, &shown);
+                    let current = shared.lock().map(|g| g.clone()).unwrap_or_default();
+                    if current.is_empty() {
+                        return;
+                    }
+                    toast(&app, &current);
+                    if current.contains("429") {
+                        *shared.lock().unwrap() = "Re-probing free-tier gate…".to_string();
+                        toast(&app, "Re-probing free-tier gate…");
+                        let j2 = jvm.clone();
+                        let s2 = shared.clone();
+                        std::thread::spawn(move || {
+                            let v = jni_probe(&j2);
+                            *s2.lock().unwrap() = v;
+                        });
+                    }
                 }
             });
         }
