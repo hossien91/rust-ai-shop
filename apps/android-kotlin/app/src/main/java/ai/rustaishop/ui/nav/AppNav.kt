@@ -72,6 +72,7 @@ import ai.rustaishop.ui.settings.PluginsScreen
 import ai.rustaishop.ui.settings.ProviderSettingsScreen
 import ai.rustaishop.ui.settings.ProvidersScreen
 import ai.rustaishop.ui.settings.SettingsHomeScreen
+import ai.rustaishop.ui.settings.StoreSettingsScreen
 import ai.rustaishop.ui.shop.ShopScreen
 import ai.rustaishop.ui.shop.ShopViewModel
 import ai.rustaishop.ui.theme.ShopCyan
@@ -257,10 +258,17 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                 SettingsPage.Full -> SettingsHomeScreen(
                                     client = client,
                                     onBack = { settingsPage = null },
+                                    onOpenStoreSettings = {
+                                        settingsPage = SettingsPage.StoreSettings
+                                    },
                                     onOpenProviderSettings = {
                                         settingsPage = SettingsPage.ProviderSettings
                                     },
                                     onOpenAppearance = { settingsPage = SettingsPage.Appearance },
+                                )
+                                SettingsPage.StoreSettings -> StoreSettingsScreen(
+                                    client = client,
+                                    onBack = { settingsPage = SettingsPage.Full },
                                 )
                                 SettingsPage.ProviderSettings -> ProviderSettingsScreen(
                                     client = client,
@@ -309,6 +317,7 @@ private enum class SettingsPage {
     Providers,
     Plugins,
     Full,
+    StoreSettings,
     ProviderSettings,
     Appearance,
 }

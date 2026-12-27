@@ -53,6 +53,7 @@ import ai.rustaishop.ui.theme.ShopPrimaryDark
 fun SettingsHomeScreen(
     client: ApiClient,
     onBack: () -> Unit,
+    onOpenStoreSettings: () -> Unit,
     onOpenProviderSettings: () -> Unit,
     onOpenAppearance: () -> Unit,
     modifier: Modifier = Modifier,
@@ -101,9 +102,7 @@ fun SettingsHomeScreen(
     }
 
     val rows = listOf(
-        SettingRowUi("🛒", "فروشگاه", "آدرس ووکامرس · پروفایل چندفروشگاهی") {
-            noteFa = "صفحهٔ «فروشگاه» هنوز ساخته نشده؛ به‌زودی از همین‌جا."
-        },
+        SettingRowUi("🛒", "فروشگاه", "آدرس ووکامرس · کلیدها فقط در Keystore", onClick = onOpenStoreSettings),
         SettingRowUi("🤖", "Provider مدل", providerSummary, onClick = onOpenProviderSettings),
         SettingRowUi("🧠", "رفتار ایجنت", "دسترسی، سیاست تأیید و حافظهٔ نشست") {
             noteFa = "صفحهٔ «رفتار ایجنت» هنوز ساخته نشده؛ به‌زودی از همین‌جا."

@@ -63,6 +63,11 @@ pub const TOOLS: &[Tool] = &[
         r#"{"type":"object","properties":{"base_url":{"type":"string","description":"Shop base URL, e.g. https://shop.example.com"}},"required":["base_url"]}"#,
     ),
     Tool::with_schema(
+        "store.settings",
+        "Read the saved shop configuration for the settings page. Output: {\"configured\": bool, \"base_url\": \"...\", \"api\": \"wc/v3\", \"consumer_key_set\": bool, \"consumer_secret_set\": bool}. The secrets themselves are never returned.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
         "store.tools.list",
         "List the tools this plugin exposes. Output: {\"tools\": [...]} with name, description and input schema.",
         r#"{"type":"object"}"#,
@@ -337,6 +342,7 @@ impl<C: Context> StoreWooPlugin<C> {
     fn dispatch(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         match tool {
             "store.configure" => self.configure(input),
+            "store.settings" => self.settings(input),
             "store.tools.list" => self.tools_list(),
             "store.products.list" => self.products_list(input),
             "store.products.get" => self.products_get(input),
@@ -383,6 +389,36 @@ impl<C: Context> StoreWooPlugin<C> {
             "base_url": config.base_url,
         }))
         .unwrap_or_default())
+    }
+
+    /// The saved shop configuration, for the settings page.
+    ///
+    /// `store.configure` only writes, so without this the page would have
+    /// nothing to show in its own fields. Each secret reports whether it is
+    /// *present* and never its value — the page draws `••••••••` and the
+    /// key stays in the Keystore where the plugin reads it from.
+    pub fn settings(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let base_url = self.base_url().unwrap_or_default();
+        let consumer_key = self.context.secret(CONSUMER_KEY_SECRET).is_ok();
+        let consumer_secret = self.context.secret(CONSUMER_SECRET_SECRET).is_ok();
+        serde_json::to_vec(&json!({
+            "configured": !base_url.is_empty(),
+            "base_url": base_url,
+            "api": "wc/v3",
+            "consumer_key_set": consumer_key,
+            "consumer_secret_set": consumer_secret,
+            // Where the shell must write each value: the key goes straight
+            // to the Keystore and never crosses the local HTTP bridge, so
+            // the UI has to be told the entry name rather than guess it.
+            "secrets": {
+                "consumer_key": CONSUMER_KEY_SECRET,
+                "consumer_secret": CONSUMER_SECRET_SECRET,
+            },
+        }))
+        .map_err(|error| PluginError::Host {
+            operation: "store.settings",
+            message: format!("serialize settings: {error}"),
+        })
     }
 
     /// List this plugin's tools.
@@ -875,5 +911,43 @@ mod tests {
         let mut plugin = StoreWooPlugin::new(TestContext::new());
         let err = plugin.call("store.products.list", b"{}").unwrap_err();
         assert!(matches!(err, PluginError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn settings_reports_configuration_without_leaking_secrets() {
+        let mut plugin = StoreWooPlugin::new(TestContext::new());
+
+        // Nothing configured yet: the settings page shows empty fields.
+        let out = plugin.call("store.settings", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["configured"], json!(false));
+        assert_eq!(value["base_url"], json!(""));
+
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin.call("store.settings", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["configured"], json!(true));
+        assert_eq!(value["base_url"], json!("https://shop.example.com"));
+        assert_eq!(value["api"], json!("wc/v3"));
+        assert_eq!(
+            value["consumer_key_set"],
+            json!(true),
+            "the page has to know a key exists to draw it as set"
+        );
+        assert_eq!(
+            value["secrets"]["consumer_key"],
+            json!("wc_consumer_key"),
+            "the shell writes to the Keystore and must be told the entry name"
+        );
+
+        // Presence only: neither secret may appear anywhere in the payload.
+        let text = String::from_utf8_lossy(&out);
+        assert!(!text.contains("ck_"), "consumer key leaked: {text}");
+        assert!(!text.contains("cs_"), "consumer secret leaked: {text}");
     }
 }
