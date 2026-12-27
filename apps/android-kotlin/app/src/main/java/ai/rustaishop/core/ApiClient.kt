@@ -359,6 +359,33 @@ class ApiClient(
             }
         }
 
+    /**
+     * `GET /plugins` — every plugin the host loaded, the roles it provides
+     * and the tools it answers to.
+     *
+     * "Loaded" is the only status the host can verify over HTTP: the
+     * registry's started/stopped/failed lifecycle lives in `host::ops` and
+     * has no route yet, so this reports what is true rather than a state it
+     * cannot read.
+     */
+    suspend fun plugins(): CallResult<PluginsState> = withContext(Dispatchers.IO) {
+        val request = authedRequest("/plugins").get().build()
+        try {
+            client.newCall(request).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = resp.parseJsonOrNull(text)
+                if (resp.code !in 200..299) {
+                    return@use CallResult.Error(httpError(resp.code, root?.errorText()))
+                }
+                val result = root?.get("result")
+                    ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                CallResult.Ok(json.decodeFromJsonElement(PluginsState.serializer(), result))
+            }
+        } catch (e: IOException) {
+            CallResult.Error(ApiError.Network(e.toUserMessage()))
+        }
+    }
+
     // ------------------------------------------------------------------
     // store-woo tools (via /call; writes go through the approval gate)
     // ------------------------------------------------------------------

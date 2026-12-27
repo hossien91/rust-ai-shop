@@ -435,22 +435,6 @@ private suspend fun readProvider(client: ApiClient, id: String, selected: Boolea
     )
 }
 
-@Composable
-private fun SectionRow(title: String, modifier: Modifier = Modifier, action: (@Composable () -> Unit)? = null) {
-    Row(
-        modifier = modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            title,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.ExtraBold,
-            color = ShopPrimaryDark,
-            modifier = Modifier.weight(1f),
-        )
-        action?.invoke()
-    }
-}
 
 @Composable
 private fun ProviderRow(provider: ProviderUi, onSelect: () -> Unit) {
@@ -493,70 +477,15 @@ private fun ProviderRow(provider: ProviderUi, onSelect: () -> Unit) {
                 modifier = Modifier.padding(top = 2.dp),
             )
         }
-        Badge(text = if (provider.selected) "فعال" else "ذخیره‌شده", active = provider.selected)
-    }
-}
-
-@Composable
-private fun Badge(text: String, active: Boolean) {
-    Surface(
-        shape = RoundedCornerShape(50),
-        color = if (active) ShopSuccessBg else ShopChip,
-    ) {
-        Text(
-            text,
-            fontSize = 9.5.sp,
-            fontWeight = FontWeight.Bold,
-            color = if (active) ShopSuccess else ShopPrimaryDark,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp),
+        PillBadge(
+            text = if (provider.selected) "فعال" else "ذخیره‌شده",
+            tone = if (provider.selected) PillTone.On else PillTone.Off,
         )
     }
 }
 
-/** Amber `.note` callout from the settings mockups. */
-@Composable
-private fun Note(text: String, modifier: Modifier = Modifier) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        color = ShopAmberBg,
-        border = BorderStroke(1.dp, ShopAmberLine),
-    ) {
-        Text(
-            text,
-            fontSize = 10.5.sp,
-            color = ShopAmber,
-            lineHeight = 19.sp,
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-        )
-    }
-}
 
-@Composable
-private fun PrimaryButton(text: String, enabled: Boolean = true, onClick: () -> Unit) {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
-            .background(
-                if (enabled) {
-                    Brush.horizontalGradient(listOf(ShopPrimaryDark, Color(0xFF3B82F6), ShopCyan))
-                } else {
-                    Brush.horizontalGradient(listOf(ShopLine, ShopLine))
-                },
-            )
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(vertical = 11.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.ExtraBold,
-            color = if (enabled) Color.White else ShopMuted,
-        )
-    }
-}
+
 
 /** Frame B+: the add-provider card. */
 @Composable

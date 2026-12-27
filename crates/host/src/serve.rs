@@ -101,6 +101,16 @@ pub trait ToolBackend: Send + Sync {
     fn call_from(&self, _plugin_id: &str, tool: &str, input: &[u8]) -> Result<Vec<u8>, String> {
         self.call(tool, input)
     }
+    /// What the plugins page lists: every loaded plugin, the roles it
+    /// provides and the tools it answers to.
+    ///
+    /// "Loaded" is the only status the host can actually verify over HTTP —
+    /// the registry's started/stopped/failed lifecycle lives in `host::ops`
+    /// and has no route yet. This reports what is true rather than a state
+    /// it cannot read.
+    fn plugins(&self) -> Value {
+        json!({ "plugins": [] })
+    }
 }
 
 /// How long an approval token stays valid.
@@ -676,6 +686,30 @@ impl ToolBackend for PluginRouter {
 
         Ok(self.providers())
     }
+
+    fn plugins(&self) -> Value {
+        let plugins: Vec<Value> = self
+            .bridges
+            .iter()
+            .enumerate()
+            .filter(|(_, bridge)| !bridge.plugin_id().is_empty())
+            .map(|(position, bridge)| {
+                let mut tools: Vec<&str> = self
+                    .index
+                    .iter()
+                    .filter(|(_, positions)| positions.contains(&position))
+                    .map(|(name, _)| name.as_str())
+                    .collect();
+                tools.sort_unstable();
+                json!({
+                    "id": bridge.plugin_id(),
+                    "roles": bridge.roles(),
+                    "tools": tools,
+                })
+            })
+            .collect();
+        json!({ "plugins": plugins })
+    }
 }
 
 /// The saved `role → plugin id` selection, or empty when the file is absent
@@ -766,6 +800,11 @@ pub fn route(
         // before any provider is configured; writing it persists the choice
         // so the next chat turn — and every restart — uses it.
         ("GET", "/providers") => (200, json!({ "result": backend.providers() })),
+        // The plugins page: what is loaded right now. "Loaded" is the only
+        // status the host can verify over HTTP — the registry's
+        // started/stopped/failed lifecycle has no route yet — so the page
+        // reports what is true rather than a state it cannot read.
+        ("GET", "/plugins") => (200, json!({ "result": backend.plugins() })),
         ("PUT", "/providers") => {
             let request: Value = match serde_json::from_slice(body) {
                 Ok(value) => value,
@@ -1919,5 +1958,26 @@ mod tests {
         );
         assert_eq!(status, 200, "call failed: {value}");
         assert_eq!(value["result"]["from"], json!("model-openai"));
+    }
+
+    #[test]
+    fn the_plugins_route_lists_what_is_loaded() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = two_providers(dir.path());
+        let approvals = Approvals::new();
+
+        let (status, value) = route(&router, &approvals, "GET", "/plugins", b"");
+        assert_eq!(status, 200, "get failed: {value}");
+
+        let plugins = value["result"]["plugins"].as_array().unwrap();
+        assert_eq!(plugins.len(), 2, "every loaded plugin appears: {value}");
+        let ids: Vec<&str> = plugins.iter().map(|p| p["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["model-openai", "zenproxy"], "in load order");
+
+        // What the page renders: the roles it can take and the tools it
+        // answers to, so a plugin that loaded but exposes nothing is visible
+        // rather than silently absent.
+        assert_eq!(plugins[0]["roles"], json!(["model"]));
+        assert_eq!(plugins[0]["tools"], json!(["model.chat"]));
     }
 }

@@ -298,3 +298,23 @@ data class ProvidersState(
     val selection: Map<String, String> = emptyMap(),
     val roles: Map<String, List<String>> = emptyMap(),
 )
+
+/**
+ * One loaded plugin, as `GET /plugins` reports it.
+ *
+ * [roles] is what it provides (from `plugin.toml`'s `provides`) and [tools]
+ * is what it actually answers to — so a bundle that loaded but exposes no
+ * tools is visible on the page instead of silently missing.
+ */
+@Serializable
+data class PluginInfoDto(
+    val id: String = "",
+    val roles: List<String> = emptyList(),
+    val tools: List<String> = emptyList(),
+)
+
+/** `GET /plugins`: every plugin the host loaded at startup. */
+@Serializable
+data class PluginsState(
+    val plugins: List<PluginInfoDto> = emptyList(),
+)
