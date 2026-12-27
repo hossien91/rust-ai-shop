@@ -307,10 +307,13 @@ mod android_ui {
     /// the calling thread (attaching it to the JVM first).
     pub fn jni_probe(vm: &JavaVM) -> String {
         let (session, project) = mint_identity(now_ms());
-        let (trace, span, b3_parent) = fresh_trace();
+        let (trace, span, _b3_parent) = fresh_trace();
         let body = build_body();
+        // Header shapes mirror the request the free tier answered 200 for:
+        // W3C traceparent, and a single-trace-id `b3` (what opencode's own
+        // client sends), not the multi-header B3 variant.
         let traceparent = format!("00-{trace}-{span}-01");
-        let b3 = format!("{trace}-{span}-1-{b3_parent}");
+        let b3 = trace.clone();
 
         vm.attach_current_thread(move |env| -> jni::errors::Result<String> {
             let url_spec = JString::new(env, CHAT_COMPLETIONS_URL)?;
@@ -329,7 +332,7 @@ mod android_ui {
             let headers = [
                 ("Authorization", "Bearer public"),
                 ("Content-Type", "application/json"),
-                ("Accept", "application/json, text/event-stream"),
+                ("Accept", "*/*"),
                 ("User-Agent", USER_AGENT),
                 ("traceparent", traceparent.as_str()),
                 ("b3", b3.as_str()),
