@@ -33,11 +33,14 @@ use std::collections::BTreeSet;
 mod abi;
 
 /// Tools this plugin exposes.
-pub const TOOLS: &[Tool] = &[Tool::with_schema(
-    "system.info",
-    "Get system information: OS, architecture, hostname, and path separator.",
-    r#"{"type":"object","properties":{},"required":[]}"#,
-)];
+pub const TOOLS: &[Tool] = &[
+    Tool::with_schema(
+        "system.info",
+        "Get system information: OS, architecture, hostname, and path separator.",
+        r#"{"type":"object","properties":{},"required":[]}"#,
+    ),
+    Tool::new("system.tools.list", "List this plugin's tools."),
+];
 
 /// The system service plugin: dispatches `system.info` through the
 /// host's [`Context::system_info`].
@@ -49,6 +52,7 @@ impl<C: Context> Plugin for ToolSystemPlugin<C> {
     fn call(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         match tool {
             "system.info" => self.info(input),
+            "system.tools.list" => self.tools_list(),
             _ => Err(unsupported(tool)),
         }
     }
@@ -87,6 +91,26 @@ impl<C: Context> ToolSystemPlugin<C> {
             "path_separator": info.path_separator,
         }))
         .unwrap_or_default())
+    }
+
+    /// List this plugin's tools (`system.tools.list`).
+    ///
+    /// The host's bridge discovers a plugin's tools by calling
+    /// `<role>.tools.list` — `system` here — so without this entry the
+    /// plugin loads but contributes no tools and `system.info` is
+    /// unreachable over `POST /call`.
+    fn tools_list(&mut self) -> Result<Vec<u8>, PluginError> {
+        let tools: Vec<serde_json::Value> = TOOLS
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_vec(&serde_json::json!({ "tools": tools })).unwrap_or_default())
     }
 }
 

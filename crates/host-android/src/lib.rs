@@ -214,8 +214,8 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
 
     let plugins_path = std::path::Path::new(&plugins_dir);
     let data_path = std::path::Path::new(&data_dir);
-    let router = match host::serve::PluginRouter::load_all(plugins_path, data_path) {
-        Ok(router) => router,
+    let (router, skipped) = match host::serve::PluginRouter::load_all(plugins_path, data_path) {
+        Ok(loaded) => loaded,
         Err(err) => {
             return error_to_jstring(
                 raw_env,
@@ -223,6 +223,12 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
             );
         }
     };
+    // A skipped bundle costs the app that plugin, not the app. The router
+    // already recorded each one in host.log.jsonl (the لاگ‌ها row reads it);
+    // mirror it to stderr so logcat shows the same reason.
+    for note in &skipped {
+        eprintln!("rust-ai-shop: plugin not loaded: {note}");
+    }
     let backend: std::sync::Arc<dyn host::serve::ToolBackend> = std::sync::Arc::new(router);
     let server = host::serve::Server::new(backend, token);
     let addr = format!("127.0.0.1:{}", port.clamp(1, 65_535));

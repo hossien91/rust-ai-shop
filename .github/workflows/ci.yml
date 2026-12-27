@@ -310,12 +310,13 @@ jobs:
         run: cargo build -p host-android --release --target aarch64-linux-android
       - name: Build the plugin bundles for the device
         # store-woo serves the shop tools; zenproxy serves model.chat and
-        # proxy.models; tool-logs serves logs.read (the لاگ‌ها row). The bridge
-        # loads every bundle it finds, so any tool whose bundle is missing
-        # answers 502 for a tool nobody implements.
+        # proxy.models; tool-logs serves logs.read (the لاگ‌ها row); agent
+        # serves agent.run, which the chat screen already calls for its step
+        # chips; tool-system serves system.info. The bridge loads every bundle
+        # it finds, so any tool whose bundle is missing answers 502.
         run: |
           set -euo pipefail
-          for p in store-woo zenproxy tool-logs; do
+          for p in store-woo zenproxy tool-logs agent tool-system; do
             (cd "plugins/$p" && cargo build -p "$p" --release --target wasm32-wasip1)
           done
       - name: Stage jniLibs and the plugin bundles
@@ -324,7 +325,7 @@ jobs:
           jni=apps/android-kotlin/app/src/main/jniLibs/arm64-v8a
           mkdir -p "$jni"
           cp target/aarch64-linux-android/release/libhost_android.so "$jni/"
-          for p in store-woo zenproxy tool-logs; do
+          for p in store-woo zenproxy tool-logs agent tool-system; do
             bundle="apps/android-kotlin/app/src/main/assets/plugins/$p"
             mkdir -p "$bundle"
             cp "plugins/$p/plugin.toml" "$bundle/plugin.toml"

@@ -66,11 +66,14 @@ pub const DEFAULT_MAX_STEPS: u32 = 8;
 pub const MAX_STEPS: u32 = 32;
 
 /// Tools this plugin exposes to its caller.
-pub const TOOLS: &[Tool] = &[Tool::with_schema(
-    "agent.run",
-    "Run one agent turn: loop against the model, execute its tool calls, and return the final answer with a step log.",
-    r#"{"type":"object","properties":{"task":{"type":"string","description":"What the user wants done."},"session_id":{"type":"string","description":"Persist and resume the conversation under this key."},"max_steps":{"type":"integer","description":"Upper bound on model rounds; default 8, clamped to 1..=32."}},"required":["task"]}"#,
-)];
+pub const TOOLS: &[Tool] = &[
+    Tool::with_schema(
+        "agent.run",
+        "Run one agent turn: loop against the model, execute its tool calls, and return the final answer with a step log.",
+        r#"{"type":"object","properties":{"task":{"type":"string","description":"What the user wants done."},"session_id":{"type":"string","description":"Persist and resume the conversation under this key."},"max_steps":{"type":"integer","description":"Upper bound on model rounds; default 8, clamped to 1..=32."}},"required":["task"]}"#,
+    ),
+    Tool::new("agent.tools.list", "List this plugin's tools."),
+];
 
 /// The `agent.run` input.
 #[derive(Debug, Clone, Deserialize)]
@@ -294,6 +297,26 @@ impl<C> AgentPlugin<C> {
 }
 
 impl<C: Context> AgentPlugin<C> {
+    /// List this plugin's tools (`agent.tools.list`).
+    ///
+    /// The host's bridge discovers a plugin's tools by calling
+    /// `<role>.tools.list` — `agent` here, since the manifest provides no
+    /// role — so without this entry the plugin loads but contributes no
+    /// tools and `agent.run` is unreachable over `POST /call`.
+    fn tools_list(&mut self) -> Result<Vec<u8>, PluginError> {
+        let tools: Vec<serde_json::Value> = TOOLS
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_vec(&serde_json::json!({ "tools": tools })).unwrap_or_default())
+    }
+
     /// Run one agent turn.
     ///
     /// Parses the `{task, session_id?, max_steps?}` input, resumes the
@@ -540,6 +563,7 @@ impl<C: Context> Plugin for AgentPlugin<C> {
                     .log(LogLevel::Info, "agent.run finished a turn")?;
                 Ok(output)
             }
+            "agent.tools.list" => self.tools_list(),
             other => Err(unsupported(other)),
         }
     }
@@ -987,11 +1011,35 @@ mod tests {
     #[test]
     fn the_tool_requires_a_task_and_is_namespaced() {
         let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
-        assert_eq!(names, ["agent.run"]);
+        assert!(
+            names.contains(&"agent.run"),
+            "agent.run must be exposed, got {names:?}"
+        );
+        let run = TOOLS
+            .iter()
+            .find(|tool| tool.name == "agent.run")
+            .expect("agent.run");
         let schema: Value =
-            serde_json::from_str(TOOLS[0].input_schema.expect("a schema")).expect("schema json");
+            serde_json::from_str(run.input_schema.expect("a schema")).expect("schema json");
         assert_eq!(schema["required"], json!(["task"]));
         assert!(schema["properties"]["task"].is_object());
+    }
+
+    #[test]
+    fn tools_list_returns_every_tool() {
+        // The host's bridge builds its routing index from this list: an entry
+        // missing here means the tool cannot be reached over POST /call.
+        let mut plugin = plugin(vec![direct_answer("ok")]);
+        let output = plugin.call("agent.tools.list", b"{}").expect("tools.list");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        let names: Vec<&str> = parsed["tools"]
+            .as_array()
+            .expect("tools")
+            .iter()
+            .map(|tool| tool["name"].as_str().expect("tool name"))
+            .collect();
+        assert!(names.contains(&"agent.run"));
+        assert!(names.contains(&"agent.tools.list"));
     }
 
     #[test]

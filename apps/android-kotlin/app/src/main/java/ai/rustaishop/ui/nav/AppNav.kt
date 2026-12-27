@@ -43,7 +43,9 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -365,6 +367,23 @@ private fun LogsDialog(client: ApiClient, onDismiss: () -> Unit) {
     var entries by remember { mutableStateOf<List<LogEntryDto>?>(null) }
     var errorFa by remember { mutableStateOf<String?>(null) }
     var loading by remember { mutableStateOf(true) }
+    var copied by remember { mutableStateOf(false) }
+    val clipboard = LocalClipboardManager.current
+
+    /** The loaded entries as plain text, one per line, ready to paste. */
+    fun copyLogs() {
+        val text = entries.orEmpty().joinToString("\n") { entry ->
+            listOfNotNull(
+                entry.timestamp?.takeIf(String::isNotBlank),
+                entry.level?.uppercase(),
+                entry.message,
+            ).joinToString("  ")
+        }
+        if (text.isNotBlank()) {
+            clipboard.setText(AnnotatedString(text))
+            copied = true
+        }
+    }
 
     suspend fun load() {
         loading = true
@@ -381,6 +400,14 @@ private fun LogsDialog(client: ApiClient, onDismiss: () -> Unit) {
     }
 
     LaunchedEffect(Unit) { load() }
+    // Copy confirmation clears itself so the button reads as a state, not a
+    // second action.
+    LaunchedEffect(copied) {
+        if (copied) {
+            kotlinx.coroutines.delay(2_000)
+            copied = false
+        }
+    }
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -392,6 +419,26 @@ private fun LogsDialog(client: ApiClient, onDismiss: () -> Unit) {
                     .heightIn(max = 420.dp)
                     .verticalScroll(rememberScrollState()),
             ) {
+                // Toolbar: how many entries are loaded and a copy button, so
+                // the whole log can be pasted into a bug report as-is.
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (entries.isNullOrEmpty()) "—" else "${entries.size} رخداد",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { copyLogs() },
+                        enabled = !entries.isNullOrEmpty(),
+                    ) {
+                        Text(if (copied) "کپی شد ✓" else "کپی")
+                    }
+                }
                 if (loading) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),

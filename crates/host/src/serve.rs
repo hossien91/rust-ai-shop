@@ -349,14 +349,16 @@ impl PluginRouter {
     /// Load every plugin directory under `plugins_dir` (each holding
     /// `plugin.toml` plus a `plugin.wasm`) and build the routing index.
     ///
-    /// Failing to open a shipped bundle is an error, not a warning: the shell
-    /// extracts exactly the bundles it packages, so a load failure means the
-    /// APK is broken and the caller should say so rather than boot a server
-    /// that 502s on half its routes.
+    /// A bundle that fails to load is skipped and reported in the second
+    /// return value rather than failing the whole call: a half-populated
+    /// bridge still serves every tool that did load, so one broken bundle
+    /// costs the app that plugin instead of taking the app down. The `Err`
+    /// is reserved for "nothing loaded at all" — then there is no bridge
+    /// worth running.
     pub fn load_all(
         plugins_dir: &Path,
         data_dir: &Path,
-    ) -> Result<Self, Box<dyn std::error::Error>> {
+    ) -> Result<(Self, Vec<String>), Box<dyn std::error::Error>> {
         let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(plugins_dir)?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
             .filter(|path| path.is_dir() && path.join("plugin.toml").is_file())
@@ -375,11 +377,30 @@ impl PluginRouter {
         let mut bridges = Vec::with_capacity(dirs.len());
         let mut index = HashMap::new();
         let mut tools: Vec<Value> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
+        let mut warnings: Vec<String> = Vec::new();
+        let dir_count = dirs.len();
         for dir in dirs {
-            let bridge = WasmBridge::load(&dir, data_dir)
-                .map_err(|error| format!("loading plugin from {}: {error}", dir.display()))?;
+            let bridge = match WasmBridge::load(&dir, data_dir) {
+                Ok(bridge) => bridge,
+                Err(error) => {
+                    skipped.push(format!("{}: {error}", dir.display()));
+                    continue;
+                }
+            };
+            let listed = bridge.tools();
+            if listed.is_empty() {
+                // Loads fine but names no tools, so it contributes nothing to
+                // the index and none of its tools are reachable. Almost always
+                // a missing `<role>.tools.list` — worth saying out loud rather
+                // than leaving a tool mysteriously absent.
+                warnings.push(format!(
+                    "{}: loaded but reported no tools; does it implement `*.tools.list`?",
+                    dir.display()
+                ));
+            }
             let position = bridges.len();
-            for tool in bridge.tools() {
+            for tool in listed {
                 let Some(name) = tool.get("name").and_then(Value::as_str) else {
                     continue;
                 };
@@ -393,11 +414,35 @@ impl PluginRouter {
             }
             bridges.push(bridge);
         }
-        Ok(Self {
-            bridges,
-            index,
-            tools,
-        })
+        // Record what was skipped or suspicious where the shell can actually
+        // show it: the host's JSONL log is what the لاگ‌ها row reads, so a
+        // bundle that failed to load (or loaded empty) names itself there
+        // instead of leaving one of its tools silently missing.
+        if !skipped.is_empty() || !warnings.is_empty() {
+            let log = crate::builtin::Log::new(data_dir.join("host.log.jsonl"));
+            for note in &skipped {
+                let _ = log.write("error", &format!("plugin not loaded: {note}"));
+            }
+            for note in &warnings {
+                let _ = log.write("warn", &format!("plugin loaded without tools: {note}"));
+            }
+        }
+        if bridges.is_empty() {
+            return Err(format!(
+                "none of the {dir_count} bundle(s) under {} could be loaded: {}",
+                plugins_dir.display(),
+                skipped.join("; "),
+            )
+            .into());
+        }
+        Ok((
+            Self {
+                bridges,
+                index,
+                tools,
+            },
+            skipped,
+        ))
     }
 }
 
