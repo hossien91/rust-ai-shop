@@ -254,7 +254,11 @@ impl<C: Context> ModelPlugin<C> {
             .kv_get(BASE_URL_KEY)
             .ok()
             .flatten()
-            .map(|bytes| String::from_utf8_lossy(&bytes).trim_end_matches('/').to_string())
+            .map(|bytes| {
+                String::from_utf8_lossy(&bytes)
+                    .trim_end_matches('/')
+                    .to_string()
+            })
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
     }
@@ -463,8 +467,10 @@ impl<C: Context> Plugin for ModelPlugin<C> {
             }
             "model.configure" => {
                 let output = self.configure(input)?;
-                self.context
-                    .log(LogLevel::Info, "model.configure stored the provider settings")?;
+                self.context.log(
+                    LogLevel::Info,
+                    "model.configure stored the provider settings",
+                )?;
                 Ok(output)
             }
             "model.tools.list" => Ok(tools_list()),
@@ -834,7 +840,12 @@ mod tests {
         let names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
         assert_eq!(
             names,
-            ["model.chat", "model.configure", "model.tools.list", "proxy.models"]
+            [
+                "model.chat",
+                "model.configure",
+                "model.tools.list",
+                "proxy.models"
+            ]
         );
         let schema: Value = serde_json::from_str(TOOLS[0].input_schema.unwrap()).unwrap();
         assert_eq!(schema["required"], json!(["messages"]));
@@ -860,10 +871,10 @@ mod tests {
 
     #[test]
     fn configure_round_trips_the_provider_settings() {
-        let mut plugin =
-            ModelPlugin::new(RecordingContext::with(vec![Capability::Kv, Capability::Http(vec![
-                "*".to_string(),
-            ])]));
+        let mut plugin = ModelPlugin::new(RecordingContext::with(vec![
+            Capability::Kv,
+            Capability::Http(vec!["*".to_string()]),
+        ]));
 
         // A fresh install still reports the stock endpoint.
         let fresh: Value = serde_json::from_slice(&plugin.config_json().unwrap()).unwrap();

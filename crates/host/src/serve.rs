@@ -73,10 +73,32 @@ pub trait ToolBackend: Send + Sync {
     fn routes(&self) -> Vec<plugin_sdk::Route> {
         Vec::new()
     }
+    /// What the Providers page renders: the `role → plugin id` the operator
+    /// has selected, plus every loaded plugin that offers each role.
+    ///
+    /// A backend with one plugin per role — every test double, and the
+    /// desktop host before a second provider is installed — reports empty
+    /// maps: there is nothing to choose between, and the page says so.
+    fn providers(&self) -> Value {
+        json!({ "selection": {}, "roles": {} })
+    }
+    /// Make `plugin_id` the provider for `role`, persisting the choice so it
+    /// survives a restart, and return the new [`providers`](Self::providers)
+    /// state.
+    ///
+    /// The default refuses: a backend that does not model competing
+    /// providers has nothing to persist.
+    fn select_provider(&self, _role: &str, _plugin_id: &str) -> Result<Value, String> {
+        Err("this backend has no providers to select between".to_string())
+    }
 }
 
 /// How long an approval token stays valid.
 const APPROVAL_TTL: Duration = Duration::from_secs(600);
+
+/// File under the data directory holding the operator's `role → plugin id`
+/// provider choice, written by `PUT /providers` and read at startup.
+const PROVIDERS_FILE: &str = "providers.json";
 
 /// Two-step approval state for write tools.
 ///
@@ -154,6 +176,11 @@ impl Default for Approvals {
 /// A [`ToolBackend`] backed by one loaded WASM plugin instance.
 pub struct WasmBridge {
     instance: Mutex<Box<dyn PluginInstance>>,
+    /// The plugin id from `plugin.toml` — what `providers.json` names when
+    /// the operator picks between two plugins that expose the same tool.
+    plugin_id: String,
+    /// Roles this plugin provides (the `provides` table in `plugin.toml`).
+    roles: Vec<String>,
     /// The tool this bridge calls to list its tools (a plugin convention).
     tools_tool: String,
     /// Tools the manifest marks as mutating (`write_tools` in plugin.toml);
@@ -281,6 +308,8 @@ impl WasmBridge {
             .unwrap_or_else(|| format!("{}.tools.list", manifest.id.as_str()));
         Ok(Self {
             instance: Mutex::new(instance),
+            plugin_id: manifest.id.as_str().to_string(),
+            roles: manifest.provides.keys().cloned().collect(),
             tools_tool,
             write_tools,
             routes,
@@ -291,10 +320,34 @@ impl WasmBridge {
     pub fn from_instance(instance: Box<dyn PluginInstance>, tools_tool: impl Into<String>) -> Self {
         Self {
             instance: Mutex::new(instance),
+            plugin_id: String::new(),
+            roles: Vec::new(),
             tools_tool: tools_tool.into(),
             write_tools: Vec::new(),
             routes: Vec::new(),
         }
+    }
+
+    /// The plugin id this bridge serves.
+    pub fn plugin_id(&self) -> &str {
+        &self.plugin_id
+    }
+
+    /// Roles the plugin provides, from the `provides` table.
+    pub fn roles(&self) -> &[String] {
+        &self.roles
+    }
+
+    /// Declare which plugin this bridge serves and what roles it provides
+    /// (test helper; the loaded bridge reads them from `plugin.toml`).
+    pub fn with_identity(
+        mut self,
+        plugin_id: impl Into<String>,
+        roles: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.plugin_id = plugin_id.into();
+        self.roles = roles.into_iter().map(Into::into).collect();
+        self
     }
 
     /// Declare the mutating tools this bridge must gate (test helper; the
@@ -358,10 +411,18 @@ impl ToolBackend for WasmBridge {
 /// so a plugin never has to declare its tools twice.
 pub struct PluginRouter {
     bridges: Vec<WasmBridge>,
-    /// Tool name → index into `bridges`. First plugin to list a name wins.
-    index: HashMap<String, usize>,
+    /// Tool name → the bridges that expose it, in load order. Several
+    /// plugins may list the same tool — two providers both ship
+    /// `model.chat` — so [`choose`](PluginRouter::choose) picks one.
+    index: HashMap<String, Vec<usize>>,
     /// Every loaded plugin's tools, de-duplicated, for `GET /tools`.
     tools: Vec<Value>,
+    /// `role → plugin id`: the operator's provider choice. A lock rather
+    /// than a plain field because selecting one arrives over an immutable
+    /// `&dyn ToolBackend`, and the next call must see it.
+    providers: std::sync::RwLock<HashMap<String, String>>,
+    /// Where [`PROVIDERS_FILE`] lives.
+    data_dir: std::path::PathBuf,
 }
 
 impl PluginRouter {
@@ -395,8 +456,7 @@ impl PluginRouter {
         }
 
         let mut bridges = Vec::with_capacity(dirs.len());
-        let mut index = HashMap::new();
-        let mut tools: Vec<Value> = Vec::new();
+        let mut listed_all: Vec<Vec<Value>> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let dir_count = dirs.len();
@@ -419,20 +479,8 @@ impl PluginRouter {
                     dir.display()
                 ));
             }
-            let position = bridges.len();
-            for tool in listed {
-                let Some(name) = tool.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                index.entry(name.to_string()).or_insert(position);
-                if !tools
-                    .iter()
-                    .any(|seen| seen.get("name").and_then(Value::as_str) == Some(name))
-                {
-                    tools.push(tool);
-                }
-            }
             bridges.push(bridge);
+            listed_all.push(listed);
         }
         // Record what was skipped or suspicious where the shell can actually
         // show it: the host's JSONL log is what the لاگ‌ها row reads, so a
@@ -455,21 +503,76 @@ impl PluginRouter {
             )
             .into());
         }
+        let (index, tools) = index_tools(listed_all);
         Ok((
             Self {
                 bridges,
                 index,
                 tools,
+                providers: std::sync::RwLock::new(read_providers(data_dir)),
+                data_dir: data_dir.to_path_buf(),
             },
             skipped,
         ))
+    }
+
+    /// Build a router from bridges that are already loaded, indexing their
+    /// tool lists exactly the way [`load_all`](Self::load_all) does.
+    ///
+    /// Tests use this to exercise routing and provider selection without a
+    /// WASM module on disk; every other caller wants `load_all`.
+    #[cfg(test)]
+    fn from_bridges(
+        bridges: Vec<WasmBridge>,
+        data_dir: std::path::PathBuf,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        if bridges.is_empty() {
+            return Err("no bridges to route through".into());
+        }
+        let listed_all: Vec<Vec<Value>> = bridges.iter().map(WasmBridge::tools).collect();
+        let (index, tools) = index_tools(listed_all);
+        Ok(Self {
+            bridges,
+            index,
+            tools,
+            providers: std::sync::RwLock::new(read_providers(&data_dir)),
+            data_dir,
+        })
+    }
+
+    /// The bridge that owns `tool`.
+    ///
+    /// When exactly one plugin lists it there is nothing to decide. When
+    /// several do — two providers both shipping `model.chat` — the
+    /// operator's `providers.json` picks by role, and without a saved
+    /// choice the last bridge in load order wins. Load order is the sorted
+    /// plugin directory, so the default is arbitrary but identical on every
+    /// restart instead of depending on the filesystem.
+    fn choose(&self, tool: &str) -> Option<usize> {
+        let candidates = self.index.get(tool)?;
+        if candidates.len() == 1 {
+            return candidates.first().copied();
+        }
+        let providers = self
+            .providers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for plugin_id in providers.values() {
+            if let Some(&position) = candidates
+                .iter()
+                .find(|&&position| self.bridges[position].plugin_id() == plugin_id)
+            {
+                return Some(position);
+            }
+        }
+        candidates.last().copied()
     }
 }
 
 impl ToolBackend for PluginRouter {
     fn call(&self, tool: &str, input: &[u8]) -> Result<Vec<u8>, String> {
-        match self.index.get(tool) {
-            Some(&position) => self.bridges[position].call(tool, input),
+        match self.choose(tool) {
+            Some(position) => self.bridges[position].call(tool, input),
             None => Err(format!(
                 "no loaded plugin provides the tool `{tool}` ({} plugin(s) loaded)",
                 self.bridges.len()
@@ -482,9 +585,8 @@ impl ToolBackend for PluginRouter {
     }
 
     fn is_write(&self, tool: &str) -> bool {
-        self.index
-            .get(tool)
-            .is_some_and(|&position| self.bridges[position].is_write(tool))
+        self.choose(tool)
+            .is_some_and(|position| self.bridges[position].is_write(tool))
     }
 
     fn routes(&self) -> Vec<plugin_sdk::Route> {
@@ -493,6 +595,105 @@ impl ToolBackend for PluginRouter {
             .flat_map(|bridge| bridge.routes())
             .collect()
     }
+
+    fn providers(&self) -> Value {
+        let saved = self
+            .providers
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let selection: HashMap<&str, &str> = saved
+            .iter()
+            .map(|(role, plugin_id)| (role.as_str(), plugin_id.as_str()))
+            .collect();
+
+        // Every loaded plugin, grouped by the roles it provides: the choice
+        // the Providers page offers for each role. A plugin that provides no
+        // role (and one that failed to report an id) is not a candidate for
+        // anything, so it never appears here.
+        let mut roles: HashMap<&str, Vec<&str>> = HashMap::new();
+        for bridge in &self.bridges {
+            if bridge.plugin_id().is_empty() {
+                continue;
+            }
+            for role in bridge.roles() {
+                roles
+                    .entry(role.as_str())
+                    .or_default()
+                    .push(bridge.plugin_id());
+            }
+        }
+
+        json!({ "selection": selection, "roles": roles })
+    }
+
+    fn select_provider(&self, role: &str, plugin_id: &str) -> Result<Value, String> {
+        // The plugin must be loaded *and* actually provide the role —
+        // otherwise the choice would look saved and then silently do nothing
+        // on the next chat turn.
+        let loaded = self.bridges.iter().any(|bridge| {
+            bridge.plugin_id() == plugin_id && bridge.roles().iter().any(|item| item == role)
+        });
+        if !loaded {
+            return Err(format!(
+                "no loaded plugin `{plugin_id}` provides the role `{role}`"
+            ));
+        }
+
+        let mut providers = self
+            .providers
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        providers.insert(role.to_string(), plugin_id.to_string());
+
+        let path = self.data_dir.join(PROVIDERS_FILE);
+        let text = serde_json::to_string_pretty(&*providers)
+            .map_err(|error| format!("encoding {PROVIDERS_FILE}: {error}"))?;
+        std::fs::write(&path, text)
+            .map_err(|error| format!("writing {}: {error}", path.display()))?;
+        drop(providers);
+
+        Ok(self.providers())
+    }
+}
+
+/// The saved `role → plugin id` selection, or empty when the file is absent
+/// or unreadable.
+///
+/// A file that cannot be read is treated as "no choice yet": the router then
+/// falls back to a stable default rather than refusing to start, and the
+/// operator's next selection simply overwrites it.
+fn read_providers(data_dir: &Path) -> HashMap<String, String> {
+    std::fs::read_to_string(data_dir.join(PROVIDERS_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str::<HashMap<String, String>>(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Build the name → candidate index and the de-duplicated tool catalog from
+/// each bridge's tool list, in load order.
+///
+/// A name maps to *every* bridge that lists it, not just the first: two
+/// providers both shipping `model.chat` is the normal case once a second
+/// provider is installed, and [`PluginRouter::choose`] needs both candidates
+/// to pick between them.
+fn index_tools(listed_all: Vec<Vec<Value>>) -> (HashMap<String, Vec<usize>>, Vec<Value>) {
+    let mut index: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut tools: Vec<Value> = Vec::new();
+    for (position, listed) in listed_all.into_iter().enumerate() {
+        for tool in listed {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            index.entry(name.to_string()).or_default().push(position);
+            if !tools
+                .iter()
+                .any(|seen| seen.get("name").and_then(Value::as_str) == Some(name))
+            {
+                tools.push(tool);
+            }
+        }
+    }
+    (index, tools)
 }
 
 /// Route one request: `(method, path, body)` → `(status, json body)`.
@@ -538,6 +739,36 @@ pub fn route(
                 })
                 .collect();
             (200, json!({ "tools": tools }))
+        }
+        // The Providers page. Reading it calls no plugin, so it answers
+        // before any provider is configured; writing it persists the choice
+        // so the next chat turn — and every restart — uses it.
+        ("GET", "/providers") => (200, json!({ "result": backend.providers() })),
+        ("PUT", "/providers") => {
+            let request: Value = match serde_json::from_slice(body) {
+                Ok(value) => value,
+                Err(error) => {
+                    return (
+                        400,
+                        json!({ "error": format!("invalid JSON body: {error}") }),
+                    );
+                }
+            };
+            let role = request
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let plugin = request
+                .get("plugin")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if role.is_empty() || plugin.is_empty() {
+                return (400, json!({ "error": "missing `role` or `plugin`" }));
+            }
+            match backend.select_provider(role, plugin) {
+                Ok(providers) => (200, json!({ "result": providers })),
+                Err(error) => (400, json!({ "error": error })),
+            }
         }
         ("POST", "/call") => {
             let request: Value = match serde_json::from_slice(body) {
@@ -1443,5 +1674,182 @@ mod tests {
             .unwrap();
         assert!(list.get("writes").is_none());
         assert_eq!(create["writes"], true);
+    }
+
+    /// A plugin instance with no WASM behind it: it answers `*.tools.list`
+    /// with a fixed catalog and records every other call, so a router can be
+    /// built in memory instead of from a bundle on disk.
+    struct FakeInstance {
+        id: &'static str,
+        tools: Vec<Value>,
+        calls: Mutex<Vec<String>>,
+    }
+
+    impl FakeInstance {
+        /// A provider offering `model.chat` under the `model` role.
+        fn provider(id: &'static str) -> Self {
+            Self {
+                id,
+                tools: vec![json!({ "name": "model.chat" })],
+                calls: Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl plugin_sdk::PluginInstance for FakeInstance {
+        fn manifest(&mut self) -> Result<Manifest, plugin_sdk::PluginError> {
+            // `WasmBridge` reads `plugin.toml` itself and never asks the
+            // instance, so an in-memory fake has nothing to declare.
+            Err(plugin_sdk::PluginError::Host {
+                operation: "manifest",
+                message: "a fake instance has no manifest".to_string(),
+            })
+        }
+
+        fn load(&mut self) -> Result<(), plugin_sdk::PluginError> {
+            Ok(())
+        }
+
+        fn start(&mut self) -> Result<(), plugin_sdk::PluginError> {
+            Ok(())
+        }
+
+        fn stop(&mut self) -> Result<(), plugin_sdk::PluginError> {
+            Ok(())
+        }
+
+        fn call(&mut self, tool: &str, _input: &[u8]) -> Result<Vec<u8>, plugin_sdk::PluginError> {
+            self.calls.lock().unwrap().push(tool.to_string());
+            if tool.ends_with(".tools.list") {
+                return Ok(serde_json::to_vec(&json!({ "tools": self.tools })).unwrap());
+            }
+            Ok(serde_json::to_vec(&json!({ "from": self.id })).unwrap())
+        }
+    }
+
+    /// Two providers that both ship `model.chat`, over one data dir so a
+    /// saved selection can be reloaded by a second router.
+    fn two_providers(data_dir: &Path) -> PluginRouter {
+        let bridges = vec![
+            WasmBridge::from_instance(
+                Box::new(FakeInstance::provider("model-openai")),
+                "model.tools.list",
+            )
+            .with_identity("model-openai", ["model"]),
+            WasmBridge::from_instance(
+                Box::new(FakeInstance::provider("zenproxy")),
+                "model.tools.list",
+            )
+            .with_identity("zenproxy", ["model"]),
+        ];
+        PluginRouter::from_bridges(bridges, data_dir.to_path_buf()).expect("two bridges index")
+    }
+
+    /// Which plugin actually answered `model.chat`.
+    fn chat_source(router: &PluginRouter) -> String {
+        let output = router
+            .call("model.chat", br#"{"messages":[]}"#)
+            .expect("model.chat must route");
+        serde_json::from_slice::<Value>(&output).unwrap()["from"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn a_contested_tool_defaults_to_the_last_loaded_plugin() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = two_providers(dir.path());
+        // Load order is the sorted plugin directory, so the fallback is
+        // identical on every restart rather than depending on the filesystem.
+        assert_eq!(chat_source(&router), "zenproxy");
+    }
+
+    #[test]
+    fn selecting_a_provider_moves_a_contested_tool() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = two_providers(dir.path());
+
+        let state = router
+            .select_provider("model", "model-openai")
+            .expect("a loaded provider of the role must be selectable");
+        assert_eq!(state["selection"]["model"], json!("model-openai"));
+        assert_eq!(state["roles"]["model"], json!(["model-openai", "zenproxy"]));
+
+        assert_eq!(
+            chat_source(&router),
+            "model-openai",
+            "the choice must take effect on the very next call"
+        );
+    }
+
+    #[test]
+    fn a_selection_is_read_back_on_the_next_start() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        two_providers(dir.path())
+            .select_provider("model", "model-openai")
+            .expect("selectable");
+
+        // A fresh router — the app restarting — reads the same file.
+        let restarted = two_providers(dir.path());
+        assert_eq!(chat_source(&restarted), "model-openai");
+    }
+
+    #[test]
+    fn a_provider_that_does_not_offer_the_role_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = two_providers(dir.path());
+
+        let error = router
+            .select_provider("model", "store-woo")
+            .expect_err("a plugin that is not loaded cannot be selected");
+        assert!(
+            error.contains("store-woo"),
+            "the error must name the plugin: {error}"
+        );
+        assert!(
+            !dir.path().join(PROVIDERS_FILE).exists(),
+            "a refused selection must not be persisted"
+        );
+        assert_eq!(
+            chat_source(&router),
+            "zenproxy",
+            "and a refused selection must not change routing"
+        );
+    }
+
+    #[test]
+    fn the_providers_route_reports_choices_and_saves_a_selection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = two_providers(dir.path());
+        let approvals = Approvals::new();
+
+        let (status, value) = route(&router, &approvals, "GET", "/providers", b"");
+        assert_eq!(status, 200, "get failed: {value}");
+        assert_eq!(
+            value["result"]["roles"]["model"],
+            json!(["model-openai", "zenproxy"])
+        );
+        assert_eq!(value["result"]["selection"], json!({}));
+
+        let (status, value) = route(
+            &router,
+            &approvals,
+            "PUT",
+            "/providers",
+            br#"{"role":"model","plugin":"model-openai"}"#,
+        );
+        assert_eq!(status, 200, "put failed: {value}");
+        assert_eq!(value["result"]["selection"]["model"], json!("model-openai"));
+
+        // A malformed selection is a client error, not a silent no-op.
+        let (status, value) = route(
+            &router,
+            &approvals,
+            "PUT",
+            "/providers",
+            br#"{"role":"model"}"#,
+        );
+        assert_eq!(status, 400, "a missing plugin must be refused: {value}");
     }
 }
