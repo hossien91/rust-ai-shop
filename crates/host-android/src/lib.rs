@@ -160,8 +160,8 @@ pub extern "system" fn JNI_OnLoad(
 /// no external backend binary on the device.
 ///
 /// The plugin is loaded on the calling thread: a broken bundle then fails this
-/// call (returns `0`) instead of dying inside the accept loop where the shell
-/// cannot see it. Returns `1` once the loop is spawned.
+/// call (returns `false`) instead of dying inside the accept loop where the
+/// shell cannot see it. Returns `true` once the loop is spawned.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -179,36 +179,33 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     // and `attach_current_thread` hands back a scoped Env on an already
     // attached thread without detaching it.
     let Some(vm) = JAVA_VM.get() else {
-        return 0;
+        return false;
     };
 
     // Every argument inside the attach scope: a null path is a caller mistake,
     // not a server failure, and the owned Strings let the borrow of `env` end
     // before the plugin is loaded.
     let parsed = vm
-        .attach_current_thread(|env| -> jni::errors::Result<(
-            String,
-            String,
-            String,
-            Option<String>,
-        )> {
-            let plugins_dir = jstring_to_owned(env, j_plugins_dir)?;
-            let data_dir = jstring_to_owned(env, j_data_dir)?;
-            let plugin_id = jstring_to_owned(env, j_plugin_id)?;
-            // A null token is legitimate: the bridge then runs without auth.
-            let token = jstring_to_owned(env, j_token).ok();
-            Ok((plugins_dir, data_dir, plugin_id, token))
-        })
+        .attach_current_thread(
+            |env| -> jni::errors::Result<(String, String, String, Option<String>)> {
+                let plugins_dir = jstring_to_owned(env, j_plugins_dir)?;
+                let data_dir = jstring_to_owned(env, j_data_dir)?;
+                let plugin_id = jstring_to_owned(env, j_plugin_id)?;
+                // A null token is legitimate: the bridge then runs without auth.
+                let token = jstring_to_owned(env, j_token).ok();
+                Ok((plugins_dir, data_dir, plugin_id, token))
+            },
+        )
         .ok();
     let Some((plugins_dir, data_dir, plugin_id, token)) = parsed else {
-        return 0;
+        return false;
     };
 
     let plugin_dir = std::path::Path::new(&plugins_dir).join(&plugin_id);
     let data_path = std::path::Path::new(&data_dir);
     let bridge = match host::serve::WasmBridge::load(&plugin_dir, data_path) {
         Ok(bridge) => bridge,
-        Err(_) => return 0,
+        Err(_) => return false,
     };
     let backend: std::sync::Arc<dyn host::serve::ToolBackend> = std::sync::Arc::new(bridge);
     let server = host::serve::Server::new(backend, token);
@@ -216,7 +213,7 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     std::thread::spawn(move || {
         let _ = server.run(&addr);
     });
-    1
+    true
 }
 
 /// Read a `jstring` argument into an owned `String`.
@@ -224,10 +221,7 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
 /// A null argument is [`jni::errors::Error::NullPtr`], so the caller can tell
 /// "the shell passed nothing" apart from a conversion failure.
 #[cfg(target_os = "android")]
-fn jstring_to_owned(
-    env: &mut jni::Env,
-    raw: jni::sys::jstring,
-) -> jni::errors::Result<String> {
+fn jstring_to_owned(env: &mut jni::Env, raw: jni::sys::jstring) -> jni::errors::Result<String> {
     use jni::objects::{JObject, JString};
 
     if raw.is_null() {
