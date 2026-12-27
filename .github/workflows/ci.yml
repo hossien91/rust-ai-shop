@@ -220,6 +220,15 @@ jobs:
       - name: Build the Kotlin UI APK
         working-directory: apps/android-kotlin
         run: ./gradlew :app:assembleDebug :app:testDebugUnitTest --stacktrace
+      - name: Upload Kotlin UI test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-kotlin-ui-test-reports
+          path: |
+            apps/android-kotlin/app/build/reports/tests/
+            apps/android-kotlin/app/build/test-results/
+          if-no-files-found: ignore
       - uses: actions/upload-artifact@v4
         with:
           name: android-kotlin-ui-apk
