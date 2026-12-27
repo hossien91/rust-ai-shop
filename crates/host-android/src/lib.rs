@@ -1,0 +1,186 @@
+//! # host-android
+//!
+//! JNI bridge for the Android shell (phase 6). The Kotlin side owns the
+//! Android Keystore; this crate only exports the entry points the JVM calls
+//! and implements [`KeystoreSecrets`], a [`Secrets`] source backed by the
+//! Kotlin `KeystoreBridge` object.
+//!
+//! ## Kotlin contract
+//!
+//! The Kotlin shell registers a class `ai.rustaishop.hostandroid.KeystoreBridge`
+//! with a static method:
+//!
+//! ```kotlin
+//! object KeystoreBridge {
+//!     @JvmStatic fun readSecret(name: String): String? = ...
+//! }
+//! ```
+//!
+//! `null` means "no such secret" (`Ok(None)`); a non-null string is the
+//! secret value. A Java exception surfaces as `Err(SecretError)` with a
+//! value-free message — the exception text is never copied into the error,
+//! following the same rule as every other secret source in this workspace.
+//!
+//! ## Lifecycle
+//!
+//! - `JNI_OnLoad` stores a cloneable handle to the `JavaVM`.
+//! - [`KeystoreSecrets::get`] attaches the current thread through
+//!   `attach_current_thread`, calls `readSecret`, and converts the result.
+//! - Before `JNI_OnLoad` (e.g. in desktop tests) `get` fails closed with
+//!   the same message shape as [`UnavailableSecrets`], never returning an
+//!   empty secret by mistake.
+
+#![doc = include_str!("../README.md")]
+
+#[cfg(target_os = "android")]
+use std::sync::OnceLock;
+
+use plugin_sdk::Secret;
+use plugin_sdk::secrets::{SecretError, Secrets};
+
+/// FQCN of the Kotlin bridge class (JNI internal name: slashes, not dots).
+pub const KEYSTORE_BRIDGE_CLASS: &str = "ai/rustaishop/hostandroid/KeystoreBridge";
+/// Method name and signature of the Kotlin read entry point.
+pub const READ_SECRET_METHOD: &str = "readSecret";
+pub const READ_SECRET_SIG: &str = "(Ljava/lang/String;)Ljava/lang/String;";
+
+#[cfg(target_os = "android")]
+static JAVA_VM: OnceLock<jni::JavaVM> = OnceLock::new();
+
+/// A [`Secrets`] source that asks the Kotlin `KeystoreBridge` for values.
+///
+/// Construct it with [`KeystoreSecrets::new`] after the JVM has loaded this
+/// library (`JNI_OnLoad` stores the VM). On non-Android targets, or before
+/// `JNI_OnLoad`, every lookup fails closed.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KeystoreSecrets;
+
+impl KeystoreSecrets {
+    /// A Keystore source. The JVM handle is taken from the singleton that
+    /// `JNI_OnLoad` installs; nothing needs to be passed in.
+    pub fn new() -> Self {
+        Self
+    }
+
+    fn backend_err(message: impl Into<String>) -> SecretError {
+        SecretError::Backend {
+            label: "keystore",
+            message: message.into(),
+        }
+    }
+}
+
+impl Secrets for KeystoreSecrets {
+    fn get(&self, name: &str) -> Result<Option<Secret>, SecretError> {
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = name;
+            Err(Self::backend_err(
+                "android keystore is only available on android",
+            ))
+        }
+        #[cfg(target_os = "android")]
+        {
+            let Some(vm) = JAVA_VM.get() else {
+                return Err(Self::backend_err(
+                    "android keystore bridge is not initialized (JNI_OnLoad has not run)",
+                ));
+            };
+            // `attach_current_thread` runs the callback with a scoped Env and
+            // restores any pending exception afterwards; the closure returns
+            // the already-classified result so no JNI error type leaks out.
+            match vm.attach_current_thread(|env| read_secret_via_jni(env, name)) {
+                Ok(found) => Ok(found),
+                Err(_) => Err(Self::backend_err("jni error while reading secret")),
+            }
+        }
+    }
+
+    fn source(&self) -> &'static str {
+        "keystore"
+    }
+}
+
+/// The actual JNI call, executed inside an attached thread scope.
+#[cfg(target_os = "android")]
+fn read_secret_via_jni(
+    env: &mut jni::Env,
+    name: &str,
+) -> Result<Option<Secret>, jni::errors::Error> {
+    use jni::objects::{JObject, JString};
+    use jni::{JValue, jni_sig, jni_str};
+
+    // Build the name argument.
+    let java_name: JString = env.new_string(name)?;
+    // Find the Kotlin bridge class.
+    let class = env.find_class(jni_str!("ai/rustaishop/hostandroid/KeystoreBridge"))?;
+    // Call readSecret(name) -> String?
+    let result = env.call_static_method(
+        &class,
+        jni_str!("readSecret"),
+        jni_sig!("(Ljava/lang/String;)Ljava/lang/String;"),
+        &[JValue::Object(&java_name)],
+    )?;
+    // Kotlin null -> no such secret.
+    let object: JObject = result.l()?;
+    if object.is_null() {
+        return Ok(None);
+    }
+    // Cast to JString and read it as modified UTF-8.
+    let java_string: JString = env.cast_local::<JString>(object)?;
+    if java_string.is_null() {
+        return Ok(None);
+    }
+    let chars = java_string.mutf8_chars(env)?;
+    // MUTF8Chars borrows the env; copy to owned bytes before returning.
+    Ok(Some(Secret::new(chars.to_bytes().to_vec())))
+}
+
+/// Entry point the JVM calls when this library is loaded
+/// (`System.loadLibrary`). Stores the VM singleton so later
+/// [`KeystoreSecrets::get`] calls can attach threads.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn JNI_OnLoad(
+    vm: *mut jni::sys::JavaVM,
+    _reserved: *mut std::ffi::c_void,
+) -> jni::sys::jint {
+    use jni::sys::JNI_VERSION_1_6;
+    // SAFETY: the JVM passes a valid JavaVM pointer here by contract.
+    let vm = unsafe { jni::JavaVM::from_raw(vm) };
+    let _ = JAVA_VM.set(vm);
+    JNI_VERSION_1_6
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_label_is_keystore() {
+        assert_eq!(KeystoreSecrets::new().source(), "keystore");
+    }
+
+    #[test]
+    fn class_and_signature_match_the_kotlin_contract() {
+        assert_eq!(
+            KEYSTORE_BRIDGE_CLASS,
+            "ai/rustaishop/hostandroid/KeystoreBridge"
+        );
+        assert_eq!(READ_SECRET_METHOD, "readSecret");
+        assert_eq!(READ_SECRET_SIG, "(Ljava/lang/String;)Ljava/lang/String;");
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    fn get_fails_closed_off_android_without_leaking_values() {
+        let error = KeystoreSecrets::new()
+            .get("openai_api_key")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("keystore"), "{error}");
+        assert!(error.contains("only available on android"), "{error}");
+        assert!(!error.contains("openai_api_key"), "{error}");
+    }
+}

@@ -1084,6 +1084,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "host-android"
+version = "0.1.0"
+dependencies = [
+ "jni",
+ "plugin-sdk",
+]
+
+[[package]]
 name = "http"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
