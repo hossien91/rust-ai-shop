@@ -41,6 +41,24 @@ object KeystoreBridge {
         return plain
     }
 
+    /**
+     * Decrypt every stored secret into the in-memory cache.
+     *
+     * JNI reaches [readSecret], which is Context-free and can only see the
+     * cache — so a secret written on a previous run would be invisible to the
+     * Rust side until something called [readSecretWithContext] for that exact
+     * name. Warming the whole cache at startup removes that ordering
+     * requirement without hardcoding which names the plugins ask for.
+     */
+    fun warm(context: Context) {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        for ((name, value) in prefs.all) {
+            if (name in cache) continue
+            val encoded = value as? String ?: continue
+            decrypt(encoded)?.let { cache[name] = it }
+        }
+    }
+
     fun writeSecret(context: Context, name: String, value: String) {
         cache[name] = value
         val cipher = Cipher.getInstance(TRANSFORMATION)

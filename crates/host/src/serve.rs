@@ -172,6 +172,25 @@ impl WasmBridge {
     /// (the operator installed and verified the plugin, so the manifest *is*
     /// the capability decision — the same rule the host's `call` command uses).
     pub fn load(plugin_dir: &Path, data_dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load_with_secrets(
+            plugin_dir,
+            data_dir,
+            Arc::new(plugin_sdk::EnvSecrets::with_default_prefix()),
+        )
+    }
+
+    /// [`load`] with an explicit secret source.
+    ///
+    /// The desktop host reads `AISHOP_SECRET_<NAME>` out of the environment;
+    /// Android has no environment to read, so the shell passes a
+    /// Keystore-backed source here. Without this override every secret
+    /// lookup on a phone fails closed and a plugin such as `model-openai`
+    /// can never see its API key.
+    pub fn load_with_secrets(
+        plugin_dir: &Path,
+        data_dir: &Path,
+        secrets: Arc<dyn plugin_sdk::Secrets>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let manifest_text = std::fs::read_to_string(plugin_dir.join("plugin.toml"))?;
         let manifest: Manifest = toml::from_str(&manifest_text)?;
         // Bridge-level manifest field the kernel does not model: which tools
@@ -213,7 +232,7 @@ impl WasmBridge {
         // consumer key/secret never live in the manifest or in code.
         let registry = kernel::Registry::new();
         let options = crate::builtin::InstallOptions {
-            secrets: Arc::new(plugin_sdk::EnvSecrets::with_default_prefix()),
+            secrets,
             ..crate::builtin::InstallOptions::default()
         };
         let builtins = crate::builtin::install_with(&registry, data_dir, options)?;
@@ -358,6 +377,7 @@ impl PluginRouter {
     pub fn load_all(
         plugins_dir: &Path,
         data_dir: &Path,
+        secrets: Arc<dyn plugin_sdk::Secrets>,
     ) -> Result<(Self, Vec<String>), Box<dyn std::error::Error>> {
         let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(plugins_dir)?
             .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -381,7 +401,7 @@ impl PluginRouter {
         let mut warnings: Vec<String> = Vec::new();
         let dir_count = dirs.len();
         for dir in dirs {
-            let bridge = match WasmBridge::load(&dir, data_dir) {
+            let bridge = match WasmBridge::load_with_secrets(&dir, data_dir, secrets.clone()) {
                 Ok(bridge) => bridge,
                 Err(error) => {
                     skipped.push(format!("{}: {error}", dir.display()));

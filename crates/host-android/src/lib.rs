@@ -7,7 +7,7 @@
 //!
 //! ## Kotlin contract
 //!
-//! The Kotlin shell registers a class `ai.rustaishop.hostandroid.KeystoreBridge`
+//! The Kotlin shell registers a class `ai.rustaishop.core.KeystoreBridge`
 //! with a static method:
 //!
 //! ```kotlin
@@ -39,7 +39,11 @@ use plugin_sdk::Secret;
 use plugin_sdk::secrets::{SecretError, Secrets};
 
 /// FQCN of the Kotlin bridge class (JNI internal name: slashes, not dots).
-pub const KEYSTORE_BRIDGE_CLASS: &str = "ai/rustaishop/hostandroid/KeystoreBridge";
+///
+/// The Kotlin object lives in `ai.rustaishop.core` (the same package as
+/// `NativeBackend` and `ApiClient`); the JNI name must match it exactly or
+/// `find_class` fails on every secret lookup.
+pub const KEYSTORE_BRIDGE_CLASS: &str = "ai/rustaishop/core/KeystoreBridge";
 /// Method name and signature of the Kotlin read entry point.
 pub const READ_SECRET_METHOD: &str = "readSecret";
 pub const READ_SECRET_SIG: &str = "(Ljava/lang/String;)Ljava/lang/String;";
@@ -113,7 +117,7 @@ fn read_secret_via_jni(
     // Build the name argument.
     let java_name: JString = env.new_string(name)?;
     // Find the Kotlin bridge class.
-    let class = env.find_class(jni_str!("ai/rustaishop/hostandroid/KeystoreBridge"))?;
+    let class = env.find_class(jni_str!("ai/rustaishop/core/KeystoreBridge"))?;
     // Call readSecret(name) -> String?
     let result = env.call_static_method(
         &class,
@@ -214,7 +218,14 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
 
     let plugins_path = std::path::Path::new(&plugins_dir);
     let data_path = std::path::Path::new(&data_dir);
-    let (router, skipped) = match host::serve::PluginRouter::load_all(plugins_path, data_path) {
+    // Secrets come from the Kotlin Keystore, not the environment: a phone has
+    // no `AISHOP_SECRET_*` variables, so the default source would fail every
+    // lookup closed and plugins such as model-openai could never read a key.
+    let (router, skipped) = match host::serve::PluginRouter::load_all(
+        plugins_path,
+        data_path,
+        std::sync::Arc::new(KeystoreSecrets::new()),
+    ) {
         Ok(loaded) => loaded,
         Err(err) => {
             return error_to_jstring(
@@ -284,10 +295,11 @@ mod tests {
 
     #[test]
     fn class_and_signature_match_the_kotlin_contract() {
-        assert_eq!(
-            KEYSTORE_BRIDGE_CLASS,
-            "ai/rustaishop/hostandroid/KeystoreBridge"
-        );
+        // The Kotlin object is `object KeystoreBridge` in package
+        // `ai.rustaishop.core` — the same package as NativeBackend. A name
+        // that does not match makes find_class fail on every lookup, so the
+        // app silently gets no secrets at all.
+        assert_eq!(KEYSTORE_BRIDGE_CLASS, "ai/rustaishop/core/KeystoreBridge");
         assert_eq!(READ_SECRET_METHOD, "readSecret");
         assert_eq!(READ_SECRET_SIG, "(Ljava/lang/String;)Ljava/lang/String;");
     }

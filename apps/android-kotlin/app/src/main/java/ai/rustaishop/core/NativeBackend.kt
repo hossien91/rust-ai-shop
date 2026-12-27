@@ -98,6 +98,11 @@ object NativeBackend {
                 }
 
                 val data = File(context.filesDir, "bridge-data").apply { mkdirs() }
+                // JNI reads secrets through the Context-free KeystoreBridge
+                // path, which only sees the in-memory cache. Warm it first so
+                // keys stored on an earlier run reach the plugins; otherwise a
+                // secret is invisible until something reads it with a Context.
+                KeystoreBridge.warm(context)
                 val diagnostic = runCatching {
                     startServer(root.absolutePath, data.absolutePath, port, token)
                 }.getOrElse { e ->
