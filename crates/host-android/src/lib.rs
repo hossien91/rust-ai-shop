@@ -62,7 +62,7 @@ static JAVA_VM: OnceLock<jni::JavaVM> = OnceLock::new();
 /// keeping a `Global` reference makes every later call independent of the
 /// thread's class loader.
 #[cfg(target_os = "android")]
-static KEYSTORE_BRIDGE_CLASS: OnceLock<jni::objects::Global<jni::objects::JClass<'static>>> =
+static BRIDGE_CLASS_REF: OnceLock<jni::objects::Global<jni::objects::JClass<'static>>> =
     OnceLock::new();
 
 /// A [`Secrets`] source that asks the Kotlin `KeystoreBridge` for values.
@@ -135,7 +135,7 @@ fn read_secret_via_jni(
     // Build the name argument.
     let java_name: JString = env.new_string(name)?;
     // Use the class reference cached in JNI_OnLoad.
-    let class = KEYSTORE_BRIDGE_CLASS.get().ok_or_else(|| {
+    let class = BRIDGE_CLASS_REF.get().ok_or_else(|| {
         jni::errors::Error::NoSuchMethod(
             "KeystoreBridge class not cached (JNI_OnLoad not run?)".into(),
         )
@@ -187,8 +187,8 @@ pub extern "system" fn JNI_OnLoad(
             env.find_class(jni::jni_str!("ai/rustaishop/core/KeystoreBridge"))?;
         env.new_global_ref(local_class)
     });
-    if let Ok(Ok(global_class)) = class_result {
-        let _ = KEYSTORE_BRIDGE_CLASS.set(global_class);
+    if let Ok(global_class) = class_result {
+        let _ = BRIDGE_CLASS_REF.set(global_class);
     }
 
     let _ = JAVA_VM.set(vm);
