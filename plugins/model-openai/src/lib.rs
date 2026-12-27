@@ -62,6 +62,13 @@ pub const NAME_KEY: &str = "model:name";
 /// JSON array of ids. Absent means "just the default".
 pub const MODELS_KEY: &str = "model:list";
 
+/// KV key holding the default sampling temperature, as text. Absent means
+/// "whatever the caller sends, or nothing at all".
+pub const TEMPERATURE_KEY: &str = "model:temperature";
+
+/// KV key holding the default reply-token ceiling, as text.
+pub const MAX_TOKENS_KEY: &str = "model:max_tokens";
+
 /// Name of the host secret holding the OpenAI API key.
 pub const API_KEY_SECRET: &str = "openai_api_key";
 
@@ -336,6 +343,13 @@ impl<C: Context> ModelPlugin<C> {
             /// to the default model.
             #[serde(default)]
             models: Option<Vec<String>>,
+            /// Default sampling temperature for `model.chat`. `null` or an
+            /// absent field leaves the saved value alone.
+            #[serde(default)]
+            temperature: Option<f64>,
+            /// Default reply-token ceiling for `model.chat`.
+            #[serde(default)]
+            max_tokens: Option<u32>,
         }
 
         let request: ConfigureRequest = serde_json::from_slice(input).map_err(|error| {
@@ -372,8 +386,48 @@ impl<C: Context> ModelPlugin<C> {
             })?;
             self.context.kv_set(MODELS_KEY, text.as_bytes())?;
         }
+        if let Some(temperature) = request.temperature {
+            // The OpenAI range is 0..=2; refusing it here means the chat
+            // never sends a value the upstream would reject.
+            if !(0.0..=2.0).contains(&temperature) {
+                return Err(PluginError::invalid_input(
+                    "model.configure",
+                    format!("temperature must be between 0 and 2, got {temperature}"),
+                ));
+            }
+            self.context
+                .kv_set(TEMPERATURE_KEY, temperature.to_string().as_bytes())?;
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            if max_tokens == 0 {
+                return Err(PluginError::invalid_input(
+                    "model.configure",
+                    "max_tokens must be greater than 0",
+                ));
+            }
+            self.context
+                .kv_set(MAX_TOKENS_KEY, max_tokens.to_string().as_bytes())?;
+        }
 
         self.config_json()
+    }
+
+    /// The saved default temperature, or `None` when none was set.
+    pub fn temperature(&mut self) -> Option<f64> {
+        self.context
+            .kv_get(TEMPERATURE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8_lossy(&bytes).parse().ok())
+    }
+
+    /// The saved default reply-token ceiling, or `None` when none was set.
+    pub fn max_tokens(&mut self) -> Option<u32> {
+        self.context
+            .kv_get(MAX_TOKENS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| String::from_utf8_lossy(&bytes).parse().ok())
     }
 
     /// The current configuration, as [`configure`] returns it.
@@ -391,6 +445,8 @@ impl<C: Context> ModelPlugin<C> {
             "base_url": base_url,
             "model": model,
             "models": models,
+            "temperature": self.temperature(),
+            "max_tokens": self.max_tokens(),
             "endpoint": format!("{base_url}/chat/completions"),
             "secret": API_KEY_SECRET,
         }))
@@ -500,12 +556,21 @@ impl<C: Context> ModelPlugin<C> {
     /// Missing capabilities surface as [`PluginError::PermissionDenied`]
     /// from the context's guards. This never panics.
     pub fn chat(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        let request: ChatCompletionRequest = serde_json::from_slice(input).map_err(|error| {
-            PluginError::invalid_input(
-                "model.chat",
-                format!("expected a chat completion request: {error}"),
-            )
-        })?;
+        let mut request: ChatCompletionRequest =
+            serde_json::from_slice(input).map_err(|error| {
+                PluginError::invalid_input(
+                    "model.chat",
+                    format!("expected a chat completion request: {error}"),
+                )
+            })?;
+        // Turn parameters the operator saved fill in only what the caller
+        // left out, so an explicit value in the request still wins.
+        if request.temperature.is_none() {
+            request.temperature = self.temperature();
+        }
+        if request.max_tokens.is_none() {
+            request.max_tokens = self.max_tokens();
+        }
         let body = serde_json::to_vec(&request).map_err(|error| PluginError::Internal {
             message: format!("encoding the chat request: {error}"),
         })?;
@@ -1193,5 +1258,66 @@ mod tests {
         // the chat an empty catalog.
         plugin.configure(br#"{"models":[]}"#).unwrap();
         assert_eq!(plugin.model_choices(), vec![DEFAULT_MODEL.to_string()]);
+    }
+
+    /// A context with everything `model.chat` touches: it logs, reads the
+    /// key, keeps the turn parameters and posts over HTTP.
+    fn chat_context() -> RecordingContext {
+        RecordingContext::with(vec![
+            Capability::Log,
+            Capability::Kv,
+            Capability::Secrets,
+            Capability::Http(vec!["*".to_string()]),
+        ])
+        .with_secret("sk-test-key")
+        .with_response(
+            200,
+            br#"{"choices":[{"message":{"role":"assistant","content":"hi"}}]}"#,
+        )
+    }
+
+    #[test]
+    fn saved_turn_parameters_fill_in_what_the_request_leaves_out() {
+        let mut plugin = ModelPlugin::new(chat_context());
+
+        let saved: Value = serde_json::from_slice(
+            &plugin
+                .configure(br#"{"temperature":0.7,"max_tokens":4096}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved["temperature"], json!(0.7));
+        assert_eq!(saved["max_tokens"], json!(4096));
+
+        // The saved values reach the wire when the caller omits them…
+        plugin.call("model.chat", input()).unwrap();
+        let sent: Value = serde_json::from_slice(&plugin.context.requests[0].body).unwrap();
+        assert_eq!(sent["temperature"], json!(0.7));
+        assert_eq!(sent["max_tokens"], json!(4096));
+
+        // …and a value the caller does send still wins.
+        plugin
+            .call(
+                "model.chat",
+                br#"{"messages":[{"role":"user","content":"hi"}],"temperature":1.5}"#,
+            )
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
+        assert_eq!(sent["temperature"], json!(1.5));
+        assert_eq!(sent["max_tokens"], json!(4096));
+    }
+
+    #[test]
+    fn turn_parameters_outside_the_openai_range_are_refused() {
+        let mut plugin = ModelPlugin::new(configured(""));
+
+        let error = plugin.configure(br#"{"temperature":3.5}"#).unwrap_err();
+        assert!(
+            error.to_string().contains("between 0 and 2"),
+            "got: {error}"
+        );
+
+        let error = plugin.configure(br#"{"max_tokens":0}"#).unwrap_err();
+        assert!(error.to_string().contains("greater than 0"), "got: {error}");
     }
 }
