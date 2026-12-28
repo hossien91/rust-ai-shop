@@ -55,6 +55,15 @@ pub const CONSUMER_SECRET_SECRET: &str = "wc_consumer_secret";
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 \
                                   (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
 
+/// Pages a `search` may scan (100 items per page, the WooCommerce maximum).
+/// A shop bigger than this still lists and filters normally; the search
+/// simply reports what it found in the first [`MAX_SEARCH_PAGES`] pages.
+const MAX_SEARCH_PAGES: usize = 5;
+
+/// Upper bound on the combinations `store.variations.generate` will create
+/// in one call, so a typo in an attribute cannot spawn thousands of rows.
+const MAX_VARIATION_COMBOS: usize = 100;
+
 /// One tool this plugin exposes to the agent / host.
 pub const TOOLS: &[Tool] = &[
     Tool::with_schema(
@@ -80,7 +89,9 @@ pub const TOOLS: &[Tool] = &[
     ),
     Tool::with_schema(
         "store.products.list",
-        "List products from the shop. Input (all optional): {\"page\":1,\"per_page\":10,\"search\":\"...\",\"status\":\"publish\"}. Output: the WooCommerce products array plus pagination.",
+        "List products from the shop. Input (all optional): {\"page\":1,\"per_page\":10,\"search\":\"...\",\"status\":\"publish\"}. \
+         `search` matches the product name OR the SKU (the shop's own search only knows names, so this one scans locally). \
+         Output: the WooCommerce products array plus pagination.",
         r#"{"type":"object","properties":{"page":{"type":"integer"},"per_page":{"type":"integer"},"search":{"type":"string"},"status":{"type":"string","enum":["publish","draft","pending","private"]}}}"#,
     ),
     Tool::with_schema(
@@ -91,17 +102,36 @@ pub const TOOLS: &[Tool] = &[
     Tool::with_schema(
         "store.products.create",
         "Create a product. Input: {\"name\":\"...\",\"type\":\"simple\",\"regular_price\":\"990000\",\"status\":\"publish\",\"description\":\"...\",\"images\":[...],\"categories\":[...],\"tags\":[...],\"stock_quantity\":10}. Output: the created product.",
-        r#"{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string"},"regular_price":{"type":"string"},"sale_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"},"short_description":{"type":"string"},"sku":{"type":"string"},"images":{"type":"array"},"categories":{"type":"array"},"tags":{"type":"array"},"stock_quantity":{"type":"integer"},"manage_stock":{"type":"boolean"},"stock_status":{"type":"string","enum":["instock","outofstock","onbackorder"]},"catalog_visibility":{"type":"string","enum":["visible","catalog","search","hidden"]}},"required":["name"]}"#,
+        r#"{"type":"object","properties":{"name":{"type":"string"},"type":{"type":"string"},"regular_price":{"type":"string"},"sale_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"},"short_description":{"type":"string"},"sku":{"type":"string"},"images":{"type":"array"},"categories":{"type":"array"},"attributes":{"type":"array","description":"[{\"name\":\"Color\",\"options\":[\"Red\",\"Blue\"],\"variation\":true}] for variable products"},"tags":{"type":"array"},"stock_quantity":{"type":"integer"},"manage_stock":{"type":"boolean"},"stock_status":{"type":"string","enum":["instock","outofstock","onbackorder"]},"catalog_visibility":{"type":"string","enum":["visible","catalog","search","hidden"]}},"required":["name"]}"#,
     ),
     Tool::with_schema(
         "store.products.update",
         "Update an existing product. Input: {\"id\":123, ...fields to change}. Output: the updated product.",
-        r#"{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"regular_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"},"tags":{"type":"array"},"stock_quantity":{"type":"integer"},"manage_stock":{"type":"boolean"},"stock_status":{"type":"string","enum":["instock","outofstock","onbackorder"]},"catalog_visibility":{"type":"string","enum":["visible","catalog","search","hidden"]}},"required":["id"]}"#,
+        r#"{"type":"object","properties":{"id":{"type":"integer"},"name":{"type":"string"},"type":{"type":"string"},"regular_price":{"type":"string"},"sale_price":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"},"short_description":{"type":"string"},"sku":{"type":"string"},"images":{"type":"array"},"categories":{"type":"array"},"attributes":{"type":"array"},"tags":{"type":"array"},"stock_quantity":{"type":"integer"},"manage_stock":{"type":"boolean"},"stock_status":{"type":"string","enum":["instock","outofstock","onbackorder"]},"catalog_visibility":{"type":"string","enum":["visible","catalog","search","hidden"]}},"required":["id"]}"#,
     ),
     Tool::with_schema(
         "store.products.delete",
         "Delete a product. Input: {\"id\":123}. Output: {\"deleted\":true,\"id\":123}.",
         r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.variations.list",
+        "List the variations of a variable product. Input: {\"id\":123}. Output: the WooCommerce variations array.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.variations.generate",
+        "Create every missing variation of a variable product from its `variation: true` \
+         attributes (one call, one approval). Input: {\"id\":123}. \
+         Output: {\"created\":n,\"total_combinations\":m}.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "store.variations.update",
+        "Update one variation of a variable product (price, stock or image). \
+         Input: {\"id\":123,\"variation_id\":456,\"regular_price\":\"990000\",\"stock_quantity\":5,\"image\":{\"id\":789}}. \
+         Output: the updated variation.",
+        r#"{"type":"object","properties":{"id":{"type":"integer"},"variation_id":{"type":"integer"},"regular_price":{"type":"string"},"sale_price":{"type":"string"},"sku":{"type":"string"},"status":{"type":"string"},"description":{"type":"string"},"stock_quantity":{"type":"integer"},"manage_stock":{"type":"boolean"},"stock_status":{"type":"string","enum":["instock","outofstock","onbackorder"]},"image":{"type":"object"}},"required":["id","variation_id"]}"#,
     ),
     Tool::with_schema(
         "store.media.upload",
@@ -113,8 +143,10 @@ pub const TOOLS: &[Tool] = &[
     ),
     Tool::with_schema(
         "store.orders.list",
-        "List orders. Input (all optional): {\"page\":1,\"per_page\":10,\"status\":\"processing\"}. Output: the WooCommerce orders array plus pagination.",
-        r#"{"type":"object","properties":{"page":{"type":"integer"},"per_page":{"type":"integer"},"status":{"type":"string"}}}"#,
+        "List orders. Input (all optional): {\"page\":1,\"per_page\":10,\"status\":\"processing\",\"search\":\"...\"}. \
+         `search` matches the order number, the order id, or the customer's name, phone or email. \
+         Output: the WooCommerce orders array plus pagination.",
+        r#"{"type":"object","properties":{"page":{"type":"integer"},"per_page":{"type":"integer"},"status":{"type":"string"},"search":{"type":"string"}}}"#,
     ),
     Tool::with_schema(
         "store.orders.get",
@@ -365,6 +397,41 @@ impl<C: Context> StoreWooPlugin<C> {
         out
     }
 
+    /// Page through a collection endpoint and collect the items `keep`
+    /// accepts. The request's `status` filter is preserved; `page` /
+    /// `per_page` belong to the scan itself (100 per page, the WooCommerce
+    /// maximum), and the scan stops at [`MAX_SEARCH_PAGES`] pages or at the
+    /// first short page.
+    fn scan_pages(
+        &mut self,
+        resource: &str,
+        request: &Value,
+        keep: impl Fn(&Value) -> bool,
+    ) -> Result<Vec<Value>, PluginError> {
+        let mut out = Vec::new();
+        for page in 1..=MAX_SEARCH_PAGES {
+            let mut query = format!("page={page}&per_page=100");
+            if let Some(status) = request.get("status").and_then(Value::as_str) {
+                query.push_str(&format!("&status={}", Self::encode(status)));
+            }
+            let value =
+                self.woo_request(HttpMethod::Get, &format!("{resource}?{query}"), false, None)?;
+            let Some(items) = value.as_array() else {
+                break;
+            };
+            let batch = items.len();
+            for item in items {
+                if keep(item) {
+                    out.push(item.clone());
+                }
+            }
+            if batch < 100 {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     /// Build a query string from optional page / per_page / search / status.
     fn list_query(request: &Value) -> String {
         let mut parts = Vec::new();
@@ -416,6 +483,13 @@ impl<C: Context> StoreWooPlugin<C> {
             "store.orders.update" => self.orders_update(input),
             "store.inventory.update" => self.inventory_update(input),
             "store.categories.list" => self.categories_list(),
+            "store.variations.list" => self.variations_list(input),
+            "store.variations.generate" => self.variations_generate(input),
+            "store.variations.update" => self.variations_update(input),
+            "store.customers.list" => self.customers_list(input),
+            "store.customers.get" => self.customers_get(input),
+            "store.coupons.list" => self.coupons_list(input),
+            "store.coupons.get" => self.coupons_get(input),
             other => Err(unsupported(other)),
         }
     }
@@ -567,6 +641,28 @@ impl<C: Context> StoreWooPlugin<C> {
     /// List products.
     fn products_list(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let request = Self::parse(input, "store.products.list")?;
+        // With `search`, page through the shop locally and match name OR
+        // SKU: WooCommerce's own `search` only looks at the title, so
+        // typing an SKU used to find nothing.
+        if let Some(term) = request.get("search").and_then(Value::as_str) {
+            let term = term.trim().to_lowercase();
+            if !term.is_empty() {
+                let matches = self.scan_pages("products", &request, |product| {
+                    let name = product
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let sku = product
+                        .get("sku")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    name.contains(&term) || sku.contains(&term)
+                })?;
+                return Ok(serde_json::to_vec(&Value::Array(matches)).unwrap_or_default());
+            }
+        }
         let query = Self::list_query(&request);
         let path = if query.is_empty() {
             "products".to_string()
@@ -686,6 +782,37 @@ impl<C: Context> StoreWooPlugin<C> {
     /// List orders.
     fn orders_list(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let request = Self::parse(input, "store.orders.list")?;
+        // With `search`, scan locally and match order number, id, or the
+        // customer's name / phone / email — WooCommerce's own `search` does
+        // not reliably cover the billing phone.
+        if let Some(term) = request.get("search").and_then(Value::as_str) {
+            let term = term.trim().to_lowercase();
+            if !term.is_empty() {
+                let matches = self.scan_pages("orders", &request, |order| {
+                    let number = order
+                        .get("number")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_lowercase();
+                    let id = order.get("id").map(|v| v.to_string()).unwrap_or_default();
+                    let billing = order.get("billing");
+                    let field = |key: &str| {
+                        billing
+                            .and_then(|b| b.get(key))
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_lowercase()
+                    };
+                    number.contains(&term)
+                        || id.contains(&term)
+                        || field("first_name").contains(&term)
+                        || field("last_name").contains(&term)
+                        || field("phone").contains(&term)
+                        || field("email").contains(&term)
+                })?;
+                return Ok(serde_json::to_vec(&Value::Array(matches)).unwrap_or_default());
+            }
+        }
         let query = Self::list_query(&request);
         let path = if query.is_empty() {
             "orders".to_string()
@@ -766,6 +893,245 @@ impl<C: Context> StoreWooPlugin<C> {
         let value = self.woo_request(HttpMethod::Get, "products/categories", false, None)?;
         Ok(serde_json::to_vec(&value).unwrap_or_default())
     }
+
+    /// List the variations of a variable product.
+    fn variations_list(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.variations.list")?;
+        let id = Self::require_id(&request, "store.variations.list")?;
+        let value = self.woo_request(
+            HttpMethod::Get,
+            &format!("products/{id}/variations?per_page=100"),
+            false,
+            None,
+        )?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Create every missing variation of a variable product in one call.
+    ///
+    /// Reads the product's `variation: true` attributes, builds the
+    /// cartesian product of their options, and POSTs one variation per
+    /// combination that does not exist yet — so the whole "generate"
+    /// step of the product form needs a single approval instead of one
+    /// per row. Prices and stock are set afterwards with
+    /// `store.variations.update`.
+    fn variations_generate(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.variations.generate")?;
+        let id = Self::require_id(&request, "store.variations.generate")?;
+        let product = self.woo_request(HttpMethod::Get, &format!("products/{id}"), false, None)?;
+        let attributes: Vec<(String, Vec<String>)> = product
+            .get("attributes")
+            .and_then(Value::as_array)
+            .map(|attrs| {
+                attrs
+                    .iter()
+                    .filter(|attribute| {
+                        attribute
+                            .get("variation")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false)
+                    })
+                    .filter_map(|attribute| {
+                        let name = attribute.get("name")?.as_str()?.to_string();
+                        let options: Vec<String> = attribute
+                            .get("options")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(|option| option.as_str().map(str::to_string))
+                            .collect();
+                        if options.is_empty() {
+                            None
+                        } else {
+                            Some((name, options))
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if attributes.is_empty() {
+            return Err(PluginError::invalid_input(
+                "store.variations.generate",
+                "no variation attributes on this product; set `type` to \"variable\" and give \
+                 an attribute `variation: true` with its options first",
+            ));
+        }
+
+        // The cartesian product of the option lists.
+        let mut combos: Vec<Vec<(String, String)>> = vec![Vec::new()];
+        for (name, options) in &attributes {
+            if combos.len() * options.len() > MAX_VARIATION_COMBOS {
+                return Err(PluginError::invalid_input(
+                    "store.variations.generate",
+                    format!(
+                        "more than {MAX_VARIATION_COMBOS} combinations; split the product \
+                         into smaller ones"
+                    ),
+                ));
+            }
+            let mut next = Vec::with_capacity(combos.len() * options.len());
+            for prefix in &combos {
+                for option in options {
+                    let mut row = prefix.clone();
+                    row.push((name.clone(), option.clone()));
+                    next.push(row);
+                }
+            }
+            combos = next;
+        }
+
+        // Existing variations, keyed by their sorted attribute pairs, so
+        // re-running generate only adds what is missing.
+        let existing = self.woo_request(
+            HttpMethod::Get,
+            &format!("products/{id}/variations?per_page=100"),
+            false,
+            None,
+        )?;
+        let have: Vec<String> = existing
+            .as_array()
+            .map(|variations| {
+                variations
+                    .iter()
+                    .filter_map(|variation| {
+                        let attrs = variation.get("attributes")?.as_array()?;
+                        let mut parts: Vec<String> = attrs
+                            .iter()
+                            .filter_map(|attribute| {
+                                Some(format!(
+                                    "{}={}",
+                                    attribute.get("name")?.as_str()?,
+                                    attribute.get("option")?.as_str()?
+                                ))
+                            })
+                            .collect();
+                        parts.sort();
+                        Some(parts.join("|"))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut created = 0usize;
+        for combo in &combos {
+            let mut parts: Vec<String> = combo
+                .iter()
+                .map(|(name, option)| format!("{name}={option}"))
+                .collect();
+            parts.sort();
+            if have.contains(&parts.join("|")) {
+                continue;
+            }
+            let body = json!({
+                "status": "publish",
+                "attributes": combo
+                    .iter()
+                    .map(|(name, option)| json!({ "name": name, "option": option }))
+                    .collect::<Vec<_>>(),
+            });
+            self.woo_request(
+                HttpMethod::Post,
+                &format!("products/{id}/variations"),
+                false,
+                Some(&body),
+            )?;
+            created += 1;
+        }
+
+        Ok(serde_json::to_vec(&json!({
+            "created": created,
+            "total_combinations": combos.len(),
+        }))
+        .unwrap_or_default())
+    }
+
+    /// Update one variation (price, stock, image, …).
+    fn variations_update(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.variations.update")?;
+        let id = Self::require_id(&request, "store.variations.update")?;
+        let variation_id = request
+            .get("variation_id")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| {
+                PluginError::invalid_input("store.variations.update", "missing `variation_id`")
+            })?;
+        let mut body = json!({});
+        copy_fields(&request, &mut body, VARIATION_FIELDS);
+        // A variation's image is `{"id": …}`, passed through as-is.
+        if let Some(image) = request.get("image") {
+            body["image"] = image.clone();
+        }
+        if body.as_object().map(|f| f.is_empty()).unwrap_or(true) {
+            return Err(PluginError::invalid_input(
+                "store.variations.update",
+                "no fields to update; pass at least one of regular_price, sale_price, \
+                 stock_quantity, stock_status, status or image",
+            ));
+        }
+        let value = self.woo_request(
+            HttpMethod::Put,
+            &format!("products/{id}/variations/{variation_id}"),
+            false,
+            Some(&body),
+        )?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// List customers (page / per_page / status passthrough).
+    fn customers_list(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.customers.list")?;
+        let query = Self::list_query(&request);
+        let path = if query.is_empty() {
+            "customers".to_string()
+        } else {
+            format!("customers?{query}")
+        };
+        let value = self.woo_request(HttpMethod::Get, &path, false, None)?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Get one customer by id.
+    fn customers_get(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.customers.get")?;
+        let id = Self::require_id(&request, "store.customers.get")?;
+        let value = self.woo_request(HttpMethod::Get, &format!("customers/{id}"), false, None)?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// List coupons (page / per_page / status passthrough).
+    fn coupons_list(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.coupons.list")?;
+        let query = Self::list_query(&request);
+        let path = if query.is_empty() {
+            "coupons".to_string()
+        } else {
+            format!("coupons?{query}")
+        };
+        let value = self.woo_request(HttpMethod::Get, &path, false, None)?;
+        Ok(serde_json::to_vec(&value).unwrap_or_default())
+    }
+
+    /// Get one coupon by its code (WooCommerce answers with an array).
+    fn coupons_get(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = Self::parse(input, "store.coupons.get")?;
+        let code = request
+            .get("code")
+            .and_then(Value::as_str)
+            .filter(|code| !code.is_empty())
+            .ok_or_else(|| PluginError::invalid_input("store.coupons.get", "missing `code`"))?;
+        let value = self.woo_request(
+            HttpMethod::Get,
+            &format!("coupons?code={}", Self::encode(code)),
+            false,
+            None,
+        )?;
+        match value.as_array().and_then(|coupons| coupons.first()) {
+            Some(coupon) => Ok(serde_json::to_vec(coupon).unwrap_or_default()),
+            None => Err(PluginError::Host {
+                operation: "store.coupons.get",
+                message: format!("no coupon with code `{code}`"),
+            }),
+        }
+    }
 }
 
 /// Product fields copied from the input into the request body.
@@ -784,11 +1150,24 @@ const PRODUCT_FIELDS: &[&str] = &[
     "length",
     "images",
     "categories",
+    "attributes",
     "tags",
     "stock_quantity",
     "manage_stock",
     "stock_status",
     "catalog_visibility",
+];
+
+/// Variation fields copied from the input into a variation request body.
+const VARIATION_FIELDS: &[&str] = &[
+    "regular_price",
+    "sale_price",
+    "sku",
+    "status",
+    "description",
+    "stock_quantity",
+    "manage_stock",
+    "stock_status",
 ];
 
 /// Order fields copied from the input into the request body.
@@ -1088,14 +1467,11 @@ mod tests {
             )
             .unwrap();
         let out = plugin
-            .call(
-                "store.products.list",
-                br#"{"page":1,"per_page":5,"search":"hat"}"#,
-            )
+            .call("store.products.list", br#"{"page":1,"per_page":5}"#)
             .unwrap();
         let value: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(value[0]["name"], "Hat");
-        // The request went to the WooCommerce products endpoint with the query.
+        // Without `search` the request is the plain passthrough query.
         let ctx = plugin.context;
         assert!(ctx.requests.iter().any(|(method, url, _, _)| {
             method == "Get"
@@ -1103,8 +1479,112 @@ mod tests {
                 && url.contains("/wp-json/wc/v3/products")
                 && url.contains("page=1")
                 && url.contains("per_page=5")
-                && url.contains("search=hat")
         }));
+    }
+
+    #[test]
+    fn products_search_matches_name_and_sku() {
+        // WooCommerce's own search only knows names, so `search` scans the
+        // shop locally: two products, one matched by name, one by SKU.
+        let ctx = TestContext::new().with_response(json!([
+            { "id": 1, "name": "Hat", "sku": "HAT-1" },
+            { "id": 2, "name": "Belt", "sku": "hat-99" },
+            { "id": 3, "name": "Belt", "sku": "BLT-3" },
+        ]));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin
+            .call("store.products.list", br#"{"search":"hat"}"#)
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        let ids: Vec<i64> = value
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(ids, vec![1, 2], "name match and case-insensitive SKU match");
+        // The scan goes through the plain endpoint with its own paging.
+        let ctx = plugin.context;
+        assert!(
+            ctx.requests.iter().any(|(_, url, _, _)| {
+                url.contains("/wp-json/wc/v3/products?page=1&per_page=100")
+            })
+        );
+        assert!(
+            !ctx.requests
+                .iter()
+                .any(|(_, url, _, _)| url.contains("search=")),
+            "the local scan must not pre-filter by the shop's own search"
+        );
+    }
+
+    #[test]
+    fn products_search_with_no_match_returns_empty() {
+        let ctx = TestContext::new().with_response(json!([
+            { "id": 3, "name": "Belt", "sku": "BLT-3" },
+        ]));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin
+            .call("store.products.list", br#"{"search":"hat"}"#)
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value.as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn orders_search_matches_number_name_and_phone() {
+        let ctx = TestContext::new().with_response(json!([
+            {
+                "id": 7,
+                "number": "1042",
+                "billing": { "first_name": "Ali", "last_name": "Rezaei", "phone": "09121234567" }
+            },
+            {
+                "id": 8,
+                "number": "1043",
+                "billing": { "first_name": "Sara", "last_name": "Karimi", "phone": "09359998877" }
+            },
+        ]));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+
+        // By phone number.
+        let out = plugin
+            .call("store.orders.list", br#"{"search":"0912"}"#)
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value[0]["id"], 7);
+
+        // By order number.
+        let out = plugin
+            .call("store.orders.list", br#"{"search":"1043"}"#)
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value[0]["id"], 8);
+
+        // By customer name (case-insensitive).
+        let out = plugin
+            .call("store.orders.list", br#"{"search":"sara"}"#)
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value[0]["id"], 8);
     }
 
     #[test]
@@ -1347,5 +1827,171 @@ mod tests {
         let text = String::from_utf8_lossy(&out);
         assert!(!text.contains("ck_"), "consumer key leaked: {text}");
         assert!(!text.contains("cs_"), "consumer secret leaked: {text}");
+    }
+
+    #[test]
+    fn variations_generate_creates_missing_combinations() {
+        // One canned response serves every hop: the product read carries the
+        // attributes, the variations read is not an array (so nothing is
+        // considered existing), and each POST echoes it back.
+        let ctx = TestContext::new().with_response(json!({
+            "id": 12,
+            "type": "variable",
+            "attributes": [
+                { "name": "Color", "options": ["Red", "Blue"], "variation": true },
+                { "name": "Size", "options": ["S", "M"], "variation": true },
+            ],
+        }));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin
+            .call("store.variations.generate", br#"{"id":12}"#)
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["total_combinations"], 4);
+        assert_eq!(value["created"], 4);
+
+        let ctx = plugin.context;
+        let posts: Vec<&Vec<u8>> = ctx
+            .requests
+            .iter()
+            .filter(|(method, url, _, _)| {
+                method == "Post" && url.contains("/products/12/variations")
+            })
+            .map(|(_, _, _, body)| body)
+            .collect();
+        assert_eq!(posts.len(), 4, "one POST per combination");
+        let first: Value = serde_json::from_slice(posts[0]).unwrap();
+        assert_eq!(first["status"], "publish");
+        assert!(!first["attributes"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn variations_generate_without_variation_attributes_is_rejected() {
+        let ctx = TestContext::new().with_response(json!({
+            "id": 12,
+            "type": "simple",
+            "attributes": [],
+        }));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let err = plugin
+            .call("store.variations.generate", br#"{"id":12}"#)
+            .unwrap_err();
+        assert!(matches!(err, PluginError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn variations_update_sends_fields_to_the_variation_endpoint() {
+        let ctx = TestContext::new().with_response(json!({
+            "id": 456,
+            "regular_price": "990000",
+            "stock_quantity": 5,
+            "image": { "id": 789 },
+        }));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin
+            .call(
+                "store.variations.update",
+                br#"{"id":12,"variation_id":456,"regular_price":"990000","stock_quantity":5,"image":{"id":789}}"#,
+            )
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["id"], 456);
+
+        let ctx = plugin.context;
+        assert!(ctx.requests.iter().any(|(method, url, _, body)| {
+            method == "Put"
+                && url.contains("/products/12/variations/456")
+                && serde_json::from_slice::<Value>(body)
+                    .map(|b| {
+                        b["regular_price"] == "990000"
+                            && b["stock_quantity"] == 5
+                            && b["image"]["id"] == 789
+                    })
+                    .unwrap_or(false)
+        }));
+    }
+
+    #[test]
+    fn variations_update_without_fields_is_rejected() {
+        let ctx = TestContext::new().with_response(json!({ "id": 456 }));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let err = plugin
+            .call(
+                "store.variations.update",
+                br#"{"id":12,"variation_id":456}"#,
+            )
+            .unwrap_err();
+        assert!(matches!(err, PluginError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn coupons_get_returns_the_first_match_for_a_code() {
+        let ctx = TestContext::new()
+            .with_response(json!([{ "id": 3, "code": "SUMMER20", "amount": "20" }]));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin
+            .call("store.coupons.get", br#"{"code":"SUMMER20"}"#)
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["code"], "SUMMER20");
+        let ctx = plugin.context;
+        assert!(
+            ctx.requests
+                .iter()
+                .any(|(_, url, _, _)| url.contains("coupons?code=SUMMER20"))
+        );
+    }
+
+    #[test]
+    fn customers_list_passes_the_query_through() {
+        let ctx = TestContext::new().with_response(json!([{ "id": 9, "email": "a@b.c" }]));
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin
+            .call("store.customers.list", br#"{"page":2,"per_page":20}"#)
+            .unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value[0]["id"], 9);
+        let ctx = plugin.context;
+        assert!(
+            ctx.requests.iter().any(|(_, url, _, _)| {
+                url.contains("/wp-json/wc/v3/customers?page=2&per_page=20")
+            })
+        );
     }
 }

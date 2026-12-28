@@ -17,6 +17,8 @@ write_tools = [
     "store.orders.create",
     "store.orders.update",
     "store.inventory.update",
+    "store.variations.generate",
+    "store.variations.update",
 ]
 
 # HTTP routes the bridge serves for this plugin. The bridge owns the socket;
