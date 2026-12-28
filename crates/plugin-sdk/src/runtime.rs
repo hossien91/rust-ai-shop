@@ -192,6 +192,13 @@ pub trait RuntimeServices: Send + Sync {
         Vec::new()
     }
 
+    /// The service roles the bridge currently publishes. Read-only
+    /// discovery for an orchestrator (the agent's catalog of what it may
+    /// call); no capability beyond the caller's own sandbox.
+    fn list_services(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Get system information (OS, arch, hostname). Read-only, no capability.
     fn system_info(&self) -> crate::SystemInfo {
         crate::SystemInfo {

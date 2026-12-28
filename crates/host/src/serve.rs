@@ -313,7 +313,10 @@ impl Default for Approvals {
 
 /// A [`ToolBackend`] backed by one loaded WASM plugin instance.
 pub struct WasmBridge {
-    instance: Mutex<Box<dyn PluginInstance>>,
+    /// The running instance, behind a shared handle: the service bridge
+    /// publishes the same mutex under the plugin's roles so `call_service`
+    /// and `POST /call` serialize onto one instance (extism needs `&mut`).
+    instance: Arc<Mutex<Box<dyn PluginInstance>>>,
     /// The plugin id from `plugin.toml` — what `providers.json` names when
     /// the operator picks between two plugins that expose the same tool.
     plugin_id: String,
@@ -356,6 +359,29 @@ impl WasmBridge {
         data_dir: &Path,
         secrets: Arc<dyn plugin_sdk::Secrets>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        // Built-in services (log, storage, secrets) under `data_dir`. Secrets
+        // come from the environment (`AISHOP_SECRET_<NAME>`) so a real store's
+        // consumer key/secret never live in the manifest or in code.
+        let registry = kernel::Registry::new();
+        let options = crate::builtin::InstallOptions {
+            secrets,
+            ..crate::builtin::InstallOptions::default()
+        };
+        let builtins = crate::builtin::install_with(&registry, data_dir, options)?;
+        let services: Arc<dyn RuntimeServices> =
+            Arc::new(crate::runtime::BuiltinsServices::new(builtins));
+        Self::load_with_services(plugin_dir, services)
+    }
+
+    /// [`load_with_secrets`] with the services object the instance runs
+    /// under. `PluginRouter::load_all` builds ONE of these for every
+    /// bundle: one builtins install (shared log/kv) and — the part the
+    /// agent depends on — one service bridge, so `call_service` from one
+    /// plugin reaches the others instead of an empty per-plugin bridge.
+    pub fn load_with_services(
+        plugin_dir: &Path,
+        services: Arc<dyn RuntimeServices>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let manifest_text = std::fs::read_to_string(plugin_dir.join("plugin.toml"))?;
         let manifest: Manifest = toml::from_str(&manifest_text)?;
         // Bridge-level manifest field the kernel does not model: which tools
@@ -391,18 +417,6 @@ impl WasmBridge {
                     .collect()
             })
             .unwrap_or_default();
-
-        // Built-in services (log, storage, secrets) under `data_dir`. Secrets
-        // come from the environment (`AISHOP_SECRET_<NAME>`) so a real store's
-        // consumer key/secret never live in the manifest or in code.
-        let registry = kernel::Registry::new();
-        let options = crate::builtin::InstallOptions {
-            secrets,
-            ..crate::builtin::InstallOptions::default()
-        };
-        let builtins = crate::builtin::install_with(&registry, data_dir, options)?;
-        let services: Arc<dyn RuntimeServices> =
-            Arc::new(crate::runtime::BuiltinsServices::new(builtins));
 
         // The WASM module: the shipped `plugin.wasm`, or the cargo artifact.
         let artifact = format!("{}.wasm", manifest.id.as_str().replace('-', "_"));
@@ -445,7 +459,7 @@ impl WasmBridge {
             .map(|role| format!("{role}.tools.list"))
             .unwrap_or_else(|| format!("{}.tools.list", manifest.id.as_str()));
         Ok(Self {
-            instance: Mutex::new(instance),
+            instance: Arc::new(Mutex::new(instance)),
             plugin_id: manifest.id.as_str().to_string(),
             roles: manifest.provides.keys().cloned().collect(),
             tools_tool,
@@ -457,7 +471,7 @@ impl WasmBridge {
     /// Build a bridge from an already-constructed instance (for tests).
     pub fn from_instance(instance: Box<dyn PluginInstance>, tools_tool: impl Into<String>) -> Self {
         Self {
-            instance: Mutex::new(instance),
+            instance: Arc::new(Mutex::new(instance)),
             plugin_id: String::new(),
             roles: Vec::new(),
             tools_tool: tools_tool.into(),
@@ -474,6 +488,12 @@ impl WasmBridge {
     /// Roles the plugin provides, from the `provides` table.
     pub fn roles(&self) -> &[String] {
         &self.roles
+    }
+
+    /// A shared handle to the running instance — what the service bridge
+    /// wraps in an [`InstanceToolService`] under this plugin's roles.
+    fn instance_handle(&self) -> Arc<Mutex<Box<dyn PluginInstance>>> {
+        Arc::clone(&self.instance)
     }
 
     /// Declare which plugin this bridge serves and what roles it provides
@@ -538,6 +558,27 @@ impl ToolBackend for WasmBridge {
     }
 }
 
+/// A [`plugin_sdk::ToolService`] over one loaded bridge's instance — what
+/// the service bridge publishes under a role so a plugin's
+/// `call_service("store", …)` lands on the same WASM instance (and the
+/// same provider choice) as `POST /call`.
+struct InstanceToolService {
+    instance: Arc<Mutex<Box<dyn PluginInstance>>>,
+}
+
+impl plugin_sdk::ToolService for InstanceToolService {
+    fn call(&self, tool: &str, input: &[u8]) -> Result<Vec<u8>, plugin_sdk::PluginError> {
+        let mut instance = self
+            .instance
+            .lock()
+            .map_err(|error| plugin_sdk::PluginError::Host {
+                operation: "call_service",
+                message: error.to_string(),
+            })?;
+        instance.call(tool, input)
+    }
+}
+
 /// A [`ToolBackend`] that fans a tool call out to whichever loaded plugin
 /// provides it.
 ///
@@ -561,6 +602,10 @@ pub struct PluginRouter {
     providers: std::sync::RwLock<HashMap<String, String>>,
     /// Where [`PROVIDERS_FILE`] lives.
     data_dir: std::path::PathBuf,
+    /// The services object every bundle in [`load_all`](Self::load_all)
+    /// runs under — its service bridge is where
+    /// [`publish_services`](Self::publish_services) registers the roles.
+    services: Arc<crate::runtime::BuiltinsServices>,
 }
 
 impl PluginRouter {
@@ -593,13 +638,30 @@ impl PluginRouter {
             .into());
         }
 
+        // ONE services object for every bundle: one builtins install
+        // (shared log/kv) and — what `agent.run` on a phone needs — ONE
+        // service bridge, so a plugin's `call_service` reaches the other
+        // bundles. Per-bridge services would hand each plugin its own
+        // empty bridge and the agent could never reach `model`/`store`.
+        let registry = kernel::Registry::new();
+        let builtins = crate::builtin::install_with(
+            &registry,
+            data_dir,
+            crate::builtin::InstallOptions {
+                secrets,
+                ..crate::builtin::InstallOptions::default()
+            },
+        )?;
+        let shared = Arc::new(crate::runtime::BuiltinsServices::new(builtins));
+        let services: Arc<dyn RuntimeServices> = shared.clone();
+
         let mut bridges = Vec::with_capacity(dirs.len());
         let mut listed_all: Vec<Vec<Value>> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
         let mut warnings: Vec<String> = Vec::new();
         let dir_count = dirs.len();
         for dir in dirs {
-            let bridge = match WasmBridge::load_with_secrets(&dir, data_dir, secrets.clone()) {
+            let bridge = match WasmBridge::load_with_services(&dir, services.clone()) {
                 Ok(bridge) => bridge,
                 Err(error) => {
                     skipped.push(format!("{}: {error}", dir.display()));
@@ -642,16 +704,18 @@ impl PluginRouter {
             .into());
         }
         let (index, tools) = index_tools(listed_all);
-        Ok((
-            Self {
-                bridges,
-                index,
-                tools,
-                providers: std::sync::RwLock::new(read_providers(data_dir)),
-                data_dir: data_dir.to_path_buf(),
-            },
-            skipped,
-        ))
+        let router = Self {
+            bridges,
+            index,
+            tools,
+            providers: std::sync::RwLock::new(read_providers(data_dir)),
+            data_dir: data_dir.to_path_buf(),
+            services: shared,
+        };
+        // Publish the roles now that the winners are known: this is what
+        // the agent's `tool.call` reaches through `call_service`.
+        router.publish_services();
+        Ok((router, skipped))
     }
 
     /// Build a router from bridges that are already loaded, indexing their
@@ -669,13 +733,22 @@ impl PluginRouter {
         }
         let listed_all: Vec<Vec<Value>> = bridges.iter().map(WasmBridge::tools).collect();
         let (index, tools) = index_tools(listed_all);
-        Ok(Self {
+        let registry = kernel::Registry::new();
+        let builtins = crate::builtin::install_with(
+            &registry,
+            &data_dir,
+            crate::builtin::InstallOptions::default(),
+        )?;
+        let router = Self {
             bridges,
             index,
             tools,
             providers: std::sync::RwLock::new(read_providers(&data_dir)),
             data_dir,
-        })
+            services: Arc::new(crate::runtime::BuiltinsServices::new(builtins)),
+        };
+        router.publish_services();
+        Ok(router)
     }
 
     /// The bridge that owns `tool`.
@@ -704,6 +777,69 @@ impl PluginRouter {
             }
         }
         candidates.last().copied()
+    }
+
+    /// The bridge that currently owns `role`: the saved provider choice
+    /// when it provides the role, otherwise the last one in load order —
+    /// the same rule [`choose`](Self::choose) applies to a tool.
+    fn role_winner(&self, role: &str) -> Option<usize> {
+        let candidates: Vec<usize> = self
+            .bridges
+            .iter()
+            .enumerate()
+            .filter(|(_, bridge)| bridge.roles().iter().any(|item| item == role))
+            .map(|(position, _)| position)
+            .collect();
+        match candidates.len() {
+            0 => None,
+            1 => Some(candidates[0]),
+            _ => {
+                let providers = self
+                    .providers
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(plugin_id) = providers.get(role)
+                    && let Some(position) = candidates
+                        .iter()
+                        .copied()
+                        .find(|&position| self.bridges[position].plugin_id() == plugin_id)
+                {
+                    Some(position)
+                } else {
+                    candidates.last().copied()
+                }
+            }
+        }
+    }
+
+    /// Publish `role`'s winner on the service bridge, so a plugin's
+    /// `call_service("<role>", …)` reaches the same instance — and the
+    /// same [`select_provider`](ToolBackend::select_provider) choice —
+    /// as `POST /call`.
+    fn publish_role(&self, role: &str) {
+        let Some(position) = self.role_winner(role) else {
+            return;
+        };
+        let service = Arc::new(InstanceToolService {
+            instance: self.bridges[position].instance_handle(),
+        });
+        self.services.bridge().provide(role, service);
+    }
+
+    /// Publish every role this router serves — once after load, and again
+    /// whenever the operator switches a provider.
+    fn publish_services(&self) {
+        let mut roles: Vec<&str> = Vec::new();
+        for bridge in &self.bridges {
+            for role in bridge.roles() {
+                if !roles.contains(&role.as_str()) {
+                    roles.push(role.as_str());
+                }
+            }
+        }
+        for role in roles {
+            self.publish_role(role);
+        }
     }
 }
 
@@ -801,6 +937,10 @@ impl ToolBackend for PluginRouter {
         std::fs::write(&path, text)
             .map_err(|error| format!("writing {}: {error}", path.display()))?;
         drop(providers);
+
+        // The bridge must follow the choice: the role's new winner takes
+        // over the service so `call_service` agrees with `POST /call`.
+        self.publish_role(role);
 
         Ok(self.providers())
     }

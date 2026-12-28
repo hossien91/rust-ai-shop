@@ -402,6 +402,25 @@ impl WasmInstance {
             );
         }
 
+        // host_list_services(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
+        {
+            let services = services.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_list_services",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_list_services_impl(plugin, &services, args));
+                    Ok(())
+                },
+            );
+        }
+
         let plugin = builder.build().map_err(|error| PluginError::Host {
             operation: "instantiate",
             message: error.to_string(),
@@ -545,6 +564,17 @@ impl ServiceBridge {
             .expect("service bridge lock")
             .get(service)
             .cloned()
+    }
+
+    /// Every service name the bridge currently publishes, sorted — what
+    /// `host_list_services` answers an orchestrator with.
+    pub fn services(&self) -> Vec<String> {
+        self.0
+            .read()
+            .expect("service bridge lock")
+            .keys()
+            .cloned()
+            .collect()
     }
 }
 
@@ -770,6 +800,12 @@ impl RuntimeServices for BuiltinsServices {
         // file only ever grows.
         let start = entries.len().saturating_sub(limit);
         entries.into_iter().skip(start).collect()
+    }
+
+    fn list_services(&self) -> Vec<String> {
+        // Every role the bridge publishes — what `host_list_services`
+        // hands an orchestrator so it can build its tool catalog.
+        self.bridge.services()
     }
 
     fn system_info(&self) -> plugin_sdk::SystemInfo {
@@ -1505,6 +1541,29 @@ fn host_log_read_impl(
         })).collect::<Vec<_>>(),
     })
     .to_string();
+    match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
+        Ok(_written) => result.len() as i64,
+        Err(error) => fail_neg(plugin, Status::Error as i32, error),
+    }
+}
+
+/// `host_list_services`: the service roles the bridge publishes right now.
+///
+/// Discovery for an orchestrator (`agent`): answers
+/// `{"services":["model","store",...]}` so the guest can build its own
+/// tool catalog (`<service>.tools.list` through `call_service`) instead of
+/// the host pushing one in. Read-only, so no capability — the same rule
+/// `host_system` follows.
+fn host_list_services_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    args: &[Val],
+) -> i64 {
+    // args[0..2] are the ABI request (ptr/len, ignored: the list takes no
+    // input) plus the out pair.
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    let result = serde_json::json!({ "services": services.list_services() }).to_string();
     match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
         Ok(_written) => result.len() as i64,
         Err(error) => fail_neg(plugin, Status::Error as i32, error),

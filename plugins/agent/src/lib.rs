@@ -146,6 +146,11 @@ pub enum BuiltinTool {
     MemorySet,
     /// `memory.get`: read a value back from the session namespace.
     MemoryGet,
+    /// `tool.call`: run any tool of any service the bridge publishes —
+    /// the shop, the filesystem, the shell, the logs, the model.
+    ToolCall,
+    /// `tool.list`: the live catalog of services and their tools.
+    ToolList,
 }
 
 impl BuiltinTool {
@@ -154,6 +159,8 @@ impl BuiltinTool {
         match name {
             "memory.set" => Some(Self::MemorySet),
             "memory.get" => Some(Self::MemoryGet),
+            "tool.call" => Some(Self::ToolCall),
+            "tool.list" => Some(Self::ToolList),
             _ => None,
         }
     }
@@ -181,6 +188,24 @@ impl BuiltinTool {
                     "properties": {"key": {"type": "string"}},
                     "required": ["key"],
                 }),
+            ),
+            Self::ToolCall => function_tool(
+                "tool.call",
+                "Run a tool of another plugin through the host's service bridge: the shop, files, shell, logs, system info. Returns the tool's own JSON answer; a refusal or failure comes back as {\"error\": ...} so you can adapt.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "service": {"type": "string", "description": "The service role the tool belongs to: store, fs, shell, logs, system, model, storage, ... (see tool.list)."},
+                        "tool": {"type": "string", "description": "The full tool name, e.g. store.products.create or logs.read."},
+                        "input": {"description": "The JSON arguments that tool expects."},
+                    },
+                    "required": ["service", "tool"],
+                }),
+            ),
+            Self::ToolList => function_tool(
+                "tool.list",
+                "List every service the host publishes and the tools each one offers — the catalog tool.call is built from.",
+                json!({"type": "object", "properties": {}}),
             ),
         }
     }
@@ -224,6 +249,51 @@ impl BuiltinTool {
                 let value = stored.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
                 Ok(json!({"value": value}))
             }
+            Self::ToolCall => {
+                let Some(service) = args
+                    .get("service")
+                    .and_then(Value::as_str)
+                    .filter(|service| !service.is_empty())
+                else {
+                    return Ok(json!({"error": "service must not be empty"}));
+                };
+                let Some(tool) = args
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .filter(|tool| !tool.is_empty())
+                else {
+                    return Ok(json!({"error": "tool must not be empty"}));
+                };
+                let input: Vec<u8> = match args.get("input") {
+                    Some(value) if !value.is_null() => {
+                        serde_json::to_vec(value).map_err(|error| PluginError::Internal {
+                            message: format!("encoding the `{tool}` input: {error}"),
+                        })?
+                    }
+                    _ => Vec::new(),
+                };
+                match ctx.call_service(service, tool, &input) {
+                    // The provider's own JSON, verbatim. A failure is a
+                    // result the model reads and recovers from in the same
+                    // turn — the rule an unknown tool already follows.
+                    Ok(output) => Ok(serde_json::from_slice(&output).unwrap_or_else(
+                        |_| json!({"raw": String::from_utf8_lossy(&output).into_owned()}),
+                    )),
+                    Err(error) => Ok(json!({"error": error.to_string()})),
+                }
+            }
+            Self::ToolList => {
+                let services = match ctx.list_services() {
+                    Ok(services) => services,
+                    Err(error) => return Ok(json!({"error": error.to_string()})),
+                };
+                let mut catalog = serde_json::Map::new();
+                for service in services {
+                    let tools = service_tools(ctx, &service);
+                    catalog.insert(service, json!(tools));
+                }
+                Ok(json!({"services": catalog}))
+            }
         }
     }
 }
@@ -243,10 +313,15 @@ fn function_tool(name: &str, description: &str, parameters: Value) -> Value {
 /// The tool definitions the model is offered on every round.
 pub fn tool_definitions() -> Value {
     Value::Array(
-        [BuiltinTool::MemorySet, BuiltinTool::MemoryGet]
-            .into_iter()
-            .map(|tool| tool.definitions())
-            .collect(),
+        [
+            BuiltinTool::MemorySet,
+            BuiltinTool::MemoryGet,
+            BuiltinTool::ToolCall,
+            BuiltinTool::ToolList,
+        ]
+        .into_iter()
+        .map(|tool| tool.definitions())
+        .collect(),
     )
 }
 
@@ -265,6 +340,64 @@ pub fn run_tool(
         Some(tool) => tool.execute(ctx, namespace, args),
         None => Ok(json!({"error": format!("unknown tool `{name}`")})),
     }
+}
+
+/// The tools one service lists through its `<service>.tools.list`
+/// convention — empty when the service has no list tool (a disabled or
+/// older bundle): discovery must never fail a turn.
+fn service_tools(ctx: &mut dyn Context, service: &str) -> Vec<String> {
+    let Ok(output) = ctx.call_service(service, &format!("{service}.tools.list"), b"{}") else {
+        return Vec::new();
+    };
+    let Ok(parsed) = serde_json::from_slice::<Value>(&output) else {
+        return Vec::new();
+    };
+    parsed
+        .get("tools")
+        .and_then(Value::as_array)
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Every service the bridge publishes with the tools it lists — what
+/// `tool.call` is documented against and the system prompt carries.
+///
+/// A host without `host_list_services` answers an error here and gets an
+/// empty catalog: the plain prompt, exactly as before.
+fn build_catalog(ctx: &mut dyn Context) -> Vec<(String, Vec<String>)> {
+    let Ok(services) = ctx.list_services() else {
+        return Vec::new();
+    };
+    services
+        .into_iter()
+        .map(|service| {
+            let tools = service_tools(ctx, &service);
+            (service, tools)
+        })
+        .collect()
+}
+
+/// [`SYSTEM_PROMPT`] plus the live catalog; the plain prompt when the
+/// catalog is empty.
+fn system_prompt(catalog: &[(String, Vec<String>)]) -> String {
+    if catalog.is_empty() {
+        return SYSTEM_PROMPT.to_string();
+    }
+    let mut text = String::from(SYSTEM_PROMPT);
+    text.push_str("\n\nTools you can run with `tool.call` (service, tool, input):");
+    for (service, tools) in catalog {
+        if tools.is_empty() {
+            text.push_str(&format!("\n- {service}: (no tools listed)"));
+        } else {
+            text.push_str(&format!("\n- {service}: {}", tools.join(", ")));
+        }
+    }
+    text
 }
 
 /// The kv key a session's message array lives under.
@@ -344,21 +477,37 @@ impl<C: Context> AgentPlugin<C> {
         let max_steps = max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, MAX_STEPS);
         let namespace = session_id.as_deref().unwrap_or(DEFAULT_SESSION);
 
+        // The catalog is rebuilt every run: a fresh prompt carries it and
+        // a resumed conversation gets its stored system line replaced, so
+        // a plugin installed later shows up without starting a new session.
+        let system = system_prompt(&build_catalog(&mut self.context));
         // Resume the persisted conversation, or open a fresh one with the
         // system prompt; either way the new user turn goes last.
         let mut messages: Vec<Value> = match &session_id {
             Some(session_id) => match self.context.kv_get(&session_key(session_id))? {
-                Some(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-                    PluginError::invalid_input(
-                        "agent.run",
-                        format!(
-                            "the persisted session `{session_id}` is not a message array: {error}"
-                        ),
-                    )
-                })?,
-                None => vec![json!({"role": "system", "content": SYSTEM_PROMPT})],
+                Some(bytes) => {
+                    let mut persisted: Vec<Value> =
+                        serde_json::from_slice(&bytes).map_err(|error| {
+                            PluginError::invalid_input(
+                                "agent.run",
+                                format!(
+                                    "the persisted session `{session_id}` is not a message array: {error}"
+                                ),
+                            )
+                        })?;
+                    let system_line = json!({"role": "system", "content": system});
+                    if persisted.first().is_some_and(|message| {
+                        message.get("role").and_then(Value::as_str) == Some("system")
+                    }) {
+                        persisted[0] = system_line;
+                    } else {
+                        persisted.insert(0, system_line);
+                    }
+                    persisted
+                }
+                None => vec![json!({"role": "system", "content": system})],
             },
-            None => vec![json!({"role": "system", "content": SYSTEM_PROMPT})],
+            None => vec![json!({"role": "system", "content": system})],
         };
         messages.push(json!({"role": "user", "content": task}));
 
@@ -531,7 +680,7 @@ impl<C: Context> Plugin for AgentPlugin<C> {
             capabilities: BTreeSet::from([
                 Capability::Log,
                 Capability::Kv,
-                Capability::Service("model".to_owned()),
+                Capability::Service("*".to_owned()),
             ]),
             signature: None,
             host_min: None,
@@ -580,7 +729,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    use super::{AgentPlugin, SYSTEM_PROMPT, TOOLS};
+    use super::{AgentPlugin, SYSTEM_PROMPT, TOOLS, run_tool};
 
     /// A context that records log lines, kv entries and model requests,
     /// enforces its capability set and replays one canned model reply per
@@ -594,6 +743,10 @@ mod tests {
         model_replies: VecDeque<Value>,
         model_error: Option<PluginError>,
         kv_set_error: Option<PluginError>,
+        /// Roles `list_services` publishes — the host's catalog answer.
+        service_names: Vec<String>,
+        /// Every non-model bridge call, as `(service, tool)`.
+        service_calls: Vec<(String, String)>,
     }
 
     impl RecordingContext {
@@ -604,7 +757,7 @@ mod tests {
                 capabilities: vec![
                     Capability::Log,
                     Capability::Kv,
-                    Capability::Service("model".to_owned()),
+                    Capability::Service("*".to_owned()),
                 ],
                 logs: Vec::new(),
                 kv: BTreeMap::new(),
@@ -612,6 +765,8 @@ mod tests {
                 model_replies: replies.into(),
                 model_error: None,
                 kv_set_error: None,
+                service_names: Vec::new(),
+                service_calls: Vec::new(),
             }
         }
 
@@ -624,6 +779,12 @@ mod tests {
         /// Fail every `kv_set` with `error`.
         fn with_kv_set_error(mut self, error: PluginError) -> Self {
             self.kv_set_error = Some(error);
+            self
+        }
+
+        /// Publish `names` from `list_services` (the host's catalog).
+        fn with_services(mut self, names: &[&str]) -> Self {
+            self.service_names = names.iter().map(|name| name.to_string()).collect();
             self
         }
     }
@@ -660,10 +821,32 @@ mod tests {
             input: &[u8],
         ) -> Result<Vec<u8>, PluginError> {
             if service != "model" || tool != "model.chat" {
-                return Err(PluginError::Host {
-                    operation: "call_service",
-                    message: format!("unexpected bridge call: {service}/{tool}"),
-                });
+                // Every other service is `tool.call`'s target: record it,
+                // fail it when the test asked for one, answer the
+                // `*.tools.list` convention from the canned catalog, and
+                // otherwise echo the call so assertions can read it back.
+                self.service_calls
+                    .push((service.to_string(), tool.to_string()));
+                if let Some(error) = &self.model_error {
+                    return Err(error.clone());
+                }
+                if tool.ends_with(".tools.list") {
+                    return Ok(serde_json::to_vec(&json!({
+                        "tools": [{"name": "demo.read", "description": "canned"}]
+                    }))
+                    .expect("encoding the canned tool list"));
+                }
+                let input_value: Value = if input.is_empty() {
+                    Value::Null
+                } else {
+                    serde_json::from_slice(input).unwrap_or(Value::Null)
+                };
+                return Ok(serde_json::to_vec(&json!({
+                    "service": service,
+                    "tool": tool,
+                    "input": input_value,
+                }))
+                .expect("encoding the canned service answer"));
             }
             let request: Value =
                 serde_json::from_slice(input).map_err(|error| PluginError::Host {
@@ -682,6 +865,10 @@ mod tests {
                 operation: "call_service",
                 message: format!("encoding the canned reply: {error}"),
             })
+        }
+
+        fn list_services(&mut self) -> Result<Vec<String>, PluginError> {
+            Ok(self.service_names.clone())
         }
 
         fn http(&mut self, _request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
@@ -961,7 +1148,7 @@ mod tests {
             [
                 Capability::Log,
                 Capability::Kv,
-                Capability::Service("model".to_owned()),
+                Capability::Service("*".to_owned()),
             ]
             .into_iter()
             .collect::<BTreeSet<_>>()
@@ -1043,7 +1230,7 @@ mod tests {
     }
 
     #[test]
-    fn the_model_is_offered_the_memory_tools() {
+    fn the_model_is_offered_the_whole_registry() {
         let mut plugin = plugin(vec![direct_answer("ok")]);
         plugin.call("agent.run", br#"{"task":"hi"}"#).expect("run");
         let tools = plugin.context.requests[0]["tools"]
@@ -1053,7 +1240,10 @@ mod tests {
             .iter()
             .map(|tool| tool["function"]["name"].as_str().expect("tool name"))
             .collect();
-        assert_eq!(names, ["memory.set", "memory.get"]);
+        assert_eq!(
+            names,
+            ["memory.set", "memory.get", "tool.call", "tool.list"]
+        );
     }
 
     #[test]
@@ -1106,5 +1296,133 @@ mod tests {
         assert_eq!(value["steps"][1]["results"][0], json!({"value": "sunny"}));
         // No session id, so the memory lives under the default namespace.
         assert!(plugin.context.kv.contains_key("agent:mem:default:mood"));
+    }
+
+    #[test]
+    fn tool_call_reaches_any_service_and_returns_its_answer() {
+        let mut context = RecordingContext::granted(vec![]);
+        let value = run_tool(
+            &mut context,
+            "s1",
+            "tool.call",
+            &json!({
+                "service": "store",
+                "tool": "store.products.create",
+                "input": {"name": "کاپشن"},
+            }),
+        )
+        .expect("tool.call");
+        assert_eq!(value["service"], json!("store"));
+        assert_eq!(value["tool"], json!("store.products.create"));
+        assert_eq!(value["input"], json!({"name": "کاپشن"}));
+        assert_eq!(
+            context.service_calls,
+            vec![("store".to_string(), "store.products.create".to_string())]
+        );
+    }
+
+    #[test]
+    fn tool_call_turns_a_bridge_failure_into_a_result_the_model_reads() {
+        let mut context = RecordingContext::granted(vec![]).with_model_error(PluginError::Host {
+            operation: "call_service",
+            message: "no installed plugin provides the service `store`".to_string(),
+        });
+        let value = run_tool(
+            &mut context,
+            "s1",
+            "tool.call",
+            &json!({"service": "store", "tool": "store.products.list"}),
+        )
+        .expect("tool.call");
+        assert!(
+            value["error"]
+                .as_str()
+                .expect("error text")
+                .contains("no installed plugin provides the service")
+        );
+    }
+
+    #[test]
+    fn tool_call_refuses_a_missing_service_or_tool() {
+        let mut context = RecordingContext::granted(vec![]);
+        let no_tool = run_tool(
+            &mut context,
+            "s1",
+            "tool.call",
+            &json!({"service": "store"}),
+        )
+        .expect("arg error");
+        assert!(no_tool["error"].as_str().expect("error").contains("tool"));
+        let no_service = run_tool(
+            &mut context,
+            "s1",
+            "tool.call",
+            &json!({"tool": "logs.read"}),
+        )
+        .expect("arg error");
+        assert!(
+            no_service["error"]
+                .as_str()
+                .expect("error")
+                .contains("service")
+        );
+        assert!(context.service_calls.is_empty());
+    }
+
+    #[test]
+    fn tool_list_reports_the_services_and_their_tools() {
+        let mut context = RecordingContext::granted(vec![]).with_services(&["store", "logs"]);
+        let value = run_tool(&mut context, "s1", "tool.list", &json!({})).expect("tool.list");
+        assert_eq!(value["services"]["store"], json!(["demo.read"]));
+        assert_eq!(value["services"]["logs"], json!(["demo.read"]));
+        assert_eq!(context.service_calls.len(), 2);
+    }
+
+    #[test]
+    fn the_system_prompt_carries_the_live_catalog() {
+        let mut plugin = plugin(vec![direct_answer("done")]);
+        plugin.context.service_names = vec!["store".to_string()];
+        let output = plugin
+            .call("agent.run", br#"{"task":"inspect"}"#)
+            .expect("run");
+        let value: Value = serde_json::from_slice(&output).expect("output json");
+        assert_eq!(value["answer"], json!("done"));
+        let system = plugin.context.requests[0]["messages"][0]["content"]
+            .as_str()
+            .expect("system text");
+        assert!(system.contains("tool.call"));
+        assert!(system.contains("- store: demo.read"));
+        // The catalog line came from the bridge, not a hardcode.
+        assert!(
+            plugin
+                .context
+                .service_calls
+                .contains(&("store".to_string(), "store.tools.list".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_resumed_session_gets_its_stored_prompt_replaced_by_the_fresh_catalog() {
+        let mut plugin = plugin(vec![direct_answer("one"), direct_answer("two")]);
+        plugin.context.service_names = vec!["store".to_string()];
+        plugin
+            .call("agent.run", br#"{"task":"first","session_id":"s1"}"#)
+            .expect("first run");
+        plugin.context.service_names = vec!["fs".to_string()];
+        plugin
+            .call("agent.run", br#"{"task":"second","session_id":"s1"}"#)
+            .expect("second run");
+        let messages = plugin.context.requests[1]["messages"]
+            .as_array()
+            .expect("messages");
+        let systems: Vec<&str> = messages
+            .iter()
+            .filter(|message| message["role"] == "system")
+            .filter_map(|message| message["content"].as_str())
+            .collect();
+        // Exactly one system line — replaced, never stacked.
+        assert_eq!(systems.len(), 1);
+        assert!(systems[0].contains("- fs: demo.read"));
+        assert!(!systems[0].contains("- store:"));
     }
 }

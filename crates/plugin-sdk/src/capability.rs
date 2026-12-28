@@ -63,10 +63,12 @@ pub fn allows_fs(granted: &Capability, path: &str) -> bool {
 
 /// Whether `granted` is a `service` capability that names `service`.
 ///
-/// Services are matched exactly: `service:model` does not grant
-/// `service:embedding`, and no wildcard is implied.
+/// An exact name matches one role: `service:model` does not grant
+/// `service:embedding`. The one wildcard is `service:*`, which grants
+/// every role the bridge publishes — the manifest choice an orchestrator
+/// (`agent`) makes when it must reach any installed plugin.
 pub fn allows_service(granted: &Capability, service: &str) -> bool {
-    matches!(granted, Capability::Service(name) if name == service)
+    matches!(granted, Capability::Service(name) if name == service || name == "*")
 }
 
 /// Whether `path` is `root` itself or below it, lexically.
@@ -166,6 +168,18 @@ mod tests {
         assert!(allows(&granted, &Capability::Service("model".into())));
         assert!(!allows(&granted, &Capability::Service("other".into())));
         assert!(!allows(&granted, &Capability::Log));
+    }
+
+    #[test]
+    fn the_service_wildcard_grants_every_role() {
+        let granted = Capability::Service("*".into());
+        assert!(allows_service(&granted, "model"));
+        assert!(allows_service(&granted, "store"));
+        assert!(allows_service(&granted, "logs"));
+        assert!(allows(&granted, &Capability::Service("shell".into())));
+        // The wildcard is a Service grant and nothing else.
+        assert!(!allows(&granted, &Capability::Log));
+        assert!(!allows_service(&Capability::Kv, "model"));
     }
 
     #[test]

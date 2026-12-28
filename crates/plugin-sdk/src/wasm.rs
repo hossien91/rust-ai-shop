@@ -82,6 +82,7 @@ pub const IMPORTS: &[&str] = &[
     "host_exec",
     "host_log_read",
     "host_system",
+    "host_list_services",
 ];
 
 /// Status codes shared by exports and imports.
@@ -195,7 +196,7 @@ mod tests {
     fn abi_names_are_stable() {
         assert_eq!(super::ABI_VERSION, 1);
         assert_eq!(super::EXPORTS.len(), 5);
-        assert_eq!(super::IMPORTS.len(), 12);
+        assert_eq!(super::IMPORTS.len(), 13);
         assert_eq!(Status::PermissionDenied as i32, 2);
     }
 }

@@ -403,6 +403,16 @@ pub trait Context {
         })
     }
 
+    /// The service roles the host's bridge currently publishes — the
+    /// discovery call behind an orchestrator's tool catalog (`tool.list`).
+    /// Read-only, no capability needed, like [`system_info`](Context::system_info).
+    fn list_services(&mut self) -> Result<Vec<String>, PluginError> {
+        Err(PluginError::Host {
+            operation: "list_services",
+            message: String::from("no service bridge is wired into this context"),
+        })
+    }
+
     /// Get system information (OS, arch, hostname, etc.). Read-only, no capability needed.
     fn system_info(&mut self) -> Result<SystemInfo, PluginError> {
         Err(PluginError::Host {

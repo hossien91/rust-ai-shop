@@ -4,7 +4,9 @@
 id = "agent"
 name = "Agent loop"
 version = "0.1.0"
-capabilities = ["log", "kv", "service:model"]
+# `service:*` — the orchestrator reaches every role the bridge publishes
+# (`tool.call`); the host's access mode still gates what a write may do.
+capabilities = ["log", "kv", "service:*"]
 
 # The agent drives other plugins by role: `storage` for the session and
 # memory keys, `model` for the chat completions the turn loop repeats on.

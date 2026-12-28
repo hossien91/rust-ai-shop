@@ -4,8 +4,9 @@
 //! `plugin_*` exports; the plugin calls four `host_*` imports from the
 //! `extism:host/user` namespace: `host_log` for the lifecycle log lines,
 //! `host_kv_get` and `host_kv_set` for the session store and the memory
-//! tools, and `host_call_service` for the `model` bridge the turn loop
-//! drives. The other four imports of the ABI (`host_http`, `host_secret`,
+//! tools, `host_call_service` for the bridges the turn loop and `tool.call`
+//! drive, and `host_list_services` for the catalog of roles `tool.call` may
+//! reach. The other four imports of the ABI (`host_http`, `host_secret`,
 //! `host_spawn`, `host_require`) are not declared because the manifest
 //! asks for none of `http`, `secrets` or `process`.
 //!
@@ -71,6 +72,9 @@ unsafe extern "C" {
     /// Route one tool call to another plugin through the service bridge;
     /// same out-pair convention as `host_kv_get`.
     fn host_call_service(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64;
+    /// List the service roles the bridge publishes right now; same
+    /// out-pair convention as `host_kv_get`.
+    fn host_list_services(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64;
 }
 
 #[link(wasm_import_module = "extism:host/env")]
@@ -95,7 +99,11 @@ fn capabilities() -> &'static [Capability] {
             vec![
                 Capability::Log,
                 Capability::Kv,
-                Capability::Service("model".to_owned()),
+                // Every role, not just `model`: `tool.call` reaches any
+                // service the bridge publishes. The host's gate is the
+                // authoritative check; this copy fails early with the
+                // same error it would return.
+                Capability::Service("*".to_owned()),
             ]
         })
         .as_slice()
@@ -230,6 +238,26 @@ impl Context for ExtismContext {
         })
         .to_string();
         self.host_call("call_service", host_call_service, &payload)
+    }
+
+    fn list_services(&mut self) -> Result<Vec<String>, PluginError> {
+        // Discovery only: which roles the bridge publishes right now.
+        let outcome = self.host_call("list_services", host_list_services, "{}")?;
+        let value: Value = serde_json::from_slice(&outcome).map_err(|error| PluginError::Host {
+            operation: "list_services",
+            message: format!("host returned a malformed service list: {error}"),
+        })?;
+        Ok(value
+            .get("services")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default())
     }
 }
 
