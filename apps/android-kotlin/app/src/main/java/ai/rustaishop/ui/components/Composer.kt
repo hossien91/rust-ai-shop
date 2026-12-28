@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import ai.rustaishop.core.UsageTotals
 import ai.rustaishop.ui.theme.RustAiShopTheme
 import ai.rustaishop.ui.theme.ShopCyan
 import ai.rustaishop.ui.theme.ShopLine
@@ -47,7 +48,9 @@ import ai.rustaishop.ui.theme.ShopPrimaryDark
  *    auto-mirrored icon for RTL and the blue gradient.
  *  - Row 2: فایل | دسترسی | توکن | مدل. Every button's popover opens
  *    ABOVE the button itself. مدل is the wide flex button and keeps
- *    the model name. ورودی/خروجی/کش/جمع/دلار live in the توکن popover.
+ *    the model name. The دسترسی popover switches the host's access mode
+ *    (`onSelectAccess`); the توکن popover renders the real [usage]
+ *    counters (refreshed through `onTokenClick`) — no fabricated values.
  */
 @Composable
 fun Composer(
@@ -56,13 +59,15 @@ fun Composer(
     modifier: Modifier = Modifier,
     isStreaming: Boolean = false,
     modelName: String = "qwen4-35b",
-    accessLabel: String = "کامل",
-    tokenLabel: String? = "10.1M توکن",
+    accessMode: String = "ask",
+    tokenLabel: String? = null,
+    usage: UsageTotals? = null,
+    usageLoading: Boolean = false,
     placeholder: String = "چه کاری انجام بشه؟ / دستور، @فایل…",
     onSend: () -> Unit = {},
     onStop: () -> Unit = {},
     onModelClick: () -> Unit = {},
-    onAccessClick: () -> Unit = {},
+    onSelectAccess: (mode: String) -> Unit = {},
     onAttachClick: () -> Unit = {},
     onTokenClick: (() -> Unit)? = null,
     onContextClick: (() -> Unit)? = null,
@@ -155,39 +160,79 @@ fun Composer(
                 }
 
                 GhostButton(
-                    label = "⚡ توکن",
+                    // Real total once GET /usage has answered; `tokenLabel`
+                    // is only a caller-supplied fallback, never a guess.
+                    label = "⚡ " + (usage?.let { "${faNumber(it.total_tokens)} توکن" } ?: tokenLabel ?: "توکن"),
                     expanded = tokenMenuOpen,
-                    onClick = { tokenMenuOpen = !tokenMenuOpen },
+                    onClick = {
+                        // Opening the popover refreshes the counters, so the
+                        // numbers on screen are never older than the last open.
+                        if (!tokenMenuOpen) onTokenClick?.invoke()
+                        tokenMenuOpen = !tokenMenuOpen
+                    },
                     onDismiss = { tokenMenuOpen = false },
                 ) {
                     Column(Modifier.padding(8.dp)) {
                         Text("⚡ مصرف توکن", fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
-                        TokenRow("ورودی (بدون کش)", "2,179,542 tok")
-                        TokenRow("خروجی", "33,635 tok")
-                        TokenRow("کش (هیت)", "7,949,044 tok · 78%")
-                        TokenRow("جمع مصرف", "10,162,221 tok")
-                        TokenRow("قیمت تقریبی", "$0.42")
+                        val u = usage
+                        when {
+                            u == null && usageLoading -> Text(
+                                "در حال دریافت…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            u == null -> Text(
+                                "آماری ثبت نشده",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                            else -> {
+                                TokenRow("ورودی", "${faNumber(u.prompt_tokens)} توکن")
+                                TokenRow("خروجی", "${faNumber(u.completion_tokens)} توکن")
+                                TokenRow(
+                                    "کش (هیت)",
+                                    buildString {
+                                        append(faNumber(u.cached_tokens))
+                                        append(" توکن")
+                                        // The window size is unknown, so the
+                                        // cache ratio is only shown against
+                                        // what this run actually sent.
+                                        if (u.prompt_tokens > 0) {
+                                            append(" · ")
+                                            append((u.cached_tokens * 100) / u.prompt_tokens)
+                                            append("٪")
+                                        }
+                                    },
+                                )
+                                TokenRow("جمع مصرف", "${faNumber(u.total_tokens)} توکن")
+                                TokenRow("تعداد درخواست‌ها", faNumber(u.requests))
+                                DropdownMenuItem(
+                                    text = { Text("کانتکس (آخرین درخواست): ${faNumber(u.last_prompt_tokens)} توکن") },
+                                    onClick = { tokenMenuOpen = false; onContextClick?.invoke() },
+                                )
+                            }
+                        }
                         DropdownMenuItem(
-                            text = { Text("کانتکس: 24% · ~251K / 1M") },
-                            onClick = { tokenMenuOpen = false; onContextClick?.invoke() },
+                            text = { Text("بروزرسانی") },
+                            onClick = { tokenMenuOpen = false; onTokenClick?.invoke() },
                         )
                     }
                 }
 
                 GhostButton(
-                    label = "🔓 $accessLabel",
+                    label = "🔓 ${accessLabelFor(accessMode)}",
                     expanded = accessMenuOpen,
                     onClick = { accessMenuOpen = !accessMenuOpen },
                     onDismiss = { accessMenuOpen = false },
                 ) {
                     listOf(
-                        "دسترسی کامل" to "همهٔ ابزارها",
-                        "فقط‌خواندنی" to "بدون نوشتن",
-                        "بپرس" to "تأیید هر عملیات",
-                    ).forEach { (label, hint) ->
+                        "full" to "همهٔ ابزارها",
+                        "readonly" to "بدون نوشتن",
+                        "ask" to "تأیید هر عملیات",
+                    ).forEach { (mode, hint) ->
                         DropdownMenuItem(
-                            text = { Text("$label · $hint") },
-                            onClick = { accessMenuOpen = false; onAccessClick() },
+                            text = { Text("${accessLabelFor(mode)} · $hint") },
+                            onClick = { accessMenuOpen = false; onSelectAccess(mode) },
                         )
                     }
                 }
@@ -264,6 +309,30 @@ private fun TokenRow(label: String, value: String) {
     }
 }
 
+/** Persian label for an access mode (`full` / `readonly` / `ask`). */
+private fun accessLabelFor(mode: String): String = when (mode) {
+    "full" -> "کامل"
+    "readonly" -> "فقط‌خواندنی"
+    else -> "بپرس"
+}
+
+/**
+ * Group an integer with Persian digits and a `٬` thousands separator
+ * (e.g. 10162221 → ۱۰٬۱۶۲٬۲۲۱). `StoreReportsScreen` has its own
+ * private copy; this file may not reach into it.
+ */
+private fun faNumber(value: Long): String {
+    val digits = "۰۱۲۳۴۵۶۷۸۹"
+    val negative = value < 0
+    val raw = kotlin.math.abs(value).toString()
+    val grouped = StringBuilder()
+    for (i in raw.indices) {
+        if (i > 0 && (raw.length - i) % 3 == 0) grouped.append('٬')
+        grouped.append(digits[raw[i] - '0'])
+    }
+    return (if (negative) "−" else "") + grouped
+}
+
 @Preview(name = "Composer light", showBackground = true, widthDp = 390)
 @Composable
 private fun ComposerLightPreview() {
@@ -272,7 +341,16 @@ private fun ComposerLightPreview() {
             value = "سفارش‌ها رو نشون بده",
             onValueChange = {},
             modelName = "qwen4-35b",
+            accessMode = "full",
             tokenLabel = "10.1M توکن",
+            usage = UsageTotals(
+                prompt_tokens = 2_179_542,
+                completion_tokens = 33_635,
+                cached_tokens = 7_949_044,
+                total_tokens = 10_162_221,
+                requests = 418,
+                last_prompt_tokens = 251_000,
+            ),
             models = listOf("qwen4-35b", "gpt-4o-mini"),
             selectedModelId = "qwen4-35b",
         )

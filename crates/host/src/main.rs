@@ -569,7 +569,7 @@ fn serve_command(plugins: &Path, data: &Path, rest: &[String]) -> ! {
     let backend: Arc<dyn host::serve::ToolBackend> = Arc::new(wasm_bridge);
     let server_token: Option<String> =
         token.or_else(|| std::env::var("RUST_AI_SHOP_SERVER_TOKEN").ok());
-    let server = host::serve::Server::new(backend, server_token);
+    let server = host::serve::Server::new(backend, server_token, Some(data));
     let addr = format!("{host}:{port}");
     eprintln!("starting server: http://{addr}");
     server.run(&addr).expect("server run failed");

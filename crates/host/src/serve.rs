@@ -20,7 +20,15 @@
 //!   returns `{"requires_approval": true, "approval": "<token>", ...}` and
 //!   runs nothing; resending the same call with `"approval": "<token>"`
 //!   executes it exactly once (single-use, 10-minute expiry, `403` on a
-//!   wrong or expired token).
+//!   wrong or expired token). Which of those happens is the access mode
+//!   below: `full` runs the write straight through (no token), `readonly`
+//!   answers `403` without running anything, `ask` (the default) keeps the
+//!   two-step gate. Read tools are never gated in any mode.
+//! - `GET /access` / `PUT /access` — read or change that access mode
+//!   (`{"result":{"mode":"ask"}}`; `full`, `readonly` or `ask`), persisted
+//!   under the data directory so the choice survives a restart.
+//! - `GET /usage` — the tokens the model provider has spent so far
+//!   (`model.usage`), for the usage row in the composer.
 //! - `GET /v1/models` — OpenAI-compatible free-model list (`proxy.models`).
 //! - `POST /v1/chat/completions` — OpenAI-compatible chat completion
 //!   (`model.chat`).
@@ -120,14 +128,65 @@ const APPROVAL_TTL: Duration = Duration::from_secs(600);
 /// provider choice, written by `PUT /providers` and read at startup.
 const PROVIDERS_FILE: &str = "providers.json";
 
-/// Two-step approval state for write tools.
+/// File under the data directory holding the write-gate policy, written by
+/// `PUT /access` and read at startup.
+const ACCESS_FILE: &str = "access.json";
+
+/// The write-gate policy the composer's access selector picks.
+///
+/// It decides what a *write* tool does when `POST /call` reaches the
+/// approval gate; read tools are never gated in any mode. Serde spells the
+/// variants the way the HTTP contract does, so `PUT /access` can parse the
+/// body straight out of the request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AccessMode {
+    /// Writes run directly: no approval token is minted at all.
+    Full,
+    /// Writes are refused with `403` before anything runs.
+    ReadOnly,
+    /// The two-step approval gate: mint, confirm, run once.
+    Ask,
+}
+
+impl Default for AccessMode {
+    /// `ask` — the gate every write tool has always gone through, so a
+    /// server that never heard of the access selector behaves exactly as
+    /// it did before.
+    fn default() -> Self {
+        Self::Ask
+    }
+}
+
+impl AccessMode {
+    /// The wire spelling of this mode (`full`, `readonly` or `ask`).
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::ReadOnly => "readonly",
+            Self::Ask => "ask",
+        }
+    }
+}
+
+/// Two-step approval state for write tools, and the [`AccessMode`] that
+/// decides whether that gate applies at all.
 ///
 /// A gated call *without* an `approval` field runs nothing: it mints a
 /// single-use token bound to the exact `(tool, input)` pair. The client
 /// confirms by resending the same call with `"approval": "<token>"`; the
 /// token is consumed on first use and expires after [`APPROVAL_TTL`].
+/// In `full` mode nothing is minted and the call runs on the spot; in
+/// `readonly` mode nothing runs and no token exists to ask for.
 pub struct Approvals {
     pending: Mutex<HashMap<String, Pending>>,
+    /// The write-gate policy, read by every gated call and written by
+    /// `PUT /access`. A lock rather than a plain field because the setter
+    /// arrives over an immutable `&Approvals`.
+    mode: std::sync::RwLock<AccessMode>,
+    /// Where the mode is persisted, or `None` when the server was built
+    /// without a data directory — then the mode lives for the process only.
+    mode_path: Option<std::path::PathBuf>,
 }
 
 /// One minted, not-yet-confirmed call.
@@ -138,11 +197,70 @@ struct Pending {
 }
 
 impl Approvals {
-    /// An empty approval store (one per server process).
+    /// An empty approval store (one per server process) in the default
+    /// [`AccessMode::Ask`], persisting nothing.
     pub fn new() -> Self {
         Self {
             pending: Mutex::new(HashMap::new()),
+            mode: std::sync::RwLock::new(AccessMode::default()),
+            mode_path: None,
         }
+    }
+
+    /// An approval store whose access mode is persisted at `path` as
+    /// `{"mode":"..."}`.
+    ///
+    /// A missing file means "ask", and so does an unreadable or malformed
+    /// one: a damaged `access.json` must not stop the bridge from starting
+    /// (and the next `PUT /access` repairs it).
+    pub fn with_access_file(path: impl Into<std::path::PathBuf>) -> Self {
+        let path = path.into();
+        let mode = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|value| serde_json::from_value::<AccessMode>(value.get("mode")?.clone()).ok())
+            .unwrap_or_default();
+        Self {
+            pending: Mutex::new(HashMap::new()),
+            mode: std::sync::RwLock::new(mode),
+            mode_path: Some(path),
+        }
+    }
+
+    /// The current write-gate policy.
+    pub fn mode(&self) -> AccessMode {
+        *self
+            .mode
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Switch the write-gate policy, persisting it so the next start picks
+    /// it up again.
+    ///
+    /// The file is written before the in-memory mode changes, so an `Err`
+    /// means the new policy is *not* in effect: the caller gets a `500` to
+    /// retry rather than a mode that looked saved and then did not stick.
+    /// With no [`mode_path`](Self::with_access_file) the change is memory
+    /// only, which is all a server built by [`Self::new`] can offer.
+    pub fn set_mode(&self, mode: AccessMode) -> Result<(), String> {
+        if let Some(path) = &self.mode_path {
+            let text = serde_json::to_string(&json!({ "mode": mode.as_str() }))
+                .map_err(|error| format!("encoding {ACCESS_FILE}: {error}"))?;
+            // The data directory normally exists already (plugins are
+            // loaded from it); creating it keeps a fresh-but-empty data
+            // dir from turning every PUT into a failure.
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            std::fs::write(path, text)
+                .map_err(|error| format!("writing {}: {error}", path.display()))?;
+        }
+        *self
+            .mode
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = mode;
+        Ok(())
     }
 
     /// Mint a token for `(tool, input)`, pruning expired entries first.
@@ -757,7 +875,10 @@ fn index_tools(listed_all: Vec<Vec<Value>>) -> (HashMap<String, Vec<usize>>, Vec
 /// Pure and backend-injected so it is testable without a socket or a plugin.
 /// `approvals` holds the two-step approval state for write tools: a gated
 /// call without `"approval"` only mints a token (nothing runs), the
-/// confirmed call carries it back and is executed exactly once.
+/// confirmed call carries it back and is executed exactly once — and the
+/// [`AccessMode`] stored beside it can refuse a write outright
+/// (`readonly`) or run it without a token (`full`). It also serves
+/// `GET /access`, `PUT /access` and `GET /usage`.
 pub fn route(
     backend: &dyn ToolBackend,
     approvals: &Approvals,
@@ -796,15 +917,57 @@ pub fn route(
                 .collect();
             (200, json!({ "tools": tools }))
         }
+        // The usage row in the composer: what the model provider has spent
+        // so far, read from the plugin's own `model.usage` totals.
+        ("GET", "/usage") => usage_route(backend),
         // The Providers page. Reading it calls no plugin, so it answers
         // before any provider is configured; writing it persists the choice
         // so the next chat turn — and every restart — uses it.
         ("GET", "/providers") => (200, json!({ "result": backend.providers() })),
+        // The access selector's write-gate policy. Reading it answers the
+        // default (`ask`) even before anything was ever saved; writing it
+        // changes what the next gated `POST /call` does and persists the
+        // choice, so a restart does not silently reopen the gate.
+        ("GET", "/access") => (
+            200,
+            json!({ "result": { "mode": approvals.mode().as_str() } }),
+        ),
         // The plugins page: what is loaded right now. "Loaded" is the only
         // status the host can verify over HTTP — the registry's
         // started/stopped/failed lifecycle has no route yet — so the page
         // reports what is true rather than a state it cannot read.
         ("GET", "/plugins") => (200, json!({ "result": backend.plugins() })),
+        ("PUT", "/access") => {
+            let request: Value = match serde_json::from_slice(body) {
+                Ok(value) => value,
+                Err(error) => {
+                    return (
+                        400,
+                        json!({ "error": format!("invalid JSON body: {error}") }),
+                    );
+                }
+            };
+            let Some(mode) = request.get("mode") else {
+                return (400, json!({ "error": "missing `mode`" }));
+            };
+            // Parsed through serde so the accepted spellings stay exactly
+            // the ones `AccessMode` declares; anything else — an unknown
+            // mode, or a mode that is not a string at all — is a client
+            // error and leaves the current policy untouched.
+            let mode: AccessMode = match serde_json::from_value(mode.clone()) {
+                Ok(mode) => mode,
+                Err(error) => {
+                    return (400, json!({ "error": format!("invalid `mode`: {error}") }));
+                }
+            };
+            match approvals.set_mode(mode) {
+                Ok(()) => (200, json!({ "result": { "mode": mode.as_str() } })),
+                // Persisting failed, so the mode did not change either —
+                // say so instead of reporting a success that a restart
+                // would undo.
+                Err(error) => (500, json!({ "error": error })),
+            }
+        }
         ("PUT", "/providers") => {
             let request: Value = match serde_json::from_slice(body) {
                 Ok(value) => value,
@@ -856,31 +1019,46 @@ pub fn route(
             // whichever plugin currently holds the role.
             let plugin = request.get("plugin").and_then(Value::as_str);
 
-            // The approval gate: write tools run only with a matching,
-            // unexpired, single-use token for this exact call.
+            // The approval gate for write tools, which the access mode
+            // decides the shape of: `readonly` refuses before a token is
+            // even minted (there is then nothing to confirm and nothing
+            // runs), `full` falls through to the dispatch below without a
+            // token because the operator already said writes are allowed,
+            // and `ask` keeps the two-step gate — a gated call without
+            // `"approval"` only mints a token (nothing runs), the confirmed
+            // call carries it back and is executed exactly once.
             if backend.is_write(tool) {
-                match request.get("approval") {
-                    None => {
-                        let token = approvals.mint(tool, &input_bytes);
+                match approvals.mode() {
+                    AccessMode::ReadOnly => {
                         return (
-                            200,
-                            json!({
-                                "requires_approval": true,
-                                "approval": token,
-                                "tool": tool,
-                                "input": input,
-                                "expires_in": APPROVAL_TTL.as_secs(),
-                            }),
+                            403,
+                            json!({ "error": format!("read-only mode: `{tool}` was not run") }),
                         );
                     }
-                    Some(Value::String(token)) => {
-                        if let Err(error) = approvals.consume(token, tool, &input_bytes) {
-                            return (403, json!({ "error": error }));
+                    AccessMode::Full => {}
+                    AccessMode::Ask => match request.get("approval") {
+                        None => {
+                            let token = approvals.mint(tool, &input_bytes);
+                            return (
+                                200,
+                                json!({
+                                    "requires_approval": true,
+                                    "approval": token,
+                                    "tool": tool,
+                                    "input": input,
+                                    "expires_in": APPROVAL_TTL.as_secs(),
+                                }),
+                            );
                         }
-                    }
-                    Some(_) => {
-                        return (400, json!({ "error": "`approval` must be a string token" }));
-                    }
+                        Some(Value::String(token)) => {
+                            if let Err(error) = approvals.consume(token, tool, &input_bytes) {
+                                return (403, json!({ "error": error }));
+                            }
+                        }
+                        Some(_) => {
+                            return (400, json!({ "error": "`approval` must be a string token" }));
+                        }
+                    },
                 }
             }
 
@@ -980,31 +1158,46 @@ fn try_plugin_route(
         let input_bytes = serde_json::to_vec(&input).unwrap_or_default();
         let tool = &route.tool;
 
-        // Approval gate for write tools.
+        // Approval gate for write tools, under the same access mode as the
+        // `POST /call` gate: a plugin-registered route must not be the hole
+        // that lets a write through while the selector says it may not.
         if backend.is_write(tool) {
-            // Check for approval token in input.
-            let approval = input.get("approval").and_then(|v| v.as_str());
-
-            match approval {
-                None => {
-                    let token = approvals.mint(tool, &input_no_approval_bytes);
+            match approvals.mode() {
+                AccessMode::ReadOnly => {
                     return Some((
-                        200,
-                        json!({
-                            "requires_approval": true,
-                            "approval": token,
-                            "tool": tool,
-                            "input": input,
-                            "expires_in": APPROVAL_TTL.as_secs(),
-                        }),
+                        403,
+                        json!({ "error": format!("read-only mode: `{tool}` was not run") }),
                     ));
                 }
-                Some(token) => {
-                    // Verify the token was minted for this exact tool+input
-                    // (without the approval field). The client resubmits with
-                    // the token; we check it was minted for the same tool+input.
-                    if let Err(error) = approvals.consume(token, tool, &input_no_approval_bytes) {
-                        return Some((403, json!({ "error": error })));
+                AccessMode::Full => {}
+                AccessMode::Ask => {
+                    // Check for approval token in input.
+                    let approval = input.get("approval").and_then(|v| v.as_str());
+
+                    match approval {
+                        None => {
+                            let token = approvals.mint(tool, &input_no_approval_bytes);
+                            return Some((
+                                200,
+                                json!({
+                                    "requires_approval": true,
+                                    "approval": token,
+                                    "tool": tool,
+                                    "input": input,
+                                    "expires_in": APPROVAL_TTL.as_secs(),
+                                }),
+                            ));
+                        }
+                        Some(token) => {
+                            // Verify the token was minted for this exact tool+input
+                            // (without the approval field). The client resubmits with
+                            // the token; we check it was minted for the same tool+input.
+                            if let Err(error) =
+                                approvals.consume(token, tool, &input_no_approval_bytes)
+                            {
+                                return Some((403, json!({ "error": error })));
+                            }
+                        }
                     }
                 }
             }
@@ -1073,6 +1266,29 @@ fn health_route(backend: &dyn ToolBackend) -> (u16, Value) {
         }
         // A plugin without a health tool still answers the liveness probe.
         Err(_) => (200, json!({ "status": "ok" })),
+    }
+}
+
+/// `GET /usage`: the model provider's accumulated token totals, read from
+/// its `model.usage` tool and wrapped in `{"result": ...}` the way every
+/// other plugin-backed GET route wraps. A backend that ships no usage tool
+/// answers `502`, exactly as `/call` reports a tool it cannot run.
+fn usage_route(backend: &dyn ToolBackend) -> (u16, Value) {
+    match backend.call("model.usage", b"{}") {
+        Ok(output) => {
+            let value = serde_json::from_slice::<Value>(&output).unwrap_or_else(|_| {
+                json!({
+                    "prompt_tokens": 0,
+                    "completion_tokens": 0,
+                    "cached_tokens": 0,
+                    "total_tokens": 0,
+                    "requests": 0,
+                    "last_prompt_tokens": 0,
+                })
+            });
+            (200, json!({ "result": value }))
+        }
+        Err(error) => (502, json!({ "error": error })),
     }
 }
 
@@ -1216,12 +1432,27 @@ pub struct Server {
 }
 
 impl Server {
-    /// A server dispatching to `backend`, requiring `token` (except `/health`).
-    pub fn new(backend: Arc<dyn ToolBackend>, token: Option<String>) -> Self {
+    /// A server dispatching to `backend`, requiring `token` (except
+    /// `/health`), keeping its access mode in `<data_dir>/access.json`.
+    ///
+    /// `data_dir` is where the rest of the host's state already lives
+    /// (`providers.json`, the KV store), so the access selector persists
+    /// next to it; passing `None` keeps the mode in memory for the life of
+    /// the process only — which is all a caller with no data directory can
+    /// honestly offer.
+    pub fn new(
+        backend: Arc<dyn ToolBackend>,
+        token: Option<String>,
+        data_dir: Option<&std::path::Path>,
+    ) -> Self {
+        let approvals = match data_dir {
+            Some(dir) => Approvals::with_access_file(dir.join(ACCESS_FILE)),
+            None => Approvals::new(),
+        };
         Self {
             backend,
             token,
-            approvals: Arc::new(Approvals::new()),
+            approvals: Arc::new(approvals),
         }
     }
 
@@ -1368,6 +1599,15 @@ mod tests {
                 "proxy.models" => Ok(serde_json::to_vec(&json!({
                     "models": ["big-pickle", "iceman-free"],
                     "source": "live",
+                }))
+                .unwrap()),
+                "model.usage" => Ok(serde_json::to_vec(&json!({
+                    "prompt_tokens": 120,
+                    "completion_tokens": 45,
+                    "cached_tokens": 30,
+                    "total_tokens": 165,
+                    "requests": 7,
+                    "last_prompt_tokens": 120,
                 }))
                 .unwrap()),
                 "model.chat" => {
@@ -1744,6 +1984,169 @@ mod tests {
             .unwrap();
         assert!(list.get("writes").is_none());
         assert_eq!(create["writes"], true);
+    }
+
+    #[test]
+    fn readonly_mode_refuses_write_tools_and_runs_nothing() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        approvals
+            .set_mode(AccessMode::ReadOnly)
+            .expect("no file yet");
+
+        let (status, value) = route(
+            &backend,
+            &approvals,
+            "POST",
+            "/call",
+            br#"{"tool":"store.products.create","input":{"name":"Hat"}}"#,
+        );
+        assert_eq!(status, 403, "{value}");
+        assert!(
+            value["error"].as_str().unwrap().contains("read-only mode"),
+            "the client must be told why: {value}"
+        );
+        // Nothing ran, and no token was minted to confirm it with later.
+        assert!(value.get("approval").is_none());
+        assert!(backend.calls.lock().unwrap().is_empty());
+
+        // Read tools stay open in every mode.
+        let (status, value) = route(
+            &backend,
+            &approvals,
+            "POST",
+            "/call",
+            br#"{"tool":"store.products.list","input":{}}"#,
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(backend.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn full_mode_runs_write_tools_without_an_approval_token() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        approvals.set_mode(AccessMode::Full).expect("no file yet");
+
+        let (status, value) = route(
+            &backend,
+            &approvals,
+            "POST",
+            "/call",
+            br#"{"tool":"store.products.create","input":{"name":"Hat"}}"#,
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["id"], 99);
+        // Directly run: nothing was minted for the client to confirm.
+        assert!(value.get("requires_approval").is_none());
+        assert!(value.get("approval").is_none());
+        assert_eq!(backend.calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn the_access_mode_round_trips_and_rejects_unknown_modes() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+
+        // Nothing saved yet: the default the composer starts on.
+        let (status, value) = route(&backend, &approvals, "GET", "/access", b"");
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["mode"], json!("ask"));
+
+        let (status, value) = route(
+            &backend,
+            &approvals,
+            "PUT",
+            "/access",
+            br#"{"mode":"readonly"}"#,
+        );
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(value["result"]["mode"], json!("readonly"));
+        assert_eq!(approvals.mode(), AccessMode::ReadOnly);
+
+        // An unknown mode is a client error that changes nothing.
+        let (status, value) = route(
+            &backend,
+            &approvals,
+            "PUT",
+            "/access",
+            br#"{"mode":"yolo"}"#,
+        );
+        assert_eq!(status, 400, "{value}");
+        assert!(
+            value["error"].as_str().unwrap().contains("yolo"),
+            "the error must name what was rejected: {value}"
+        );
+        assert_eq!(approvals.mode(), AccessMode::ReadOnly);
+
+        // A body with no mode at all is refused the same way.
+        let (status, _) = route(&backend, &approvals, "PUT", "/access", br#"{}"#);
+        assert_eq!(status, 400);
+        assert_eq!(approvals.mode(), AccessMode::ReadOnly);
+    }
+
+    #[test]
+    fn the_access_mode_is_persisted_and_read_back() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join(ACCESS_FILE);
+
+        // No file yet: the default the gate has always used.
+        assert_eq!(Approvals::with_access_file(&path).mode(), AccessMode::Ask);
+
+        Approvals::with_access_file(&path)
+            .set_mode(AccessMode::Full)
+            .expect("persisted");
+
+        // A fresh store — the app restarting — reads the same file.
+        assert_eq!(Approvals::with_access_file(&path).mode(), AccessMode::Full);
+
+        // A damaged file falls back to "ask" instead of refusing to start.
+        std::fs::write(&path, "not json").expect("overwrite");
+        assert_eq!(Approvals::with_access_file(&path).mode(), AccessMode::Ask);
+    }
+
+    #[test]
+    fn usage_route_reports_the_plugin_totals() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let (status, value) = route(&backend, &approvals, "GET", "/usage", b"");
+        assert_eq!(status, 200, "{value}");
+        assert_eq!(
+            value["result"],
+            json!({
+                "prompt_tokens": 120,
+                "completion_tokens": 45,
+                "cached_tokens": 30,
+                "total_tokens": 165,
+                "requests": 7,
+                "last_prompt_tokens": 120,
+            })
+        );
+
+        // It only ever asks the plugin for its totals.
+        let calls = backend.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "model.usage");
+    }
+
+    #[test]
+    fn usage_route_is_bad_gateway_without_a_usage_tool() {
+        struct NoUsage;
+        impl ToolBackend for NoUsage {
+            fn call(&self, tool: &str, _input: &[u8]) -> Result<Vec<u8>, String> {
+                Err(format!("unknown tool {tool}"))
+            }
+            fn tools(&self) -> Vec<Value> {
+                Vec::new()
+            }
+        }
+        let approvals = Approvals::new();
+        let (status, value) = route(&NoUsage, &approvals, "GET", "/usage", b"");
+        assert_eq!(status, 502, "{value}");
+        assert!(
+            value["error"].as_str().unwrap().contains("model.usage"),
+            "the error must name the tool: {value}"
+        );
     }
 
     /// A plugin instance with no WASM behind it: it answers `*.tools.list`

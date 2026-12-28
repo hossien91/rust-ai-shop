@@ -69,6 +69,15 @@ pub const TEMPERATURE_KEY: &str = "model:temperature";
 /// KV key holding the default reply-token ceiling, as text.
 pub const MAX_TOKENS_KEY: &str = "model:max_tokens";
 
+/// KV key holding the running token totals as one JSON object.
+///
+/// `model.chat` adds to it after every response that carries `usage`, and
+/// `model.usage` reads it back for the composer's token popover. One key
+/// rather than five: the numbers are only ever read and written together,
+/// and a single atomic read-modify-write keeps concurrent turns from
+/// losing an increment.
+pub const USAGE_KEY: &str = "usage:totals";
+
 /// Name of the host secret holding the OpenAI API key.
 pub const API_KEY_SECRET: &str = "openai_api_key";
 
@@ -97,6 +106,11 @@ pub const TOOLS: &[Tool] = &[
     Tool::with_schema(
         "proxy.models",
         "List the model ids this provider offers.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
+        "model.usage",
+        "Cumulative token usage across every chat this provider served: prompt, completion, cache hits, total, request count and the last prompt size. Zeros until the first chat. Output: {\"prompt_tokens\":N,\"completion_tokens\":N,\"cached_tokens\":N,\"total_tokens\":N,\"requests\":N,\"last_prompt_tokens\":N}.",
         r#"{"type":"object","properties":{}}"#,
     ),
 ];
@@ -240,6 +254,41 @@ pub struct Usage {
     /// Tokens in prompt plus completion.
     #[serde(default)]
     pub total_tokens: Option<u32>,
+    /// Prompt breakdown the API reports, when it does (cache hits live here).
+    #[serde(default)]
+    pub prompt_tokens_details: Option<PromptTokensDetails>,
+}
+
+/// Per-prompt details: how many of the prompt tokens were cache hits.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PromptTokensDetails {
+    /// Prompt tokens served from the provider's prompt cache.
+    #[serde(default)]
+    pub cached_tokens: Option<u32>,
+}
+
+/// The running token totals this provider has served, persisted in
+/// [`USAGE_KEY`] and returned by `model.usage` / `GET /usage`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UsageTotals {
+    /// Sum of prompt tokens over every chat.
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    /// Sum of completion tokens over every chat.
+    #[serde(default)]
+    pub completion_tokens: u64,
+    /// Sum of cache-hit prompt tokens over every chat.
+    #[serde(default)]
+    pub cached_tokens: u64,
+    /// Sum of total tokens over every chat.
+    #[serde(default)]
+    pub total_tokens: u64,
+    /// How many chats reported usage.
+    #[serde(default)]
+    pub requests: u64,
+    /// Prompt size of the most recent chat (the composer's context row).
+    #[serde(default)]
+    pub last_prompt_tokens: u64,
 }
 
 /// What the OpenAI API answers with. Unknown fields are ignored, so a newer
@@ -612,6 +661,12 @@ impl<C: Context> ModelPlugin<C> {
             .next()
             .map(|choice| choice.message)
             .unwrap_or_default();
+        // Accumulate the usage before building the output: the composer's
+        // token popover reads these totals, and a chat that fails to
+        // encode its own output still consumed tokens upstream.
+        if let Some(usage) = completion.usage.as_ref() {
+            self.record_usage(usage);
+        }
         let output = ChatOutput {
             content: message.content,
             tool_calls: message.tool_calls,
@@ -619,6 +674,46 @@ impl<C: Context> ModelPlugin<C> {
         };
         serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
             message: format!("encoding the chat output: {error}"),
+        })
+    }
+
+    /// Fold one response's usage into the running totals in [`USAGE_KEY`].
+    ///
+    /// A corrupt or missing value resets to zeros instead of failing the
+    /// chat: the totals are a convenience metric, never a reason to drop
+    /// a reply the user is waiting for.
+    fn record_usage(&mut self, usage: &Usage) {
+        let mut totals = self.read_totals();
+        totals.prompt_tokens += usage.prompt_tokens.unwrap_or(0) as u64;
+        totals.completion_tokens += usage.completion_tokens.unwrap_or(0) as u64;
+        totals.cached_tokens += usage
+            .prompt_tokens_details
+            .as_ref()
+            .and_then(|details| details.cached_tokens)
+            .unwrap_or(0) as u64;
+        totals.total_tokens += usage.total_tokens.unwrap_or(0) as u64;
+        totals.requests += 1;
+        totals.last_prompt_tokens = usage.prompt_tokens.unwrap_or(0) as u64;
+        if let Ok(text) = serde_json::to_string(&totals) {
+            // A KV failure must not fail the chat either — same reasoning.
+            let _ = self.context.kv_set(USAGE_KEY, text.as_bytes());
+        }
+    }
+
+    /// The accumulated totals, or zeros when nothing was recorded yet.
+    fn read_totals(&mut self) -> UsageTotals {
+        self.context
+            .kv_get(USAGE_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<UsageTotals>(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// `model.usage`: the running totals for the composer's token popover.
+    fn usage_totals(&mut self) -> Result<Vec<u8>, PluginError> {
+        serde_json::to_vec(&self.read_totals()).map_err(|error| PluginError::Internal {
+            message: format!("encoding the usage totals: {error}"),
         })
     }
 }
@@ -685,6 +780,7 @@ impl<C: Context> Plugin for ModelPlugin<C> {
             "model.tools.list" => Ok(tools_list()),
             "model.list_models" => self.list_models(input),
             "proxy.models" => self.proxy_models(input),
+            "model.usage" => self.usage_totals(),
             other => Err(unsupported(other)),
         }
     }
@@ -701,7 +797,7 @@ mod tests {
     };
     use serde_json::{Value, json};
 
-    use super::{API_KEY_SECRET, DEFAULT_MODEL, ModelPlugin, TOOLS};
+    use super::{API_KEY_SECRET, DEFAULT_MODEL, ModelPlugin, TOOLS, USAGE_KEY};
 
     /// A request the context received, with owned fields so it outlives the
     /// call that produced it.
@@ -821,6 +917,9 @@ mod tests {
     fn granted_context() -> RecordingContext {
         RecordingContext::with(vec![
             Capability::Log,
+            // `model.chat` folds every response's usage into the KV totals;
+            // without the capability the accumulation would silently no-op.
+            Capability::Kv,
             Capability::Secrets,
             Capability::Http(vec!["api.openai.com".to_string()]),
         ])
@@ -872,6 +971,72 @@ mod tests {
         let output = plugin.call("model.chat", input()).unwrap();
         let value: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["usage"]["total_tokens"], json!(8));
+    }
+
+    /// Two chats fold into the same totals, and `model.usage` reads them
+    /// back in the shape `GET /usage` wraps for the composer. The mock
+    /// replays one canned response, so each chat contributes the same
+    /// numbers and the totals are simply doubled.
+    #[test]
+    fn usage_totals_accumulate_over_two_chats() {
+        let body = r#"{"choices":[{"message":{"content":"a"}}],"usage":{"prompt_tokens":100,"completion_tokens":20,"total_tokens":120}}"#;
+        let mut plugin = ModelPlugin::new(granted_context().with_response(200, body.as_bytes()));
+        plugin.call("model.chat", input()).unwrap();
+        plugin.call("model.chat", input()).unwrap();
+
+        let output = plugin.call("model.usage", br#"{}"#).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["prompt_tokens"], json!(200));
+        assert_eq!(value["completion_tokens"], json!(40));
+        assert_eq!(value["total_tokens"], json!(240));
+        assert_eq!(value["cached_tokens"], json!(0));
+        assert_eq!(value["requests"], json!(2));
+        assert_eq!(value["last_prompt_tokens"], json!(100));
+    }
+
+    /// Cache hits are only reported inside `prompt_tokens_details`; a
+    /// response without that block must not inflate the cache counter.
+    #[test]
+    fn cached_tokens_are_read_from_prompt_tokens_details() {
+        let body = r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":100,"completion_tokens":5,"total_tokens":105,"prompt_tokens_details":{"cached_tokens":80}}}"#;
+        let mut plugin = ModelPlugin::new(granted_context().with_response(200, body.as_bytes()));
+        plugin.call("model.chat", input()).unwrap();
+
+        let output = plugin.call("model.usage", br#"{}"#).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["cached_tokens"], json!(80));
+        assert_eq!(value["prompt_tokens"], json!(100));
+    }
+
+    /// Before any chat the popover must show zeros, not an error.
+    #[test]
+    fn usage_totals_are_zeros_before_any_chat() {
+        let mut plugin = ModelPlugin::new(granted_context());
+        let output = plugin.call("model.usage", br#"{}"#).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["total_tokens"], json!(0));
+        assert_eq!(value["requests"], json!(0));
+    }
+
+    /// A corrupt totals record must not break the chat that caused it:
+    /// the counter restarts from zeros instead of failing the reply.
+    #[test]
+    fn corrupt_usage_kv_resets_instead_of_failing_the_chat() {
+        let body = r#"{"choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#;
+        let mut context = granted_context().with_response(200, body.as_bytes());
+        context
+            .kv_set(USAGE_KEY, b"not json at all")
+            .expect("seed the corrupt value");
+        let mut plugin = ModelPlugin::new(context);
+
+        plugin
+            .call("model.chat", input())
+            .expect("chat still works");
+
+        let output = plugin.call("model.usage", br#"{}"#).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["prompt_tokens"], json!(7));
+        assert_eq!(value["requests"], json!(1));
     }
 
     #[test]
@@ -1055,7 +1220,8 @@ mod tests {
                 "model.configure",
                 "model.tools.list",
                 "model.list_models",
-                "proxy.models"
+                "proxy.models",
+                "model.usage"
             ]
         );
         let schema: Value = serde_json::from_str(TOOLS[0].input_schema.unwrap()).unwrap();

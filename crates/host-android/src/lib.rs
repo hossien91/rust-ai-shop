@@ -279,7 +279,7 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
         eprintln!("rust-ai-shop: plugin not loaded: {note}");
     }
     let backend: std::sync::Arc<dyn host::serve::ToolBackend> = std::sync::Arc::new(router);
-    let server = host::serve::Server::new(backend, token);
+    let server = host::serve::Server::new(backend, token, Some(data_path));
     let addr = format!("127.0.0.1:{}", port.clamp(1, 65_535));
     std::thread::spawn(move || {
         let _ = server.run(&addr);

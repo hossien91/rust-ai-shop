@@ -5,6 +5,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.encodeToString
@@ -42,6 +43,8 @@ import java.util.concurrent.TimeUnit
  * - GET  /live                  (no auth; process liveness, no plugin call)
  * - GET  /health                (no auth; plugin upstream health)
  * - GET  /tools                  (Bearer)
+ * - GET  /access                 (Bearer; composer access mode; PUT switches it)
+ * - GET  /usage                  (Bearer; cumulative token counters)
  * - POST /call                   (Bearer; write tools need the two-step
  *                                 approval gate: mint -> confirm, 10 min TTL)
  * - GET  /v1/models              (Bearer)
@@ -389,6 +392,85 @@ class ApiClient(
                 val result = root?.get("result")
                     ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
                 CallResult.Ok(json.decodeFromJsonElement(PluginsState.serializer(), result))
+            }
+        } catch (e: IOException) {
+            CallResult.Error(ApiError.Network(e.toUserMessage()))
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // access mode / usage (composer popovers)
+    // ------------------------------------------------------------------
+
+    /**
+     * `GET /access` — the mode the composer's دسترسی popover shows:
+     * `ask` (confirm every write), `full` (all tools) or `readonly`.
+     * The host owns the value; this client only reads it.
+     */
+    suspend fun access(): CallResult<AccessState> = withContext(Dispatchers.IO) {
+        val request = authedRequest("/access").get().build()
+        try {
+            client.newCall(request).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = resp.parseJsonOrNull(text)
+                if (resp.code !in 200..299) {
+                    return@use CallResult.Error(httpError(resp.code, root?.errorText()))
+                }
+                val result = root?.get("result")
+                    ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                CallResult.Ok(json.decodeFromJsonElement(AccessState.serializer(), result))
+            }
+        } catch (e: IOException) {
+            CallResult.Error(ApiError.Network(e.toUserMessage()))
+        }
+    }
+
+    /**
+     * `PUT /access` — switch the mode to one of `full` / `readonly` /
+     * `ask`. The host answers 400 for anything else, which surfaces as
+     * [CallResult.Error] (the caller keeps the previous mode).
+     */
+    suspend fun setAccess(mode: String): CallResult<AccessState> =
+        withContext(Dispatchers.IO) {
+            val body = buildJsonObject {
+                put("mode", mode)
+            }
+            val request = authedRequest("/access")
+                .put(body.toString().toRequestBody(JSON_MEDIA))
+                .build()
+            try {
+                client.newCall(request).execute().use { resp ->
+                    val text = resp.body?.string().orEmpty()
+                    val root = resp.parseJsonOrNull(text)
+                    if (resp.code !in 200..299) {
+                        return@use CallResult.Error(httpError(resp.code, root?.errorText()))
+                    }
+                    val result = root?.get("result")
+                        ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                    CallResult.Ok(json.decodeFromJsonElement(AccessState.serializer(), result))
+                }
+            } catch (e: IOException) {
+                CallResult.Error(ApiError.Network(e.toUserMessage()))
+            }
+        }
+
+    /**
+     * `GET /usage` — the cumulative counters behind the composer's توکن
+     * popover (prompt/completion/cached/total tokens, request count and
+     * the last request's prompt size).
+     */
+    suspend fun usage(): CallResult<UsageTotals> = withContext(Dispatchers.IO) {
+        val request = authedRequest("/usage").get().build()
+        try {
+            client.newCall(request).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = resp.parseJsonOrNull(text)
+                if (resp.code !in 200..299) {
+                    return@use CallResult.Error(httpError(resp.code, root?.errorText()))
+                }
+                val result = root?.get("result")
+                    ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                CallResult.Ok(json.decodeFromJsonElement(UsageTotals.serializer(), result))
             }
         } catch (e: IOException) {
             CallResult.Error(ApiError.Network(e.toUserMessage()))
@@ -855,6 +937,31 @@ data class ChatCompletionResult(
     val toolCalls: List<ToolCall> = emptyList(),
     val usage: Usage? = null,
     val finishReason: String? = null,
+)
+
+/**
+ * `GET|PUT /access`: the composer's access mode as the host holds it —
+ * `ask` (confirm every write), `full` (all tools) or `readonly`.
+ *
+ * Declared here rather than in `Models.kt` because only this file is
+ * owned by the composer-wiring change; the shape mirrors the DTOs there.
+ */
+@Serializable
+data class AccessState(val mode: String = "ask")
+
+/**
+ * `GET /usage`: cumulative token counters behind the composer's توکن
+ * popover. The snake_case names match the JSON exactly, and every field
+ * has a default so a partial body decodes instead of erroring.
+ */
+@Serializable
+data class UsageTotals(
+    val prompt_tokens: Long = 0,
+    val completion_tokens: Long = 0,
+    val cached_tokens: Long = 0,
+    val total_tokens: Long = 0,
+    val requests: Long = 0,
+    val last_prompt_tokens: Long = 0,
 )
 
 /**

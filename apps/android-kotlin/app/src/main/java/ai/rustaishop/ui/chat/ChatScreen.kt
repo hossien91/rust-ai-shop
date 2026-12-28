@@ -21,19 +21,27 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ai.rustaishop.core.ApiClient
+import ai.rustaishop.core.CallResult
+import ai.rustaishop.core.NativeBackend
+import ai.rustaishop.core.UsageTotals
 import ai.rustaishop.ui.components.ApprovalCard
 import ai.rustaishop.ui.components.Composer
 import ai.rustaishop.ui.components.MessageBubble
 import ai.rustaishop.ui.components.ToolStepChip
 import ai.rustaishop.ui.components.ThinkingIndicator
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -45,6 +53,26 @@ fun ChatScreen(
     val listState = rememberLazyListState()
     val clipboard = LocalClipboardManager.current
     val snackbarHostState = remember { SnackbarHostState() }
+
+    // The composer's دسترسی/توکن popovers talk to GET|PUT /access and
+    // GET /usage. ChatViewModel's client is private and AppNav owns the
+    // shared instance, so this screen builds its own against the same
+    // in-process bridge: same default base URL and the same bearer token
+    // NativeBackend mints for the bridge.
+    val client = remember {
+        ApiClient(baseUrl = ApiClient.DEFAULT_BASE_URL, tokenProvider = { NativeBackend.token })
+    }
+    val scope = rememberCoroutineScope()
+    var accessMode by remember { mutableStateOf("ask") }
+    var usage by remember { mutableStateOf<UsageTotals?>(null) }
+    var usageLoading by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        val r = client.access()
+        // A failed read keeps the safe default (`ask`): the popover just
+        // shows the starting mode until the user picks one.
+        if (r is CallResult.Ok) accessMode = r.value.mode
+    }
 
     LaunchedEffect(state.messages.size) {
         if (state.messages.isNotEmpty()) {
@@ -134,7 +162,26 @@ fun ChatScreen(
                 onSend = { viewModel.send() },
                 onStop = { viewModel.stop() },
                 onModelClick = { },
-                onAccessClick = { },
+                onSelectAccess = { mode ->
+                    scope.launch {
+                        val r = client.setAccess(mode)
+                        // A refused mode (400) keeps the previous one on the button.
+                        if (r is CallResult.Ok) accessMode = r.value.mode
+                    }
+                },
+                onTokenClick = {
+                    scope.launch {
+                        usageLoading = true
+                        usage = when (val r = client.usage()) {
+                            is CallResult.Ok -> r.value
+                            else -> null
+                        }
+                        usageLoading = false
+                    }
+                },
+                accessMode = accessMode,
+                usage = usage,
+                usageLoading = usageLoading,
                 onAttachClick = { },
                 models = state.models,
                 selectedModelId = state.selectedModelId,
