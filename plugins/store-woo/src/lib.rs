@@ -1163,6 +1163,7 @@ const VARIATION_FIELDS: &[&str] = &[
     "regular_price",
     "sale_price",
     "sku",
+    "name",
     "status",
     "description",
     "stock_quantity",

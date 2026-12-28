@@ -136,6 +136,10 @@ data class ShopUiState(
     val variationsLoading: Boolean = false,
     /** Images picked for variations but not saved yet: variationId → (id, url). */
     val variationImages: Map<Long, Pair<Long, String>> = emptyMap(),
+    /** انبار: the variable product whose combinations are expanded. */
+    val expandedProductId: Long? = null,
+    val expandedVariations: List<Variation> = emptyList(),
+    val expandedVariationsLoading: Boolean = false,
 ) {
     /** KPI computed from already-loaded data (no fabricated numbers). */
     val todayOrdersCount: Int get() = orders.size
@@ -427,6 +431,68 @@ class ShopViewModel(private val client: ApiClient) : ViewModel() {
     }
 
     /** Quick inventory edit from the list (stock / price). */
+    /** Toggle expanded variations for a variable product in inventory. */
+    fun toggleInventoryVariations(product: ProductDto) {
+        val id = product.id
+        val wasExpanded = _state.value.expandedProductId == id
+        if (wasExpanded) {
+            _state.update { it.copy(expandedProductId = null, expandedVariations = emptyList()) }
+            return
+        }
+        _state.update { it.copy(expandedProductId = id, expandedVariations = emptyList(), expandedVariationsLoading = true) }
+        loadExpandedVariations(id)
+    }
+
+    private fun loadExpandedVariations(productId: Long) {
+        viewModelScope.launch {
+            _state.update { it.copy(expandedVariationsLoading = true) }
+            val input = buildJsonObject { put("id", productId) }
+            when (val r = client.callTool("store.variations.list", input, ListSerializer(Variation.serializer()))) {
+                is CallResult.Ok -> _state.update { st ->
+                    if (st.expandedProductId == productId) st.copy(expandedVariations = r.value, expandedVariationsLoading = false) else st
+                }
+                is CallResult.Error -> _state.update { it.copy(expandedVariationsLoading = false, errorFa = r.messageFa) }
+                is CallResult.ApprovalRequired -> _state.update { it.copy(expandedVariationsLoading = false) }
+            }
+        }
+    }
+
+    /** Save one variation's fields from inventory. */
+    fun saveInventoryVariation(productId: Long, variationId: Long, sku: String, name: String, price: String, discount: String, qty: Int) {
+        val input = buildJsonObject {
+            put("id", productId)
+            put("variation_id", variationId)
+            if (sku.isNotBlank()) put("sku", sku)
+            if (name.isNotBlank()) put("name", name)
+            if (price.isNotBlank()) put("regular_price", price.trim())
+            if (discount.isNotBlank()) put("sale_price", discount.trim())
+            put("stock_quantity", qty)
+            put("stock_status", if (qty > 0) "instock" else "outofstock")
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isLoading = true, errorFa = null) }
+            when (val r = client.call("store.variations.update", input, JsonElement.serializer())) {
+                is CallResult.ApprovalRequired -> _state.update { st ->
+                    st.copy(
+                        isLoading = false,
+                        pendingApproval = PendingApproval(
+                            tool = "store.variations.update",
+                            input = input,
+                            token = r.token,
+                            summaryFa = "ذخیره متغیر #$variationId",
+                            argHashShort = shortHashOf(input),
+                        ),
+                    )
+                }
+                is CallResult.Ok -> {
+                    _state.update { it.copy(isLoading = false, noticeFa = "ذخیره شد.") }
+                    loadExpandedVariations(productId)
+                }
+                is CallResult.Error -> _state.update { it.copy(isLoading = false, errorFa = r.messageFa) }
+            }
+        }
+    }
+
     fun quickUpdateInventory(productId: Long, quantity: Int, price: String? = null) {
         // Stock has its own write tool; price goes through products.update.
         // Both must pass the approval card, sequentially.

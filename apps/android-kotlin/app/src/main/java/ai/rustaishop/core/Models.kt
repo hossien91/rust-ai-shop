@@ -250,6 +250,8 @@ data class Variation(
     val attributes: List<JsonElement> = emptyList(),
     /** Raw image object `{id, src}` or null. */
     val image: JsonElement? = null,
+    val sku: String = "",
+    val name: String = "",
 ) {
     val regular_price: String get() = regularPrice
     val sale_price: String get() = salePrice

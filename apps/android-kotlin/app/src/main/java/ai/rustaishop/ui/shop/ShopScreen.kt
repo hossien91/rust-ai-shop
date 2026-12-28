@@ -400,6 +400,10 @@ private fun OrdersSection(state: ShopUiState, viewModel: ShopViewModel) {
 
 @Composable
 private fun InventorySection(state: ShopUiState, viewModel: ShopViewModel) {
+    val expandedProductId = state.expandedProductId
+    val expandedVariations = state.expandedVariations
+    val expandedVariationsLoading = state.expandedVariationsLoading
+
     Column(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         SearchField(
             value = state.productSearch,
@@ -419,11 +423,42 @@ private fun InventorySection(state: ShopUiState, viewModel: ShopViewModel) {
                 EmptyNote(if (state.isLoading) "در حال بارگذاری…" else "کالایی نیست.")
             } else {
                 state.products.forEach { p ->
+                    val isExpanded = expandedProductId == p.id
+                    // Toggle on variable products; simple products open detail.
+                    val onClick = if (p.type == "variable") {
+                        { viewModel.toggleInventoryVariations(p) }
+                    } else {
+                        { viewModel.openProduct(p) }
+                    }
                     InventoryRow(
                         product = p,
+                        expanded = isExpanded,
+                        onClick = onClick,
                         onSave = { qty, _price -> viewModel.quickUpdateInventory(p.id, qty) },
-                        onOpen = { viewModel.openProduct(p) },
                     )
+                    if (isExpanded) {
+                        if (expandedVariationsLoading) {
+                            Text("در حال بارگذاری ترکیب‌ها…", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        } else {
+                            Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 16.dp)) {
+                                Text(
+                                    "ترکیب‌ها: ${expandedVariations.size}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold,
+                                    color = ShopPrimary,
+                                )
+                            }
+                            expandedVariations.forEach { variation ->
+                                VariationInventoryRow(
+                                    variation = variation,
+                                    enabled = !state.isLoading,
+                                    onSave = { sku, name, price, discount, qty ->
+                                        viewModel.saveInventoryVariation(p.id, variation.id, sku, name, price, discount, qty)
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -439,44 +474,107 @@ private fun InventorySection(state: ShopUiState, viewModel: ShopViewModel) {
 }
 
 @Composable
-private fun InventoryRow(product: ProductDto, onSave: (Int, String?) -> Unit, onOpen: () -> Unit) {
-    var qtyText by remember(product.id, product.stock_quantity) { mutableStateOf(product.stock_quantity.toString()) }
+private fun InventoryRow(
+    product: ProductDto,
+    expanded: Boolean,
+    onClick: () -> Unit,
+    onSave: (Int, String?) -> Unit,
+) {
+    var skuText by remember(product.id, product.sku) { mutableStateOf(product.sku) }
+    var nameText by remember(product.id, product.name) { mutableStateOf(product.name) }
     var priceText by remember(product.id, product.regular_price) { mutableStateOf(product.regular_price) }
+    var discountText by remember(product.id, product.sale_price) { mutableStateOf(product.sale_price) }
+    var qtyText by remember(product.id, product.stock_quantity) { mutableStateOf(product.stock_quantity.toString()) }
+
+    val cardColor = if (expanded) ShopChip else MaterialTheme.colorScheme.surface
     Card(
-        modifier = Modifier.fillMaxWidth().clickable { onOpen() },
+        modifier = Modifier.fillMaxWidth().clickable { onClick() },
         shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        colors = CardDefaults.cardColors(containerColor = cardColor),
         border = androidx.compose.foundation.BorderStroke(1.dp, ShopLine),
     ) {
-        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(product.name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, modifier = Modifier.weight(1f))
-                StatusBadge(
-                    label = stockLabelOf(product),
-                    tone = when {
-                        product.stock_quantity <= 0L || product.stock_status == "outofstock" -> StatusTone.Error
-                        product.stock_quantity in 1..5 -> StatusTone.Warning
-                        else -> StatusTone.Neutral
-                    },
-                )
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+        // LTR row: image | sku | name | price | discount | qty | save
+        Column(Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                // Image placeholder (40dp)
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(ShopChip),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(Icons.Filled.Inventory2, contentDescription = null, tint = ShopPrimary, modifier = Modifier.size(16.dp))
+                }
+                // SKU (editable)
                 OutlinedTextField(
-                    value = qtyText,
-                    onValueChange = { qtyText = it.filter { c -> c.isDigit() } },
-                    label = { Text("موجودی") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    value = skuText,
+                    onValueChange = { skuText = it },
+                    label = { Text("SKU", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
+                // Name (editable)
+                OutlinedTextField(
+                    value = nameText,
+                    onValueChange = { nameText = it },
+                    label = { Text("نام", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
+                    modifier = Modifier.weight(2f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                )
+                // Price (editable)
                 OutlinedTextField(
                     value = priceText,
                     onValueChange = { priceText = it },
-                    label = { Text("قیمت (تومان)") },
+                    label = { Text("قیمت", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1.5f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                )
+                // Discount price (editable)
+                OutlinedTextField(
+                    value = discountText,
+                    onValueChange = { discountText = it },
+                    label = { Text("تخفیف", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1.5f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                )
+                // Quantity (editable)
+                OutlinedTextField(
+                    value = qtyText,
+                    onValueChange = { qtyText = it.filter { c -> c.isDigit() } },
+                    label = { Text("تعداد", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
-                Button(onClick = { qtyText.toIntOrNull()?.let { onSave(it, priceText.ifBlank { null }) } }) {
-                    Text("ذخیره")
+                // Save button
+                Button(
+                    onClick = {
+                        qtyText.toIntOrNull()?.let { qty ->
+                            onSave(qty, discountText.ifBlank { null })
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("ذخیره", fontSize = 10.sp)
                 }
             }
         }
@@ -935,7 +1033,106 @@ private fun CategoryChips(categories: List<Category>, selectedIds: Set<Long>, on
     }
 }
 
-/** One combination row: label, image, stock and price, save per row. */
+/** One variation row in انبار: same layout as main row, different bg color. */
+@Composable
+private fun VariationInventoryRow(
+    variation: Variation,
+    enabled: Boolean,
+    onSave: (String, String, String, String, Int) -> Unit,
+) {
+    var skuText by remember(variation.id, variation.sku) { mutableStateOf(variation.sku) }
+    var nameText by remember(variation.id, variation.name) { mutableStateOf(variation.name) }
+    var priceText by remember(variation.id, variation.regular_price) { mutableStateOf(variation.regular_price) }
+    var discountText by remember(variation.id, variation.sale_price) { mutableStateOf(variation.sale_price) }
+    var qtyText by remember(variation.id, variation.stock_quantity) { mutableStateOf(variation.stock_quantity.toString()) }
+
+    // Different background color so user notices variations vs main product
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(10.dp),
+        colors = CardDefaults.cardColors(containerColor = ShopChip),
+        border = androidx.compose.foundation.BorderStroke(1.dp, ShopPrimary),
+    ) {
+        Column(Modifier.padding(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                // SKU
+                OutlinedTextField(
+                    value = skuText,
+                    onValueChange = { skuText = it },
+                    label = { Text("SKU", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                )
+                // Name (variation name like "Red | XL")
+                OutlinedTextField(
+                    value = nameText,
+                    onValueChange = { nameText = it },
+                    label = { Text("نام", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    enabled = enabled,
+                    modifier = Modifier.weight(2f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                )
+                // Price
+                OutlinedTextField(
+                    value = priceText,
+                    onValueChange = { priceText = it },
+                    label = { Text("قیمت", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    enabled = enabled,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1.5f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                )
+                // Discount
+                OutlinedTextField(
+                    value = discountText,
+                    onValueChange = { discountText = it },
+                    label = { Text("تخفیف", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    enabled = enabled,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1.5f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                )
+                // Qty
+                OutlinedTextField(
+                    value = qtyText,
+                    onValueChange = { qtyText = it.filter { c -> c.isDigit() } },
+                    label = { Text("تعداد", fontSize = 9.sp) },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.labelSmall,
+                    enabled = enabled,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
+                )
+                // Save
+                Button(
+                    onClick = {
+                        qtyText.toIntOrNull()?.let { qty ->
+                            onSave(skuText, nameText, priceText, discountText, qty)
+                        }
+                    },
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("ذخیره", fontSize = 10.sp)
+                }
+            }
+        }
+    }
+}
 @Composable
 private fun VariationEditRow(
     variation: Variation,
@@ -1005,14 +1202,14 @@ private fun VariationEditRow(
     }
 }
 
-/** `رنگ: قرمز · سایز: M` from a variation's raw attribute pairs. */
+/** `قرمز | سایز xl` from a variation's raw attribute pairs: first option bare, rest as `name value`. */
 private fun variationLabelOf(variation: Variation): String =
-    variation.attributes.mapNotNull { element ->
-        val obj = element as? JsonObject ?: return@mapNotNull null
-        val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-        val option = obj["option"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
-        "$name: $option"
-    }.joinToString("  ·  ").ifBlank { "متغیر #${variation.id}" }
+    variation.attributes.mapIndexedNotNull { index, element ->
+        val obj = element as? JsonObject ?: return@mapIndexedNotNull null
+        val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapIndexedNotNull null
+        val option = obj["option"]?.jsonPrimitive?.contentOrNull ?: return@mapIndexedNotNull null
+        if (index == 0) option else "$name $option"
+    }.joinToString(" | ").ifBlank { "متغیر #${variation.id}" }
 
 // ---------------------------------------------------------------- pieces
 
