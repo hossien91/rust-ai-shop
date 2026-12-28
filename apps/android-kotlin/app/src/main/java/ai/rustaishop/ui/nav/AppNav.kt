@@ -59,7 +59,6 @@ import ai.rustaishop.core.CallResult
 import ai.rustaishop.core.LogEntryDto
 import ai.rustaishop.ui.chat.ChatScreen
 import ai.rustaishop.ui.chat.ChatViewModel
-import ai.rustaishop.ui.chat.ToolStepUi
 import ai.rustaishop.ui.components.ShopTab
 import ai.rustaishop.ui.components.TopBar
 import ai.rustaishop.ui.drawer.DrawerContent
@@ -87,10 +86,6 @@ import ai.rustaishop.ui.shop.ShopViewModel
 import ai.rustaishop.ui.theme.ShopCyan
 import ai.rustaishop.ui.theme.ShopPrimaryDark
 import kotlinx.coroutines.launch
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Which panel the drawer shows: the hamburger opens quick settings
@@ -122,11 +117,7 @@ fun AppNav(client: ApiClient, startError: String? = null) {
     // Same for the logs row: the host's JSONL log through `logs.read`.
     var logsOpen by remember { mutableStateOf(false) }
 
-    val chatViewModel: ChatViewModel = viewModel(
-        factory = ChatViewModel.factory(client, agentRunner = { task, sessionId, onSteps ->
-            runAgentSteps(client, task, sessionId, onSteps)
-        }),
-    )
+    val chatViewModel: ChatViewModel = viewModel(factory = ChatViewModel.factory(client))
     val shopViewModel: ShopViewModel = viewModel(factory = ShopViewModel.factory(client))
     val drawerViewModel: DrawerViewModel = viewModel(factory = DrawerViewModel.factory(client))
     val chatState by chatViewModel.state.collectAsStateWithLifecycle()
@@ -575,53 +566,4 @@ private fun LogsDialog(client: ApiClient, onDismiss: () -> Unit) {
         confirmButton = { TextButton(onClick = { scope.launch { load() } }) { Text("تازه‌سازی") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("بستن") } },
     )
-}
-
-/**
- * Drive `agent.run` for ToolStep chips. The plain `/v1/chat/completions`
- * stream fills the bubble; this call only contributes the step log
- * (`steps[].tool_calls[].name`). Failures are silent — chips are
- * supplementary to the answer text. Runs on a background thread via
- * the blocking OkHttp call inside `callTool` (Dispatchers.IO there).
- */
-private fun runAgentSteps(
-    client: ApiClient,
-    task: String,
-    sessionId: String,
-    onSteps: (List<ToolStepUi>) -> Unit,
-) {
-    Thread {
-        val input = kotlinx.serialization.json.buildJsonObject {
-            put("task", kotlinx.serialization.json.JsonPrimitive(task))
-            put("session_id", kotlinx.serialization.json.JsonPrimitive(sessionId))
-        }
-        val result = kotlinx.coroutines.runBlocking {
-            client.callTool(
-                tool = "agent.run",
-                input = input,
-                serializer = kotlinx.serialization.json.JsonElement.serializer(),
-            )
-        }
-        if (result is ai.rustaishop.core.CallResult.Ok) {
-            onSteps(parseAgentSteps(result.value))
-        }
-    }.start()
-}
-
-private fun parseAgentSteps(root: kotlinx.serialization.json.JsonElement): List<ToolStepUi> {
-    val obj = root as? JsonObject ?: return emptyList()
-    val stepsArr = obj["steps"] as? JsonArray ?: return emptyList()
-    val out = mutableListOf<ToolStepUi>()
-    var idx = 0
-    for (stepEl in stepsArr) {
-        val step = stepEl as? JsonObject ?: continue
-        val calls = step["tool_calls"] as? JsonArray ?: continue
-        for (callEl in calls) {
-            val call = callEl as? JsonObject ?: continue
-            val name = call["name"]?.jsonPrimitive?.contentOrNull ?: "ابزار"
-            out += ToolStepUi(id = "step-$idx", toolName = name, statusLabel = "اجرا شد", isDone = true)
-            idx++
-        }
-    }
-    return out
 }

@@ -6,6 +6,7 @@ import androidx.lifecycle.viewModelScope
 import ai.rustaishop.core.ApiClient
 import ai.rustaishop.core.CallResult
 import ai.rustaishop.core.ChatMessage
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -13,8 +14,10 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -59,10 +62,7 @@ data class PendingApproval(
     val argHashShort: String,
 )
 
-class ChatViewModel(
-    private val client: ApiClient,
-    private val agentRunner: (task: String, sessionId: String, onSteps: (List<ToolStepUi>) -> Unit) -> Unit,
-) : ViewModel() {
+class ChatViewModel(private val client: ApiClient) : ViewModel() {
 
     private val _state = MutableStateFlow(ChatUiState())
     val state: StateFlow<ChatUiState> = _state.asStateFlow()
@@ -150,54 +150,113 @@ class ChatViewModel(
             listOf(ChatMessage.user(text))
         val model = current.selectedModelId
 
+        val sessionId = current.sessionId
         streamJob = viewModelScope.launch {
-            // The agent loop produces ToolSteps; the plain chat completion
-            // produces the answer. We drive both: agent steps update the
-            // chips above the bubble, chat stream fills the bubble text.
-            val call = client.chatStream(
-                messages = history,
-                model = model,
-                onDelta = { delta ->
-                    _state.update { st ->
-                        st.copy(messages = st.messages.map { m ->
-                            if (m.id == assistantId) m.copy(text = m.text + delta) else m
-                        })
-                    }
-                },
-                onDone = { finalText, _ ->
-                    _state.update { st ->
-                        st.copy(
-                            isStreaming = false,
-                            messages = st.messages.map { m ->
-                                if (m.id == assistantId) m.copy(text = finalText.ifBlank { m.text }, isStreaming = false) else m
-                            },
-                        )
-                    }
-                },
-                onError = { msgFa ->
-                    _state.update { st ->
-                        st.copy(
-                            isStreaming = false,
-                            errorFa = msgFa,
-                            messages = st.messages.map { m ->
-                                if (m.id == assistantId) m.copy(text = if (m.text.isBlank()) msgFa else m.text, isStreaming = false, role = if (m.text.isBlank()) "error" else m.role) else m
-                            },
-                        )
-                    }
-                },
-            )
-            streamCall = call
-            // Kick the agent loop for step chips in the background; its
-            // answer is not duplicated into the bubble (chat already did).
-            runCatching {
-                agentRunner(text, current.sessionId) { steps ->
-                    _state.update { st ->
-                        st.copy(messages = st.messages.map { m ->
-                            if (m.id == assistantId) m.copy(steps = steps) else m
-                        })
-                    }
+            // The agent loop is the real path: it drives the model with
+            // the whole tool registry (shop, files, shell, logs), so the
+            // bubble shows what the tools actually did. A plain streamed
+            // completion is only the fallback for when the agent plugin
+            // is not installed or refuses to run.
+            val agentAnswer = runAgentTurn(text, sessionId) { steps ->
+                _state.update { st ->
+                    st.copy(messages = st.messages.map { m ->
+                        if (m.id == assistantId) m.copy(steps = steps) else m
+                    })
                 }
             }
+            if (agentAnswer != null) {
+                _state.update { st ->
+                    st.copy(
+                        isStreaming = false,
+                        messages = st.messages.map { m ->
+                            if (m.id == assistantId) {
+                                m.copy(text = agentAnswer, isStreaming = false)
+                            } else m
+                        },
+                    )
+                }
+            } else {
+                val call = client.chatStream(
+                    messages = history,
+                    model = model,
+                    onDelta = { delta ->
+                        _state.update { st ->
+                            st.copy(messages = st.messages.map { m ->
+                                if (m.id == assistantId) m.copy(text = m.text + delta) else m
+                            })
+                        }
+                    },
+                    onDone = { finalText, _ ->
+                        _state.update { st ->
+                            st.copy(
+                                isStreaming = false,
+                                messages = st.messages.map { m ->
+                                    if (m.id == assistantId) m.copy(text = finalText.ifBlank { m.text }, isStreaming = false) else m
+                                },
+                            )
+                        }
+                    },
+                    onError = { msgFa ->
+                        _state.update { st ->
+                            st.copy(
+                                isStreaming = false,
+                                errorFa = msgFa,
+                                messages = st.messages.map { m ->
+                                    if (m.id == assistantId) m.copy(text = if (m.text.isBlank()) msgFa else m.text, isStreaming = false, role = if (m.text.isBlank()) "error" else m.role) else m
+                                },
+                            )
+                        }
+                    },
+                )
+                streamCall = call
+            }
+        }
+    }
+
+    /**
+     * One `agent.run` turn through the bridge: the loop runs the model
+     * with the whole tool registry and answers with its final text plus
+     * the step log.
+     *
+     * Returns `null` only when the agent itself is unavailable (plugin
+     * missing, bridge refused) — the caller then falls back to a plain
+     * streamed completion. A turn that ran but never reached an answer
+     * (step budget) returns a Persian note instead, so "no answer" is
+     * never mistaken for "agent missing".
+     */
+    private suspend fun runAgentTurn(
+        task: String,
+        sessionId: String,
+        onSteps: (List<ToolStepUi>) -> Unit,
+    ): String? {
+        val input = buildJsonObject {
+            put("task", JsonPrimitive(task))
+            put("session_id", JsonPrimitive(sessionId))
+        }
+        val result = try {
+            client.callTool(
+                tool = "agent.run",
+                input = input,
+                serializer = JsonElement.serializer(),
+            )
+        } catch (cancellation: CancellationException) {
+            throw cancellation
+        } catch (error: Exception) {
+            return null
+        }
+        return when (result) {
+            is CallResult.Ok -> {
+                val steps = parseAgentSteps(result.value)
+                if (steps.isNotEmpty()) onSteps(steps)
+                val answer = (result.value as? JsonObject)
+                    ?.get("answer")
+                    ?.jsonPrimitive
+                    ?.contentOrNull
+                answer?.takeIf { it.isNotBlank() }
+                    ?: "به بودجهٔ نوبت رسید؛ پاسخ نهایی داده نشد."
+            }
+            is CallResult.Error -> null
+            is CallResult.ApprovalRequired -> null
         }
     }
 
@@ -214,17 +273,21 @@ class ChatViewModel(
         }
     }
 
-    /** Approve a pending write: confirm step of the two-step gate. */
+    /** Approve a pending write: re-run the agent turn with the approval. */
     fun approvePending() {
         val pending = _state.value.pendingApproval ?: return
         _state.update { it.copy(pendingApproval = null) }
-        viewModelScope.launch {
-            // Delegated to the host callback via the injected runner seam:
-            // the generic /call confirm is ShopViewModel's job; for chat,
-            // re-run the agent turn so the model sees the approval result.
-            runCatching { agentRunner("تأیید شد: ${pending.tool}", _state.value.sessionId) { _ -> } }
+        val sessionId = _state.value.sessionId
+        streamJob = viewModelScope.launch {
+            val answer = runAgentTurn("تأیید شد: ${pending.tool}", sessionId) { _ -> }
             _state.update { st ->
-                st.copy(messages = st.messages + ChatMessageUi(nextMsgId(), "assistant", "عملیات «${pending.tool}» تأیید و ارسال شد."))
+                st.copy(
+                    messages = st.messages + ChatMessageUi(
+                        nextMsgId(),
+                        "assistant",
+                        answer ?: "عملیات «${pending.tool}» تأیید و ارسال شد.",
+                    ),
+                )
             }
         }
     }
@@ -263,11 +326,11 @@ class ChatViewModel(
     private fun nextMsgId(): String = "m-${nextId++}"
 
     companion object {
-        fun factory(client: ApiClient, agentRunner: (String, String, (List<ToolStepUi>) -> Unit) -> Unit): ViewModelProvider.Factory =
+        fun factory(client: ApiClient): ViewModelProvider.Factory =
             object : ViewModelProvider.Factory {
                 @Suppress("UNCHECKED_CAST")
                 override fun <T : ViewModel> create(modelClass: Class<T>): T =
-                    ChatViewModel(client, agentRunner) as T
+                    ChatViewModel(client) as T
             }
     }
 }
@@ -310,6 +373,25 @@ fun shortHashOf(input: kotlinx.serialization.json.JsonElement): String {
     for (c in raw) h = h * 31 + c.code
     val hex = (h.toLong() and 0xFFFFFFFFL).toString(16).padStart(8, '0')
     return "${hex.take(4)}…${hex.takeLast(4)}"
+}
+
+/** The `steps` array of an `agent.run` answer, as chip rows. */
+fun parseAgentSteps(root: JsonElement): List<ToolStepUi> {
+    val obj = root as? JsonObject ?: return emptyList()
+    val stepsArr = obj["steps"] as? JsonArray ?: return emptyList()
+    val out = mutableListOf<ToolStepUi>()
+    var idx = 0
+    for (stepEl in stepsArr) {
+        val step = stepEl as? JsonObject ?: continue
+        val calls = step["tool_calls"] as? JsonArray ?: continue
+        for (callEl in calls) {
+            val call = callEl as? JsonObject ?: continue
+            val name = call["name"]?.jsonPrimitive?.contentOrNull ?: "ابزار"
+            out += ToolStepUi(id = "step-$idx", toolName = name, statusLabel = "اجرا شد", isDone = true)
+            idx++
+        }
+    }
+    return out
 }
 
 fun orderStatusFa(status: String?): String = when (status?.lowercase()) {
