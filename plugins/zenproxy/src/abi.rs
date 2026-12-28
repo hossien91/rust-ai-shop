@@ -216,7 +216,7 @@ impl Context for ExtismContext {
 /// The host of an absolute URL: no scheme, no userinfo, no port — exactly
 /// the shape the host's `url_host` produces, so the guest's
 /// [`Context::require_http`] matches the same `http:` grant the host's
-/// `host_http` check uses (`http://127.0.0.1:8787/v1` → `127.0.0.1`).
+/// `host_http` check uses (`http://127.0.0.1:8888/v1` → `127.0.0.1`).
 fn host_of(url: &str) -> &str {
     let authority = url.split("://").nth(1).unwrap_or(url);
     let authority = authority.split(['/', '?', '#']).next().unwrap_or(authority);

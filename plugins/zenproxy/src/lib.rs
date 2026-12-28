@@ -2,7 +2,7 @@
 //!
 //! WASM plugin that serves OpenCode Zen's free models as a `model` provider
 //! for the rust-ai-shop host. It is the WASM rewrite of the zero-dependency
-//! `zen-proxy` gateway: instead of listening on `127.0.0.1:8787` as a
+//! `zen-proxy` gateway: instead of listening on `127.0.0.1:8888` as a
 //! standalone process, it exposes its surface as plugin tools that the host
 //! (or another plugin, through the service bridge) calls.
 //!
@@ -73,8 +73,14 @@ pub const MODELS_URL: &str = "https://opencode.ai/inference/v1/models";
 /// The inference upstream reported by [`proxy.health`](ZenProxyPlugin::health).
 pub const UPSTREAM_BASE: &str = "https://opencode.ai/inference/openai/v1";
 
+/// The TCP port this plugin's local zen-proxy gateway listens on. It is
+/// deliberately 8888 — not the 8787 the dsh-zenproxy bundle's gateway uses —
+/// so testing this plugin never collides with that gateway on the same host.
+pub const GATEWAY_PORT: u16 = 8888;
+
 /// The local zen-proxy gateway (the bun-run process), a fallback route to
-/// the free tier when the direct route cannot be reached.
+/// the free tier when the direct route cannot be reached. It listens on
+/// [`GATEWAY_PORT`].
 ///
 /// The direct route does not need it: HTTPS rides the host's bun pipe
 /// (`host::bunhttp`), the free tier fingerprints TLS stacks and accepts
@@ -82,13 +88,13 @@ pub const UPSTREAM_BASE: &str = "https://opencode.ai/inference/openai/v1";
 /// session identity (see [`ZenIdentity`]) and carries the agent tool
 /// manifest (see [`AGENT_TOOLS`]). The gateway remains useful when bun is
 /// missing on the host.
-pub const GATEWAY_BASE: &str = "http://127.0.0.1:8787/v1";
+pub const GATEWAY_BASE: &str = "http://127.0.0.1:8888/v1";
 
-/// Chat completions on the local gateway.
-pub const GATEWAY_CHAT_URL: &str = "http://127.0.0.1:8787/v1/chat/completions";
+/// Chat completions on the local gateway ([`GATEWAY_PORT`]).
+pub const GATEWAY_CHAT_URL: &str = "http://127.0.0.1:8888/v1/chat/completions";
 
-/// The live free-model catalog on the local gateway.
-pub const GATEWAY_MODELS_URL: &str = "http://127.0.0.1:8787/v1/models";
+/// The live free-model catalog on the local gateway ([`GATEWAY_PORT`]).
+pub const GATEWAY_MODELS_URL: &str = "http://127.0.0.1:8888/v1/models";
 
 /// Which upstream a request goes to. The direct route is primary — the
 /// host speaks it through bun, which the free tier accepts — and the local
@@ -1336,8 +1342,8 @@ mod tests {
 
     use super::{
         API_KEY_SECRET, BAKED_MODELS, CHAT_COMPLETIONS_URL, ChatRequest, DEFAULT_API_KEY,
-        DEFAULT_MODEL, GATEWAY_CHAT_URL, MODELS_URL, PREAMBLE_MARKER, TOOLS, UPSTREAM_BASE,
-        USER_AGENT, ZenProxyPlugin,
+        DEFAULT_MODEL, GATEWAY_BASE, GATEWAY_CHAT_URL, GATEWAY_MODELS_URL, GATEWAY_PORT,
+        MODELS_URL, PREAMBLE_MARKER, TOOLS, UPSTREAM_BASE, USER_AGENT, ZenProxyPlugin,
     };
 
     /// A request the context received, with owned fields so it outlives the
@@ -2093,6 +2099,16 @@ mod tests {
     #[test]
     fn the_api_key_secret_is_named() {
         assert_eq!(API_KEY_SECRET, "zen_api_key");
+    }
+
+    #[test]
+    fn the_gateway_urls_track_the_test_port() {
+        // The gateway listens on the plugin's own test port (8888), not the
+        // 8787 the dsh-zenproxy bundle uses, so the two never collide.
+        let port = format!(":{}", GATEWAY_PORT);
+        assert!(GATEWAY_BASE.contains(&port), "{GATEWAY_BASE}");
+        assert!(GATEWAY_CHAT_URL.contains(&port), "{GATEWAY_CHAT_URL}");
+        assert!(GATEWAY_MODELS_URL.contains(&port), "{GATEWAY_MODELS_URL}");
     }
 
     #[test]
