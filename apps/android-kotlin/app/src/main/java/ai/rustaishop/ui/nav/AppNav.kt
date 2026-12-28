@@ -70,7 +70,11 @@ import ai.rustaishop.ui.drawer.QuickSettingsDrawer
 import ai.rustaishop.ui.settings.AgentSettingsScreen
 import ai.rustaishop.ui.settings.AppearanceScreen
 import ai.rustaishop.ui.settings.DataSettingsScreen
+import ai.rustaishop.ui.settings.InventoryScreen
+import ai.rustaishop.ui.settings.OrderCreateScreen
+import ai.rustaishop.ui.settings.OrderDetailScreen
 import ai.rustaishop.ui.settings.PluginsScreen
+import ai.rustaishop.ui.settings.ProductEditScreen
 import ai.rustaishop.ui.settings.ProviderSettingsScreen
 import ai.rustaishop.ui.settings.ProvidersScreen
 import ai.rustaishop.ui.settings.SettingsHomeScreen
@@ -111,6 +115,10 @@ fun AppNav(client: ApiClient, startError: String? = null) {
     // Quick-settings sub-pages (design 04/05). Non-null replaces the tab
     // content while the top bar stays, which is how the mockups draw frame B.
     var settingsPage by remember { mutableStateOf<SettingsPage?>(null) }
+    // Payloads for the enum's argument-carrying pages (Kotlin enum entries
+    // cannot declare their own constructor parameters).
+    var editProductId by remember { mutableStateOf<Long?>(null) }
+    var detailOrderId by remember { mutableStateOf(0L) }
     // Same for the logs row: the host's JSONL log through `logs.read`.
     var logsOpen by remember { mutableStateOf(false) }
 
@@ -286,6 +294,7 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                     },
                                     onOpenDataSettings = { settingsPage = SettingsPage.DataSettings },
                                     onOpenAppearance = { settingsPage = SettingsPage.Appearance },
+                                    onOpenInventory = { settingsPage = SettingsPage.Inventory },
                                 )
                                 SettingsPage.StoreSettings -> StoreSettingsScreen(
                                     client = client,
@@ -294,14 +303,44 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                 SettingsPage.StoreProducts -> StoreProductsScreen(
                                     client = client,
                                     onBack = { settingsPage = SettingsPage.Full },
+                                    onAddProduct = {
+                                        editProductId = null
+                                        settingsPage = SettingsPage.ProductEdit
+                                    },
                                 )
                                 SettingsPage.StoreOrders -> StoreOrdersScreen(
                                     client = client,
                                     onBack = { settingsPage = SettingsPage.Full },
+                                    onOpenDetail = { id ->
+                                        detailOrderId = id
+                                        settingsPage = SettingsPage.OrderDetail
+                                    },
+                                    onCreateOrder = { settingsPage = SettingsPage.OrderCreate },
                                 )
                                 SettingsPage.StoreReports -> StoreReportsScreen(
                                     client = client,
                                     onBack = { settingsPage = SettingsPage.Full },
+                                )
+                                SettingsPage.ProductEdit -> ProductEditScreen(
+                                    client = client,
+                                    productId = editProductId,
+                                    onBack = { settingsPage = SettingsPage.StoreProducts },
+                                    onSaved = { settingsPage = SettingsPage.StoreProducts },
+                                )
+                                SettingsPage.Inventory -> InventoryScreen(
+                                    client = client,
+                                    onBack = { settingsPage = SettingsPage.Full },
+                                )
+                                SettingsPage.OrderDetail -> OrderDetailScreen(
+                                    client = client,
+                                    orderId = detailOrderId,
+                                    onBack = { settingsPage = SettingsPage.StoreOrders },
+                                    onOrderUpdated = { settingsPage = SettingsPage.StoreOrders },
+                                )
+                                SettingsPage.OrderCreate -> OrderCreateScreen(
+                                    client = client,
+                                    onBack = { settingsPage = SettingsPage.StoreOrders },
+                                    onCreated = { settingsPage = SettingsPage.StoreOrders },
                                 )
                                 SettingsPage.AgentSettings -> AgentSettingsScreen(
                                     onBack = { settingsPage = SettingsPage.Full },
@@ -360,6 +399,12 @@ private enum class SettingsPage {
     StoreProducts,
     StoreOrders,
     StoreReports,
+    /** Product editor; payload lives in `editProductId`. */
+    ProductEdit,
+    Inventory,
+    /** Order detail; payload lives in `detailOrderId`. */
+    OrderDetail,
+    OrderCreate,
     ProviderSettings,
     AgentSettings,
     DataSettings,

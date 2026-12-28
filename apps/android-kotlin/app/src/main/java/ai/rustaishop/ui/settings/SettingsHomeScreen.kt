@@ -53,6 +53,7 @@ fun SettingsHomeScreen(
     onBack: () -> Unit,
     onOpenStoreSettings: () -> Unit,
     onOpenStoreProducts: () -> Unit,
+    onOpenInventory: () -> Unit,
     onOpenStoreOrders: () -> Unit,
     onOpenStoreReports: () -> Unit,
     onOpenAgentSettings: () -> Unit,
@@ -106,6 +107,7 @@ fun SettingsHomeScreen(
     val rows = listOf(
         SettingRowUi("🛒", "فروشگاه", "آدرس ووکامرس · کلیدها فقط در Keystore", onClick = onOpenStoreSettings),
         SettingRowUi("📦", "محصولات", "لیست، جستجو و مدیریت محصولات", onClick = onOpenStoreProducts),
+        SettingRowUi("🏬", "انبار", "موجودی، قیمت و وضعیت کالاها", onClick = onOpenInventory),
         SettingRowUi("🧾", "سفارشات", "لیست سفارشات و تغییر وضعیت", onClick = onOpenStoreOrders),
         SettingRowUi("📊", "گزارشات", "KPIها، فروش و آمار فروشگاه", onClick = onOpenStoreReports),
         SettingRowUi("🤖", "Provider مدل", providerSummary, onClick = onOpenProviderSettings),

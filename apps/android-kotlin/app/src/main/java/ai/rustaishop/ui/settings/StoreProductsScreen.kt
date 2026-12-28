@@ -76,6 +76,8 @@ import kotlinx.serialization.json.put
 fun StoreProductsScreen(
     client: ApiClient,
     onBack: () -> Unit,
+    /** Opens the full-page product editor for a new product. */
+    onAddProduct: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -319,6 +321,12 @@ fun StoreProductsScreen(
             modifier = Modifier.padding(top = 8.dp),
             enabled = !loading && storeId != null,
             onClick = { loadPage(page, appliedQuery) },
+        )
+
+        PrimaryButton(
+            text = "＋ افزودن محصول",
+            modifier = Modifier.padding(top = 8.dp),
+            onClick = onAddProduct,
         )
 
         errorFa?.let { message ->
