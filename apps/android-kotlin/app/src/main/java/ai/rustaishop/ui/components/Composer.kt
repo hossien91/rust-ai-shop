@@ -36,10 +36,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import ai.rustaishop.core.UsageTotals
 import ai.rustaishop.ui.theme.RustAiShopTheme
 import ai.rustaishop.ui.theme.ShopCyan
 import ai.rustaishop.ui.theme.ShopLine
+import ai.rustaishop.ui.theme.ShopMuted
 import ai.rustaishop.ui.theme.ShopPrimaryDark
 
 /**
@@ -63,6 +65,7 @@ fun Composer(
     tokenLabel: String? = null,
     usage: UsageTotals? = null,
     usageLoading: Boolean = false,
+    toolCount: Int? = null,
     placeholder: String = "چه کاری انجام بشه؟ / دستور، @فایل…",
     onSend: () -> Unit = {},
     onStop: () -> Unit = {},
@@ -250,6 +253,16 @@ fun Composer(
                     DropdownMenuItem(
                         text = { Text("📄 انتخاب فایل") },
                         onClick = { fileMenuOpen = false; onAttachClick() },
+                    )
+                }
+
+                // خیلی ریز: چند ابزار الان در دسترس مدل است.
+                toolCount?.let { count ->
+                    Text(
+                        "${faNumber(count.toLong())} ابزار",
+                        fontSize = 9.sp,
+                        color = ShopMuted,
+                        modifier = Modifier.padding(start = 2.dp),
                     )
                 }
             }

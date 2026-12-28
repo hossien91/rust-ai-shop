@@ -66,12 +66,18 @@ fun ChatScreen(
     var accessMode by remember { mutableStateOf("ask") }
     var usage by remember { mutableStateOf<UsageTotals?>(null) }
     var usageLoading by remember { mutableStateOf(false) }
+    var toolCount by remember { mutableStateOf<Int?>(null) }
 
     LaunchedEffect(Unit) {
         val r = client.access()
         // A failed read keeps the safe default (`ask`): the popover just
         // shows the starting mode until the user picks one.
         if (r is CallResult.Ok) accessMode = r.value.mode
+        // How many tools the model is offered — shown tiny in the composer.
+        when (val t = client.tools()) {
+            is CallResult.Ok -> toolCount = t.value.size
+            else -> Unit
+        }
     }
 
     LaunchedEffect(state.messages.size) {
@@ -182,6 +188,7 @@ fun ChatScreen(
                 accessMode = accessMode,
                 usage = usage,
                 usageLoading = usageLoading,
+                toolCount = toolCount,
                 onAttachClick = { },
                 models = state.models,
                 selectedModelId = state.selectedModelId,

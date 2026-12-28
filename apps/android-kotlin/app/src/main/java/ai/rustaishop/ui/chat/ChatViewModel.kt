@@ -71,6 +71,15 @@ class ChatViewModel(
     private var streamCall: Call? = null
     private var nextId: Long = 1
 
+    /**
+     * The visible thread of every session this process has opened.
+     * Switching sessions stashes the current thread and restores the
+     * target's, so نشست عوض کردن no longer wipes the conversation.
+     * (The agent plugin separately persists `agent:session:<id>` for its
+     * own resume; this map is only what the UI renders.)
+     */
+    private val sessionMessages = mutableMapOf<String, List<ChatMessageUi>>()
+
     init {
         loadModels()
     }
@@ -85,6 +94,7 @@ class ChatViewModel(
 
     fun startNewSession(title: String = "گفتگوی تازه") {
         stop()
+        stashCurrentMessages()
         val id = "s-${System.currentTimeMillis()}"
         _state.update {
             it.copy(sessionId = id, sessionTitle = title, messages = emptyList(), errorFa = null, pendingApproval = null)
@@ -92,12 +102,30 @@ class ChatViewModel(
     }
 
     fun selectSession(id: String, title: String) {
-        // Session history itself is persisted server-side by the agent
-        // plugin (`agent:session:<id>`); the shell keeps the id and title.
+        // The agent plugin persists the conversation (`agent:session:<id>`)
+        // so `agent.run` resumes it server-side; the shell keeps its own
+        // per-session thread here so switching back restores what was shown.
         stop()
+        stashCurrentMessages()
         _state.update {
-            it.copy(sessionId = id, sessionTitle = title, messages = emptyList(), errorFa = null, pendingApproval = null)
+            it.copy(
+                sessionId = id,
+                sessionTitle = title,
+                messages = sessionMessages[id] ?: emptyList(),
+                errorFa = null,
+                pendingApproval = null,
+            )
         }
+    }
+
+    /** A rename in the drawer must reach the chat title when it is active. */
+    fun renameSession(id: String, title: String) {
+        _state.update { if (it.sessionId == id) it.copy(sessionTitle = title) else it }
+    }
+
+    private fun stashCurrentMessages() {
+        val st = _state.value
+        sessionMessages[st.sessionId] = st.messages
     }
 
     fun send() {

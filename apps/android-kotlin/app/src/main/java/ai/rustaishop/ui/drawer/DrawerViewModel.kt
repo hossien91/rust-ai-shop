@@ -114,6 +114,18 @@ class DrawerViewModel(
         _state.update { st -> st.copy(sessions = st.sessions.mapIndexed { idx, s -> s.copy(isActive = idx == 0) }) }
     }
 
+    /** Rename a session in place; returns the renamed row (or null when blank). */
+    fun renameSession(id: String, newTitle: String): SessionUi? {
+        val title = newTitle.trim()
+        if (title.isEmpty()) return null
+        val idx = localSessions.indexOfFirst { it.id == id }
+        if (idx >= 0) localSessions[idx] = localSessions[idx].copy(title = title)
+        _state.update { st ->
+            st.copy(sessions = st.sessions.map { if (it.id == id) it.copy(title = title) else it })
+        }
+        return if (idx >= 0) localSessions[idx] else null
+    }
+
     fun togglePlugin(plugin: PluginUi) {
         val nextEnabled = !plugin.enabled
         _state.update { st ->

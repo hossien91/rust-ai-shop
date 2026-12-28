@@ -198,6 +198,9 @@ fun AppNav(client: ApiClient, startError: String? = null) {
                                         chatViewModel.selectSession(session.id, session.title)
                                         scope.launch { sessionsDrawerState.close() }
                                     },
+                                    onSessionRenamed = { session ->
+                                        chatViewModel.renameSession(session.id, session.title)
+                                    },
                                     proxyState = proxyState,
                                     onProxyToggle = {
                                         proxyState = when (proxyState) {

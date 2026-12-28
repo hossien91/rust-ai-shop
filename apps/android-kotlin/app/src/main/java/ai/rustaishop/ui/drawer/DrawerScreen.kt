@@ -22,13 +22,15 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -45,8 +47,6 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import ai.rustaishop.ui.components.PluginRow
-import ai.rustaishop.ui.components.PluginState
 import ai.rustaishop.ui.components.SessionRow
 import ai.rustaishop.ui.theme.ShopRed
 import ai.rustaishop.ui.theme.ShopSuccess
@@ -110,22 +110,25 @@ fun ProxyButton(
 }
 
 /**
- * Drawer content: sessions + plugins (design 01-main E/F).
+ * Drawer content (design 01-main E): sessions only.
  *
- * Sessions: local list (server resume via `agent.run` session_id).
- * Plugins: derived from `GET /tools`; enable/disable is a callback —
- * the bridge has no registry route yet, so toggling is local-only and
- * clearly labelled (see DrawerViewModel).
+ * The plugins section that used to sit under the sessions is hidden for
+ * now — the drawer should list نشست‌ها and nothing else until the
+ * registry route exists (see DrawerViewModel; `plugins` state is still
+ * fetched because the quick-settings summary shows the count).
  */
 @Composable
 fun DrawerContent(
     viewModel: DrawerViewModel,
     onSessionSelected: (SessionUi) -> Unit,
     modifier: Modifier = Modifier,
+    onSessionRenamed: (SessionUi) -> Unit = {},
     proxyState: ProxyUiState = ProxyUiState.Idle,
     onProxyToggle: () -> Unit = {},
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
+    var renameTarget by remember { mutableStateOf<SessionUi?>(null) }
+    var renameText by remember { mutableStateOf("") }
     Column(
         modifier.verticalScroll(rememberScrollState()).padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -173,46 +176,43 @@ fun DrawerContent(
                         onSessionSelected(session)
                     },
                 )
+                IconButton(onClick = { renameText = session.title; renameTarget = session }) {
+                    Icon(Icons.Filled.Edit, contentDescription = "تغییر نام نشست")
+                }
                 IconButton(onClick = { viewModel.deleteSession(session.id) }) {
                     Icon(Icons.Filled.Delete, contentDescription = "حذف نشست")
                 }
             }
         }
 
-        Text("پلاگین‌ها", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold, modifier = Modifier.padding(top = 6.dp))
-        Text(
-            "فهرست از GET /tools ساخته می‌شود. فعال/غیرفعال فعلاً محلی است (روت رجیستری در بک‌اند نیست).",
-            style = MaterialTheme.typography.labelSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
-        if (state.plugins.isEmpty() && !state.isLoading) {
-            Text("پلاگینی از سرور نیامد؛ اتصال را بررسی کنید.", style = MaterialTheme.typography.bodySmall)
-        }
-        state.plugins.forEach { plugin ->
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                PluginRow(
-                    name = plugin.name,
-                    detail = plugin.detail,
-                    state = if (plugin.enabled) PluginState.Loaded else PluginState.Stopped,
-                    modifier = Modifier.weight(1f),
-                )
-                Switch(checked = plugin.enabled, onCheckedChange = { viewModel.togglePlugin(plugin) })
-            }
-            if (plugin.provides.isNotEmpty() || plugin.requires.isNotEmpty()) {
-                Text(
-                    buildString {
-                        if (plugin.provides.isNotEmpty()) append("ارائه می‌دهد: ${plugin.provides.joinToString(", ")}")
-                        if (plugin.requires.isNotEmpty()) append("  نیازمند: ${plugin.requires.joinToString(", ")}")
-                    },
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 12.dp),
-                )
-            }
-        }
         Button(onClick = { viewModel.refresh() }, modifier = Modifier.fillMaxWidth()) {
             Icon(Icons.Filled.Refresh, contentDescription = null)
             Text("بازخوانی وضعیت", modifier = Modifier.padding(start = 6.dp))
         }
+    }
+
+    renameTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { renameTarget = null },
+            title = { Text("تغییر نام نشست") },
+            text = {
+                OutlinedTextField(
+                    value = renameText,
+                    onValueChange = { renameText = it },
+                    label = { Text("عنوان نشست") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    viewModel.renameSession(target.id, renameText)?.let(onSessionRenamed)
+                    renameTarget = null
+                }) { Text("ذخیره") }
+            },
+            dismissButton = {
+                TextButton(onClick = { renameTarget = null }) { Text("انصراف") }
+            },
+        )
     }
 }
