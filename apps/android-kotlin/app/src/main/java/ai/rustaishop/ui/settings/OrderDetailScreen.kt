@@ -29,6 +29,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.rustaishop.core.ApiClient
+import ai.rustaishop.core.ApprovalRequest
 import ai.rustaishop.core.CallResult
 import ai.rustaishop.core.LenientLongSerializer
 import ai.rustaishop.core.StringOrNumberSerializer
@@ -249,13 +250,15 @@ fun OrderDetailScreen(
 
     /** Quick formatter for the order total (tens of thousands separator). */
     fun totalLabel(): String {
-        if (order?.total.isBlank() ?: true) return "—"
-        val n = order.total.toDoubleOrNull()?.toLong()
-        val cur = currencyLabel(order?.currency ?: "")
-        if (n != null) "${formatFaNumber(n)} $cur".trim() else "${order.total} $cur".trim()
+        val o = order ?: return "—"
+        if (o.total.isBlank()) return "—"
+        val n = o.total.toDoubleOrNull()?.toLong()
+        val cur = currencyLabel(o.currency ?: "")
+        return if (n != null) "${formatFaNumber(n)} $cur".trim() else "${o.total} $cur".trim()
     }
 
     /** Render a single line-item row (re‑used from [StoreOrdersScreen.OrderItemRow]). */
+    @Composable
     fun renderLineItem(item: LineItem) = OrderItemRow(
         name = item.name,
         quantity = item.quantity,
@@ -288,19 +291,17 @@ fun OrderDetailScreen(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
-                "سفارش #${order?.number.ifBlank { orderId.toString() }}",
+                "سفارش #${(order?.number ?: "").ifBlank { orderId.toString() }}",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.ExtraBold,
                 color = ShopPrimaryDark,
             )
+            val statusCode = order?.status.orEmpty()
             PillBadge(
-                text = statusLabel(order?.status ?: ""),
-                tone = when (order?.status) {
-                    is String s -> when (s.lowercase()) {
-                        "completed" -> PillTone.On
-                        "pending", "processing", "on-hold" -> PillTone.Amber
-                        else -> PillTone.Off
-                    }
+                text = statusLabel(statusCode),
+                tone = when {
+                    statusCode == "completed" -> PillTone.On
+                    statusCode in setOf("pending", "processing", "on-hold") -> PillTone.Amber
                     else -> PillTone.Off
                 },
             )
@@ -310,7 +311,7 @@ fun OrderDetailScreen(
         SectionRow(title = "خلاصه") {
             KvRow(label = "مبلغ کل", value = totalLabel())
             KvRow(label = "تاریخ ثبت", value = order?.date_created?.take(16)?.replace('T', ' ') ?: "—")
-            KvRow(label = "تعداد اقلام", value = "${order?.line_items.size?.orEmpty() ?: 0} قلم")
+            KvRow(label = "تعداد اقلام", value = "${order?.line_items?.size ?: 0} قلم")
         }
 
         SectionRow(title = "وضعیت") {
@@ -329,7 +330,8 @@ fun OrderDetailScreen(
         }
 
         SectionRow(title = "اقلام سفارش") {
-            if (order?.line_items.isEmpty() == true) {
+            val items = order?.line_items.orEmpty()
+            if (items.isEmpty()) {
                 Text(
                     "اقلامی برای این سفارش گزارش نشده است.",
                     style = MaterialTheme.typography.bodySmall,
@@ -337,7 +339,7 @@ fun OrderDetailScreen(
                     modifier = Modifier.padding(top = 4.dp),
                 )
             } else {
-                order.line_items.forEach { item ->
+                items.forEach { item ->
                     renderLineItem(item)
                 }
             }
@@ -346,7 +348,7 @@ fun OrderDetailScreen(
         SectionRow(title = "پرداخت") {
             KvRow(label = "روش پرداخت", value = order?.payment_method_title ?: order?.payment_method ?: "—")
             if (order?.payment_method_title?.isNotBlank() != true && order?.payment_method?.isNotBlank() == true) {
-                KvRow(label = "شماره تراکنش", value = order.payment_method)
+                KvRow(label = "شماره تراکنش", value = order?.payment_method.orEmpty())
             }
         }
 
@@ -374,7 +376,7 @@ fun OrderDetailScreen(
         SectionRow(title = "یادداشت مشتری") {
             if (order?.customer_note?.isNotBlank() == true) {
                 Text(
-                    order.customer_note,
+                    order?.customer_note.orEmpty(),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurface,
                     modifier = Modifier.padding(top = 4.dp),
@@ -390,9 +392,10 @@ fun OrderDetailScreen(
         }
 
         // ── کد تخفیف اگر بود ──
-        if (order?.coupon_lines.isNotEmpty() == true) {
+        val coupons = order?.coupon_lines.orEmpty()
+        if (coupons.isNotEmpty()) {
             SectionRow(title = "کد تخفیف") {
-                order.coupon_lines.forEach { coupon ->
+                coupons.forEach { coupon ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,

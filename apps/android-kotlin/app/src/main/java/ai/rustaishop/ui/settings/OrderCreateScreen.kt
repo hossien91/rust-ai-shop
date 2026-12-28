@@ -1,7 +1,5 @@
 package ai.rustaishop.ui.settings
 
-import androidx.compose.foundation.KeyboardActions
-import androidx.compose.foundation.KeyboardOptions
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -12,11 +10,10 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.keyboardImeAction
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -40,13 +37,16 @@ import ai.rustaishop.core.LenientLongSerializer
 import ai.rustaishop.core.Order
 import ai.rustaishop.core.Product
 import ai.rustaishop.core.StringOrNumberSerializer
+import ai.rustaishop.ui.theme.ShopLine
 import ai.rustaishop.ui.theme.ShopMuted
 import ai.rustaishop.ui.theme.ShopInput
 import ai.rustaishop.ui.theme.ShopPrimary
 import ai.rustaishop.ui.theme.ShopPrimaryDark
 import kotlinx.coroutines.launch
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 
@@ -72,10 +72,10 @@ fun OrderCreateScreen(
     val scope = rememberCoroutineScope()
 
     var loading by remember { mutableStateOf(false) }
-    var errorFa by remember { mutableStateOf[String?](null) }
-    var noticeFa by remember { mutableStateOf[String?](null) }
-    var storeId by remember { mutableStateOf[String?](null) }
-    var pendingApproval by remember { mutableStateOf[ai.rustaishop.core.ApprovalRequest?](null) }
+    var errorFa by remember { mutableStateOf<String?>(null) }
+    var noticeFa by remember { mutableStateOf<String?>(null) }
+    var storeId by remember { mutableStateOf<String?>(null) }
+    var pendingApproval by remember { mutableStateOf<ai.rustaishop.core.ApprovalRequest?>(null) }
 
     /** Form fields */
     var name by remember { mutableStateOf("") }
@@ -86,14 +86,14 @@ fun OrderCreateScreen(
     var city by remember { mutableStateOf("") }
     var postcode by remember { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
-    var saveError by remember { mutableStateOf[String?](null) }
+    var saveError by remember { mutableStateOf<String?>(null) }
 
     /** Product picker state */
     var productId by remember { mutableStateOf(0L) }
     var productQuery by remember { mutableStateOf("") }
     var productLoading by remember { mutableStateOf(true) }
-    var products by remember { mutableStateOf[List[Product]](emptyList()) }
-    var selectedItems by remember { mutableStateOf[List[ItemEntry]](emptyList()) }
+    var products by remember { mutableStateOf<List<Product>>(emptyList()) }
+    var selectedItems by remember { mutableStateOf<List<ItemEntry>>(emptyList()) }
     var draftDirty by remember { mutableStateOf(false) }
 
     /** Live total in tomans */
@@ -139,7 +139,7 @@ fun OrderCreateScreen(
 
     /** Load products once. */
     LaunchedEffect(Unit) {
-        val id = storeId ?: return
+        val id = storeId ?: return@LaunchedEffect
         scope.launch {
             productLoading = true
             when (val result = client.call(
@@ -157,68 +157,6 @@ fun OrderCreateScreen(
                     productLoading = false
                 }
                 is CallResult.ApprovalRequired -> productLoading = false
-            }
-        }
-    }
-
-    /** OutlinedTextField wrapper with error support. */
-    fun outlinedField(
-        label: String,
-        value: String,
-        onValueChange: (String) -> Unit,
-        placeholder: String,
-        keyboardType: KeyboardType = KeyboardType.Text,
-        singleLine: Boolean = true,
-    ) {
-        OutlinedTextField(
-            value = value,
-            onValueChange = onValueChange,
-            label = { Text(label) },
-            placeholder = { Text(placeholder) },
-            keyboardType = keyboardType,
-            singleLine = singleLine,
-            keyboardActions = KeyboardActions(onSearch = {}),
-            modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(12.dp),
-        )
-    }
-
-    /** Filter products as the user types. */
-    val filteredProducts: List<Product> = products.filter {
-        productQuery.isBlank() || product.name.contains(productQuery, ignoreCase = true)
-    }
-
-    /** Render a single chosen item row. */
-    fun renderChosenItem(entry: ItemEntry, idx: Int) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(bottom = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                entry.product.name,
-                style = MaterialTheme.typography.bodySmall,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(0.7f),
-            )
-            Text(
-                "\\u00d7" + entry.quantity.toString(),
-                style = MaterialTheme.typography.bodySmall,
-                color = ShopMuted,
-                modifier = Modifier.weight(0.15f),
-            )
-            OutlinedButton(
-                onClick = { removeItem(idx) },
-                shape = RoundedCornerShape(8.dp),
-                border = androidx.compose.foundation.BorderStroke(1.dp, ShopMuted),
-                colors = androidx.compose.material3.ButtonDefaults.outlinedButtonColors(
-                    contentColor = ShopMuted,
-                ),
-            ) {
-                Text("\\u0647\\u0645\\u0642", fontSize = 9.sp, fontWeight = FontWeight.Normal)
             }
         }
     }
@@ -254,7 +192,7 @@ fun OrderCreateScreen(
                 value = name,
                 onValueChange = { name = it; draftDirty = true },
                 placeholder = { Text("نام") },
-                keyboardType = KeyboardType.Text,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -264,7 +202,7 @@ fun OrderCreateScreen(
                 value = familyName,
                 onValueChange = { familyName = it; draftDirty = true },
                 placeholder = { Text("اسم خانوادگی") },
-                keyboardType = KeyboardType.Text,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -274,7 +212,7 @@ fun OrderCreateScreen(
                 value = email,
                 onValueChange = { email = it; draftDirty = true },
                 placeholder = { Text("ایمیل") },
-                keyboardType = KeyboardType.Email,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -284,7 +222,7 @@ fun OrderCreateScreen(
                 value = phone,
                 onValueChange = { phone = it; draftDirty = true },
                 placeholder = { Text("تلفن") },
-                keyboardType = KeyboardType.Phone,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Phone),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -298,7 +236,7 @@ fun OrderCreateScreen(
                 value = address1,
                 onValueChange = { address1 = it; draftDirty = true },
                 placeholder = { Text("آدرس۱") },
-                keyboardType = KeyboardType.Text,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -308,7 +246,7 @@ fun OrderCreateScreen(
                 value = city,
                 onValueChange = { city = it; draftDirty = true },
                 placeholder = { Text("شهر") },
-                keyboardType = KeyboardType.Text,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -318,7 +256,7 @@ fun OrderCreateScreen(
                 value = postcode,
                 onValueChange = { postcode = it; draftDirty = true },
                 placeholder = { Text("کد پستی") },
-                keyboardType = KeyboardType.Number,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -332,7 +270,7 @@ fun OrderCreateScreen(
                 value = note,
                 onValueChange = { note = it; draftDirty = true },
                 placeholder = { Text("یادداشت سفارش") },
-                keyboardType = KeyboardType.Text,
+                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
@@ -363,7 +301,7 @@ fun OrderCreateScreen(
             if (productLoading) {
                 Text("در حال بارگذاری...", style = MaterialTheme.typography.bodySmall, color = ShopMuted)
             } else {
-                val filtered = products.filter { productQuery.isBlank() || product.name.contains(productQuery, ignoreCase = true) }
+                val filtered = products.filter { product -> productQuery.isBlank() || product.name.contains(productQuery, ignoreCase = true) }
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -378,23 +316,23 @@ fun OrderCreateScreen(
                                 contentColor = ShopPrimary,
                             ),
                         ) {
-                            Text(product.name + " - " + product.price .. " تومان", fontSize = 10.sp)
+                            Text(product.name + " - " + product.price + " تومان", fontSize = 10.sp)
                         }
                     }
                 }
             }
         }
 
-        SectionRow(title = "اخر")
+        SectionRow(title = "جمع کل")
         {
-            Text("جمع pozostał: " + liveTotal.toString(), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+            Text("جمع کل: " + liveTotal.toString(), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
             OutlinedButton(
                 onClick = {
                     if (liveTotal > 0L && familyName.isNotBlank()) {
                         val input = buildJsonObject {
                             put("line_items", buildJsonArray {
-                                for (item <- selectedItems) {
-                                    put(buildJsonObject {
+                                for (item in selectedItems) {
+                                    add(buildJsonObject {
                                         put("product_id", item.product.id)
                                         put("quantity", item.quantity)
                                     })
@@ -411,7 +349,23 @@ fun OrderCreateScreen(
                             })
                             put("customer_note", note)
                         }
-                        client.call(tool = "store.orders.create", input = input, serializer = Order.serializer())
+                        scope.launch {
+                            loading = true
+                            when (val result = client.call(tool = "store.orders.create", input = input, serializer = Order.serializer())) {
+                                is CallResult.Ok -> {
+                                    loading = false
+                                    onCreated()
+                                }
+                                is CallResult.Error -> {
+                                    loading = false
+                                    errorFa = result.messageFa
+                                }
+                                is CallResult.ApprovalRequired -> {
+                                    loading = false
+                                    pendingApproval = result.request
+                                }
+                            }
+                        }
                     }
                 },
                 enabled = !loading,
@@ -427,3 +381,9 @@ fun OrderCreateScreen(
         }
     }
 }
+
+/** One chosen product line of the draft order (never serialized). */
+private data class ItemEntry(
+    val product: Product,
+    val quantity: Long,
+)

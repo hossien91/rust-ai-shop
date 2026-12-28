@@ -3,7 +3,6 @@ package ai.rustaishop.ui.settings
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.contract.PickVisualMedia
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -22,6 +21,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,10 +43,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -238,7 +239,7 @@ fun ProductEditScreen(
                 width = p.width
                 length = p.length
                 stockStatus = p.stock_status
-                categories = p.categories ?: emptyList()
+                categories = p.categories.map { Category(id = it.id, name = it.name) }
                 tags = p.tags ?: emptyList()
                 // Preserve existing featured image: first image if any
                 if (p.images.isNotEmpty()) {
@@ -366,70 +367,73 @@ fun ProductEditScreen(
     }
 
     // ── Image picker helpers ──
-    private fun pickImageFromGallery() {
-        if (uploadingImage) return
-        val context = LocalContext.current
-        scope.launch {
-            uploadingImage = true
-            errorFa = null
-            noticeFa = null
-            when (val result = rememberLauncherForActivityResult(
-                contract = PickVisualMedia()
-            ) { uri: android.net.Uri? }) {
-                is Unit -> { /* user cancelled */ }
-                is IOException -> {
-                    uploadingImage = false
-                    errorFa = "خطا در باز کردن گالری"
-                }
-                is android.net.Uri -> {
-                    val bytes = withContext(Dispatchers.IO) {
-                        runCatching {
-                            context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                        }.getOrNull() ?: return@launch
-                    }
-                    val androidBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    localBitmap = androidBitmap
-                    imageId = null
-                    imageUrl = null
-                    val pickedMime = context.contentResolver.getType(uri) ?: "image/jpeg"
-                    val segment = uri.lastPathSegment
-                    val filename = if (segment != null && '.' in segment) segment else "product.jpg"
-                    val input = buildJsonObject {
-                        put("filename", filename)
-                        put("mime_type", pickedMime)
-                        put("data_base64", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
-                    }
-                    when (val uploadResult = client.call(
-                        tool = "store.media.upload",
-                        input = input,
-                        serializer = MediaUpload.serializer(),
-                        plugin = storeId,
-                    )) {
-                        is CallResult.Ok -> {
-                            uploadingImage = false
-                            if (uploadResult.value.id != 0L) {
-                                imageId = uploadResult.value.id
-                                imageUrl = uploadResult.value.url.ifBlank { null }
-                                noticeFa = "تصویر شاخص بارگذاری شد."
-                            } else {
-                                localBitmap = null
-                                errorFa = "بارگذاری تصویر انجام نشد."
-                            }
-                        }
-                        is CallResult.Error -> {
-                            uploadingImage = false
-                            localBitmap = null
-                            errorFa = uploadResult.messageFa
-                        }
-                        is CallResult.ApprovalRequired -> {
-                            uploadingImage = false
-                            localBitmap = null
-                            errorFa = "بارگذاری تصویر نیاز به تأیید دارد؛ پس از ذخیره محصول، تصویر را دوباره انتخاب کنید."
-                        }
-                    }
+    val context = LocalContext.current
+
+    suspend fun uploadPickedImage(uri: android.net.Uri) {
+        uploadingImage = true
+        errorFa = null
+        noticeFa = null
+        val bytes = withContext(Dispatchers.IO) {
+            runCatching {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+            }.getOrNull()
+        }
+        if (bytes == null) {
+            uploadingImage = false
+            errorFa = "خطا در باز کردن گالری"
+            return
+        }
+        val androidBitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        localBitmap = androidBitmap
+        imageId = null
+        imageUrl = null
+        val pickedMime = context.contentResolver.getType(uri) ?: "image/jpeg"
+        val segment = uri.lastPathSegment
+        val filename = if (segment != null && '.' in segment) segment else "product.jpg"
+        val input = buildJsonObject {
+            put("filename", filename)
+            put("mime_type", pickedMime)
+            put("data_base64", android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP))
+        }
+        when (val uploadResult = client.call(
+            tool = "store.media.upload",
+            input = input,
+            serializer = MediaUpload.serializer(),
+            plugin = storeId,
+        )) {
+            is CallResult.Ok -> {
+                uploadingImage = false
+                if (uploadResult.value.id != 0L) {
+                    imageId = uploadResult.value.id
+                    imageUrl = uploadResult.value.url.ifBlank { null }
+                    noticeFa = "تصویر شاخص بارگذاری شد."
+                } else {
+                    localBitmap = null
+                    errorFa = "بارگذاری تصویر انجام نشد."
                 }
             }
+            is CallResult.Error -> {
+                uploadingImage = false
+                localBitmap = null
+                errorFa = uploadResult.messageFa
+            }
+            is CallResult.ApprovalRequired -> {
+                uploadingImage = false
+                localBitmap = null
+                errorFa = "بارگذاری تصویر نیاز به تأیید دارد؛ پس از ذخیره محصول، تصویر را دوباره انتخاب کنید."
+            }
         }
+    }
+
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri != null) scope.launch { uploadPickedImage(uri) }
+    }
+
+    fun pickImageFromGallery() {
+        if (uploadingImage) return
+        galleryLauncher.launch("image/*")
     }
 
     // ── Image display component ──
@@ -471,13 +475,13 @@ fun ProductEditScreen(
                 }
             } else if (localBitmap != null) {
                 Image(
-                    bitmap = localBitmap,
-                    contentDescription = ContentDescription("تصویر شاخص"),
-                    contentScale = androidx.compose.ui.ContentScale.Crop,
+                    bitmap = localBitmap.asImageBitmap(),
+                    contentDescription = "تصویر شاخص",
+                    contentScale = androidx.compose.ui.layout.ContentScale.Crop,
                     modifier = Modifier.size(160.dp).clip(RoundedCornerShape(8.dp)),
                 )
                 Box(
-                    alignment = Alignment.TopStart,
+                    contentAlignment = Alignment.TopStart,
                     modifier = Modifier
                         .size(24.dp)
                         .clickable { onRemove() }
@@ -486,7 +490,7 @@ fun ProductEditScreen(
                             RoundedCornerShape(50),
                         ),
                 ) {
-                    androidx.compose.ui.unit.dp.dp("✕")
+                    Text("✕", color = Color.White, fontWeight = FontWeight.Bold, fontSize = 12.sp)
                 }
             } else if (imageUrl != null) {
                 // Fallback: show placeholder with URL text; no remote image loading library.
@@ -495,13 +499,13 @@ fun ProductEditScreen(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text("تصویر از سرور", style = MaterialTheme.typography.bodySmall, color = ShopMuted)
-                    androidx.compose.ui.unit.dp.dp("(آپلود مجدد)")
+                    Text("(آپلود مجدد)", style = MaterialTheme.typography.bodySmall, color = ShopMuted)
                 }
             } else {
                 // Empty state
-                androidx.compose.ui.unit.dp.dp("📷")
+                Text("📷", fontSize = 24.sp)
                 Text("انتخاب تصویر شاخص", style = MaterialTheme.typography.bodySmall, color = ShopMuted)
-                androidx.compose.ui.unit.dp.dp("(٨-")
+                Text("+", fontSize = 24.sp, color = ShopMuted)
             }
         }
     }
@@ -548,6 +552,7 @@ fun ProductEditScreen(
     }
 
     // ── Tags input and chips ──
+    @OptIn(ExperimentalLayoutApi::class)
     @Composable
     fun TagsInput() {
         Row(
@@ -653,7 +658,7 @@ fun ProductEditScreen(
             imageId = imageId,
             imageUrl = imageUrl,
             uploadingImage = uploadingImage,
-            onRemove = { imageId = null; imageUrl = null; localBitmap = null; selectedTags.clear(); draftDirty = true },
+            onRemove = { imageId = null; imageUrl = null; localBitmap = null; draftDirty = true },
             onPick = { pickImageFromGallery() },
         )
 
