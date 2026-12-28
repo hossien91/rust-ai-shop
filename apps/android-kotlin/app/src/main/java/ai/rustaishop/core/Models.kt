@@ -168,6 +168,12 @@ data class Product(
     val description: String = "",
     @SerialName("short_description") val shortDescription: String = "",
     val type: String = "simple",
+    /** Raw WooCommerce categories: `[{id, name, slug}]`. */
+    val categories: List<JsonElement> = emptyList(),
+    /** Raw WooCommerce images: `[{id, src, position}]`. */
+    val images: List<JsonElement> = emptyList(),
+    /** Raw WooCommerce attributes: `[{name, options, variation, visible}]`. */
+    val attributes: List<JsonElement> = emptyList(),
 ) {
     // snake_case aliases used by the shop UI layer (identical wire names)
     val regular_price: String get() = regularPrice
@@ -181,9 +187,24 @@ data class Product(
 data class Billing(
     @SerialName("first_name") val firstName: String? = null,
     @SerialName("last_name") val lastName: String? = null,
+    val phone: String? = null,
+    val email: String? = null,
+    val company: String? = null,
+    @SerialName("address_1") val address1: String? = null,
+    @SerialName("address_2") val address2: String? = null,
+    val city: String? = null,
+    val state: String? = null,
+    val postcode: String? = null,
 ) {
     val first_name: String get() = firstName.orEmpty()
     val last_name: String get() = lastName.orEmpty()
+    /** One-line address for the invoice: street, city, postcode. */
+    val address_line: String
+        get() = listOfNotNull(
+            listOfNotNull(address1, address2).joinToString(" ").takeIf { it.isNotBlank() },
+            listOfNotNull(city, state).joinToString("، ").takeIf { it.isNotBlank() },
+            postcode?.takeIf { it.isNotBlank() },
+        ).joinToString("، ")
 }
 
 /** WooCommerce order (subset; unknown fields ignored). */
@@ -197,9 +218,16 @@ data class Order(
     val number: String? = null,
     val billing: Billing? = null,
     @SerialName("line_items") val lineItems: List<JsonElement> = emptyList(),
+    @Serializable(with = StringOrNumberSerializer::class) @SerialName("shipping_total") val shippingTotal: String = "",
+    @SerialName("shipping_lines") val shippingLines: List<JsonElement> = emptyList(),
+    @SerialName("customer_note") val customerNote: String? = null,
+    @SerialName("payment_method_title") val paymentMethodTitle: String? = null,
 ) {
     val date_created: String? get() = dateCreated
     val line_items: List<JsonElement> get() = lineItems
+    val shipping_total: String get() = shippingTotal
+    val shipping_lines: List<JsonElement> get() = shippingLines
+    val customer_note: String? get() = customerNote
 }
 
 @Serializable
@@ -209,6 +237,24 @@ data class Category(
     val slug: String = "",
     @Serializable(with = LenientLongSerializer::class) val count: Long = 0,
 )
+
+/** One variation of a variable product (`/products/{id}/variations`). */
+@Serializable
+data class Variation(
+    @Serializable(with = LenientLongSerializer::class) val id: Long = 0,
+    @Serializable(with = StringOrNumberSerializer::class) @SerialName("regular_price") val regularPrice: String = "",
+    @Serializable(with = StringOrNumberSerializer::class) @SerialName("sale_price") val salePrice: String = "",
+    @Serializable(with = LenientLongSerializer::class) @SerialName("stock_quantity") val stockQuantity: Long = 0,
+    @SerialName("stock_status") val stockStatus: String? = null,
+    /** Raw attribute pairs: `[{name, option}]`. */
+    val attributes: List<JsonElement> = emptyList(),
+    /** Raw image object `{id, src}` or null. */
+    val image: JsonElement? = null,
+) {
+    val regular_price: String get() = regularPrice
+    val sale_price: String get() = salePrice
+    val stock_quantity: Long get() = stockQuantity
+}
 
 /**
  * One loaded plugin (`GET /tools` today; kernel registry when exposed).

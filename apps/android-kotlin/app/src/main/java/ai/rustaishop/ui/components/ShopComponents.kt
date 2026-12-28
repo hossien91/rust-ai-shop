@@ -118,7 +118,10 @@ fun ProductRow(
             }
             Column(Modifier.weight(1f).padding(start = 10.dp)) {
                 Text(name, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text("$sku · $stockLabel", style = MaterialTheme.typography.bodySmall, color = if (stockTone == StatusTone.Warning) ShopWarning else if (stockTone == StatusTone.Error) ShopRed else MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = if (stockTone != null && stockTone != StatusTone.Neutral) FontWeight.Bold else FontWeight.Normal)
+                // Stock is intentionally not shown here (shop tab design):
+                // the row carries the SKU alone when no label is given.
+                val meta = if (stockLabel.isBlank()) sku else "$sku · $stockLabel"
+                Text(meta, style = MaterialTheme.typography.bodySmall, color = if (stockTone == StatusTone.Warning) ShopWarning else if (stockTone == StatusTone.Error) ShopRed else MaterialTheme.colorScheme.onSurfaceVariant, fontWeight = if (stockTone != null && stockTone != StatusTone.Neutral) FontWeight.Bold else FontWeight.Normal)
             }
             Column(horizontalAlignment = Alignment.End) {
                 Text(amountLabel ?: priceLabel, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.ExtraBold, color = ShopPrimary)

@@ -362,6 +362,11 @@ fun summarizeToolCall(tool: String, input: kotlinx.serialization.json.JsonElemen
             val qty = num("quantity") ?: num("stock_quantity") ?: ""
             parts += "به‌روزرسانی موجودی محصول #$id: $qty عدد"
         }
+        tool == "store.media.upload" -> parts += "بارگذاری تصویر «${str("filename") ?: "…"}»"
+        tool.contains("variations") && tool.contains("generate") ->
+            parts += "ساخت ترکیب‌های متغیر محصول #${num("id") ?: "؟"}"
+        tool.contains("variations") && tool.contains("update") ->
+            parts += "به‌روزرسانی متغیر #${num("variation_id") ?: "؟"} (موجودی ${num("stock_quantity") ?: "—"})"
         else -> parts += tool
     }
     return parts.joinToString(" · ")

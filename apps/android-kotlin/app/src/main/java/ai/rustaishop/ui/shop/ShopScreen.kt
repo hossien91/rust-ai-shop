@@ -1,5 +1,8 @@
 package ai.rustaishop.ui.shop
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -7,6 +10,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -32,6 +37,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.ShoppingCart
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -56,18 +62,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import ai.rustaishop.core.Category
+import ai.rustaishop.core.Variation
 import ai.rustaishop.ui.chat.orderStatusFa
 import ai.rustaishop.ui.components.ApprovalCard
 import ai.rustaishop.ui.components.KpiCard
+import ai.rustaishop.ui.components.NetworkImage
 import ai.rustaishop.ui.components.OrderRow
 import ai.rustaishop.ui.components.ProductRow
 import ai.rustaishop.ui.components.StatusBadge
 import ai.rustaishop.ui.components.StatusTone
+import ai.rustaishop.ui.theme.ShopChip
 import ai.rustaishop.ui.theme.ShopLine
+import ai.rustaishop.ui.theme.ShopPrimary
+import ai.rustaishop.ui.theme.ShopPrimaryDark
+import ai.rustaishop.ui.theme.ShopMuted
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 
 /**
  * Shop panel (store-woo plugin). Sections per design/screens/02-shop.html:
@@ -86,18 +104,31 @@ fun ShopScreen(
     val state by viewModel.state.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
 
-    LaunchedEffect(state.errorFa) {
+    LaunchedEffect(state.errorFa, state.noticeFa) {
         state.errorFa?.let { msg ->
             snackbar.showSnackbar(msg)
             viewModel.consumeError()
+        }
+        state.noticeFa?.let { msg ->
+            snackbar.showSnackbar(msg)
+            viewModel.consumeNotice()
         }
     }
 
     // Detail / edit take over the body; the bottom shop bar stays hidden.
     val draft = state.editingDraft
+    // A variable product's combinations load once per (product, type) —
+    // when the edit form opens and after تولید ترکیب‌ها re-opens it.
+    LaunchedEffect(draft?.productId, draft?.type) {
+        if (draft != null && draft.type == "variable" && draft.productId != null) {
+            viewModel.loadVariations(draft.productId!!)
+        }
+    }
     when {
         draft != null -> ProductEditScreen(
             draft = draft,
+            state = state,
+            viewModel = viewModel,
             isLoading = state.isLoading,
             onChange = viewModel::updateDraft,
             onCancel = { viewModel.cancelEdit() },
@@ -290,13 +321,11 @@ private fun ProductsSection(state: ShopUiState, viewModel: ShopViewModel) {
                     ProductRow(
                         name = p.name,
                         sku = p.sku.ifBlank { "SKU —" },
-                        stockLabel = stockLabelOf(p),
+                        // No stock count / low-stock badge in this list by
+                        // design; stock lives in the انبار section.
+                        stockLabel = "",
                         priceLabel = priceLabelOf(p),
-                        stockTone = when {
-                            p.stock_quantity <= 0L || p.stock_status == "outofstock" -> StatusTone.Error
-                            p.stock_quantity in 1..5 -> StatusTone.Warning
-                            else -> null
-                        },
+                        stockTone = null,
                         onClick = { viewModel.openProduct(p) },
                     )
                 }
@@ -328,8 +357,13 @@ private fun OrdersSection(state: ShopUiState, viewModel: ShopViewModel) {
             onSelect = { viewModel.onOrderFilter(it) },
         )
         val q = state.orderSearch.trim()
+        // Live filter over what is loaded; the same predicate runs on the
+        // shop when the search is submitted (number / name / phone / email).
         val filtered = if (q.isBlank()) state.orders else state.orders.filter {
-            customerLabelOf(it).contains(q, ignoreCase = true) || (it.number ?: it.id.toString()).contains(q, ignoreCase = true)
+            customerLabelOf(it).contains(q, ignoreCase = true) ||
+                (it.number ?: it.id.toString()).contains(q, ignoreCase = true) ||
+                (it.billing?.phone ?: "").contains(q, ignoreCase = true) ||
+                (it.billing?.email ?: "").contains(q, ignoreCase = true)
         }
         Column(
             Modifier.weight(1f).verticalScroll(rememberScrollState()),
@@ -514,6 +548,10 @@ private fun OrderDetailScreen(
     modifier: Modifier = Modifier,
 ) {
     var confirmStatus by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var showInvoice by remember { mutableStateOf(false) }
+    if (showInvoice) {
+        InvoiceScreen(order = order, onBack = { showInvoice = false }, modifier = modifier)
+    } else {
     Column(modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "برگرد") }
@@ -526,6 +564,9 @@ private fun OrderDetailScreen(
             KvRow("وضعیت فعلی", orderStatusFa(order.status))
             KvRow("تاریخ", order.date_created?.take(19) ?: "—")
             KvRow("اقلام", "${order.line_items.size} قلم")
+            OutlinedButton(onClick = { showInvoice = true }, modifier = Modifier.fillMaxWidth()) {
+                Text("📄 نمایش جزئیات (فاکتور فروش)")
+            }
             Text("تغییر وضعیت", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
             Text(
                 "انتخاب وضعیت جدید کارت تأیید را باز می‌کند؛ با تأیید شما سفارش در ووکامرس به‌روز می‌شود.",
@@ -547,6 +588,7 @@ private fun OrderDetailScreen(
             }
         }
     }
+    } // else: detail view — the invoice branch is above
     confirmStatus?.let { (code, labelFa) ->
         AlertDialog(
             onDismissRequest = { confirmStatus = null },
@@ -565,13 +607,28 @@ private fun OrderDetailScreen(
 @Composable
 private fun ProductEditScreen(
     draft: ProductEditDraft,
+    state: ShopUiState,
+    viewModel: ShopViewModel,
     isLoading: Boolean,
     onChange: (ProductEditDraft) -> Unit,
     onCancel: () -> Unit,
     onSubmit: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
     val isCreate = draft.productId == null
+
+    val featuredLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) viewModel.uploadImage(context, uri, UploadTarget.Featured)
+    }
+    val galleryLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(5),
+    ) { uris ->
+        uris.forEach { uri -> viewModel.uploadImage(context, uri, UploadTarget.Gallery) }
+    }
+
     Column(modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onCancel) { Icon(Icons.Filled.Close, contentDescription = "بستن") }
@@ -581,10 +638,33 @@ private fun ProductEditScreen(
             Modifier.weight(1f).verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            // ── نوع محصول ──
+            EditSectionLabel("نوع محصول")
+            ChoiceRow(
+                options = listOf("simple" to "ساده", "variable" to "متغیر"),
+                selected = draft.type,
+                onSelect = { code ->
+                    onChange(
+                        draft.copy(
+                            type = code,
+                            // Entering variable mode seeds one empty row so
+                            // the first attribute needs no extra tap.
+                            attributes = if (code == "variable" && draft.attributes.isEmpty()) {
+                                listOf(AttrDraft())
+                            } else {
+                                draft.attributes
+                            },
+                        ),
+                    )
+                },
+            )
+
             LabeledField("نام *", draft.name, { onChange(draft.copy(name = it)) })
             LabeledField("SKU", draft.sku, { onChange(draft.copy(sku = it)) })
             LabeledField("قیمت عادی (تومان)", draft.regularPrice, { onChange(draft.copy(regularPrice = it)) }, KeyboardType.Number)
             LabeledField("قیمت فروش (تومان)", draft.salePrice, { onChange(draft.copy(salePrice = it)) }, KeyboardType.Number)
+
+            // ── وضعیت انتشار ──
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf("publish" to "منتشر", "draft" to "پیش‌نویس").forEach { (code, labelFa) ->
                     val selected = draft.status == code
@@ -600,6 +680,101 @@ private fun ProductEditScreen(
                     }
                 }
             }
+
+            // ── دسته‌بندی ──
+            if (state.categories.isNotEmpty()) {
+                EditSectionLabel("دسته‌بندی")
+                CategoryChips(
+                    categories = state.categories,
+                    selectedIds = draft.categoryIds.toSet(),
+                ) { id ->
+                    val next = if (id in draft.categoryIds) {
+                        draft.categoryIds - id
+                    } else {
+                        draft.categoryIds + id
+                    }
+                    onChange(draft.copy(categoryIds = next))
+                }
+            }
+
+            // ── تصویر شاخص ──
+            EditSectionLabel("تصویر محصول")
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(84.dp).clip(RoundedCornerShape(10.dp))) {
+                    if (draft.image != null) {
+                        NetworkImage(draft.image.second, Modifier.fillMaxSize())
+                        IconButton(
+                            onClick = { viewModel.removeImage(UploadTarget.Featured) },
+                            modifier = Modifier.align(Alignment.TopStart).size(26.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "حذف تصویر",
+                                tint = Color.White,
+                                modifier = Modifier.size(14.dp).background(Color(0x99000000), RoundedCornerShape(50)),
+                            )
+                        }
+                    } else {
+                        Box(Modifier.fillMaxSize().background(ShopChip, RoundedCornerShape(10.dp)), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Filled.Add, contentDescription = null, tint = ShopPrimary)
+                        }
+                    }
+                }
+                Column(Modifier.weight(1f)) {
+                    OutlinedButton(
+                        onClick = { featuredLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                        enabled = !isLoading,
+                    ) {
+                        Text(if (draft.image == null) "انتخاب تصویر" else "تعویض تصویر")
+                    }
+                    Text(
+                        "از گالری گوشی انتخاب می‌شود؛ بارگذاری مثل هر نوشتن دیگری با کارت تأیید انجام می‌شود.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                }
+            }
+
+            // ── گالری تصاویر ──
+            EditSectionLabel("گالری تصاویر")
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                draft.gallery.forEachIndexed { index, (_, url) ->
+                    Box(Modifier.size(64.dp).clip(RoundedCornerShape(8.dp))) {
+                        NetworkImage(url, Modifier.fillMaxSize())
+                        IconButton(
+                            onClick = { viewModel.removeGalleryImage(index) },
+                            modifier = Modifier.align(Alignment.TopStart).size(22.dp),
+                        ) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = "حذف از گالری",
+                                tint = Color.White,
+                                modifier = Modifier.size(12.dp).background(Color(0x99000000), RoundedCornerShape(50)),
+                            )
+                        }
+                    }
+                }
+                OutlinedButton(
+                    onClick = { galleryLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    enabled = !isLoading,
+                ) {
+                    Text("+ افزودن")
+                }
+            }
+
+            // ── توضیحات ──
+            OutlinedTextField(
+                value = draft.shortDescription,
+                onValueChange = { onChange(draft.copy(shortDescription = it)) },
+                label = { Text("توضیحات کوتاه") },
+                modifier = Modifier.fillMaxWidth(),
+                minLines = 2,
+            )
             OutlinedTextField(
                 value = draft.description,
                 onValueChange = { onChange(draft.copy(description = it)) },
@@ -607,6 +782,73 @@ private fun ProductEditScreen(
                 modifier = Modifier.fillMaxWidth(),
                 minLines = 3,
             )
+
+            // ── ویژگی‌های متغیر + ترکیب‌ها ──
+            if (draft.type == "variable") {
+                EditSectionLabel("ویژگی‌های متغیر")
+                draft.attributes.forEachIndexed { index, attribute ->
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = attribute.name,
+                            onValueChange = { value ->
+                                onChange(draft.copy(attributes = draft.attributes.mapIndexed { i, a -> if (i == index) a.copy(name = value) else a }))
+                            },
+                            label = { Text("ویژگی") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1f),
+                        )
+                        OutlinedTextField(
+                            value = attribute.options,
+                            onValueChange = { value ->
+                                onChange(draft.copy(attributes = draft.attributes.mapIndexed { i, a -> if (i == index) a.copy(options = value) else a }))
+                            },
+                            label = { Text("گزینه‌ها (با , جدا کنید)") },
+                            singleLine = true,
+                            modifier = Modifier.weight(1.4f),
+                        )
+                        IconButton(onClick = { onChange(draft.copy(attributes = draft.attributes.filterIndexed { i, _ -> i != index })) }) {
+                            Icon(Icons.Filled.Close, contentDescription = "حذف ویژگی")
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedButton(onClick = { onChange(draft.copy(attributes = draft.attributes + AttrDraft())) }, modifier = Modifier.weight(1f)) {
+                        Text("+ ویژگی جدید")
+                    }
+                    OutlinedButton(
+                        onClick = { viewModel.generateVariations() },
+                        enabled = !isLoading && draft.productId != null,
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("تولید ترکیب‌ها")
+                    }
+                }
+                if (draft.productId == null) {
+                    Text(
+                        "برای ساخت ترکیب‌ها اول محصول را ذخیره کنید.",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                if (state.variationsLoading) {
+                    Text(
+                        "در حال بارگذاری ترکیب‌ها…",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                } else {
+                    state.variations.forEach { variation ->
+                        VariationEditRow(
+                            variation = variation,
+                            pendingImage = state.variationImages[variation.id],
+                            enabled = !isLoading,
+                            onSave = { qty, price -> viewModel.saveVariation(variation.id, qty, price) },
+                            onPickImage = { uri -> viewModel.uploadImage(context, uri, UploadTarget.Variation(variation.id)) },
+                        )
+                    }
+                }
+            }
+
             if (!isCreate) {
                 Text(
                     "موجودی از بخش انبار یا جزئیات محصول ویرایش می‌شود.",
@@ -633,6 +875,144 @@ private fun ProductEditScreen(
         }
     }
 }
+
+// ---------------------------------------------------------------- edit-form pieces
+
+@Composable
+private fun EditSectionLabel(text: String) {
+    Text(
+        text,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.padding(top = 4.dp),
+    )
+}
+
+/** Two-way segmented choice (simple/variable product type). */
+@Composable
+private fun ChoiceRow(options: List<Pair<String, String>>, selected: String, onSelect: (String) -> Unit) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        options.forEach { (code, label) ->
+            val isSelected = selected == code
+            Box(
+                Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
+                    .background(if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface)
+                    .border(1.dp, if (isSelected) MaterialTheme.colorScheme.primary else ShopLine, RoundedCornerShape(10.dp))
+                    .clickable { onSelect(code) }
+                    .padding(vertical = 10.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(label, color = if (isSelected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface)
+            }
+        }
+    }
+}
+
+/** Multi-select category chips (the product's WooCommerce categories). */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CategoryChips(categories: List<Category>, selectedIds: Set<Long>, onToggle: (Long) -> Unit) {
+    FlowRow(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        categories.forEach { cat ->
+            val isSelected = cat.id in selectedIds
+            OutlinedButton(
+                onClick = { onToggle(cat.id) },
+                shape = RoundedCornerShape(50),
+                border = androidx.compose.foundation.BorderStroke(1.5.dp, if (isSelected) ShopPrimary else ShopLine),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = if (isSelected) ShopPrimaryDark else ShopMuted),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+            ) {
+                Text(
+                    cat.name,
+                    fontSize = 11.sp,
+                    fontWeight = if (isSelected) FontWeight.ExtraBold else FontWeight.Normal,
+                )
+            }
+        }
+    }
+}
+
+/** One combination row: label, image, stock and price, save per row. */
+@Composable
+private fun VariationEditRow(
+    variation: Variation,
+    pendingImage: Pair<Long, String>?,
+    enabled: Boolean,
+    onSave: (Int, String) -> Unit,
+    onPickImage: (android.net.Uri) -> Unit,
+) {
+    val imageLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) onPickImage(uri)
+    }
+    var qtyText by remember(variation.id, variation.stockQuantity) { mutableStateOf(variation.stock_quantity.toString()) }
+    var priceText by remember(variation.id, variation.regularPrice) { mutableStateOf(variation.regular_price) }
+    val imageUrl = pendingImage?.second
+        ?: (variation.image as? JsonObject)?.get("src")?.jsonPrimitive?.contentOrNull
+        ?: ""
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(12.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = androidx.compose.foundation.BorderStroke(1.dp, ShopLine),
+    ) {
+        Column(Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(variationLabelOf(variation), style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Bold)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.size(44.dp).clip(RoundedCornerShape(8.dp))) {
+                    if (imageUrl.isNotBlank()) {
+                        NetworkImage(imageUrl, Modifier.fillMaxSize())
+                    } else {
+                        Box(Modifier.fillMaxSize().background(ShopChip, RoundedCornerShape(8.dp)), contentAlignment = Alignment.Center) {
+                            Icon(Icons.Filled.Add, contentDescription = null, tint = ShopPrimary, modifier = Modifier.size(16.dp))
+                        }
+                    }
+                }
+                TextButton(
+                    onClick = { imageLauncher.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
+                    enabled = enabled,
+                ) {
+                    Text("عکس", fontSize = 11.sp)
+                }
+                OutlinedTextField(
+                    value = qtyText,
+                    onValueChange = { qtyText = it.filter(Char::isDigit) },
+                    label = { Text("تعداد") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                )
+                OutlinedTextField(
+                    value = priceText,
+                    onValueChange = { priceText = it },
+                    label = { Text("قیمت") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.weight(1f),
+                )
+                Button(
+                    onClick = { qtyText.toIntOrNull()?.let { qty -> onSave(qty, priceText) } },
+                    enabled = enabled,
+                ) {
+                    Text("ذخیره")
+                }
+            }
+        }
+    }
+}
+
+/** `رنگ: قرمز · سایز: M` from a variation's raw attribute pairs. */
+private fun variationLabelOf(variation: Variation): String =
+    variation.attributes.mapNotNull { element ->
+        val obj = element as? JsonObject ?: return@mapNotNull null
+        val name = obj["name"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        val option = obj["option"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
+        "$name: $option"
+    }.joinToString("  ·  ").ifBlank { "متغیر #${variation.id}" }
 
 // ---------------------------------------------------------------- pieces
 

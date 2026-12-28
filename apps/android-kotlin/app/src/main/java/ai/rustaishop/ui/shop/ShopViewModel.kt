@@ -1,5 +1,9 @@
 package ai.rustaishop.ui.shop
 
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -9,15 +13,18 @@ import ai.rustaishop.core.CallResult
 import ai.rustaishop.core.Category
 import ai.rustaishop.core.Order
 import ai.rustaishop.core.Product
+import ai.rustaishop.core.Variation
 import ai.rustaishop.ui.chat.PendingApproval
 import ai.rustaishop.ui.chat.orderStatusFa
 import ai.rustaishop.ui.chat.shortHashOf
 import ai.rustaishop.ui.chat.summarizeToolCall
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializer
 import kotlinx.serialization.builtins.ListSerializer
@@ -77,12 +84,39 @@ data class ProductEditDraft(
     val description: String = "",
     val quantity: String = "",
     val stockStatus: String = "instock",
+    /** `short_description` of WooCommerce. */
+    val shortDescription: String = "",
+    /** `simple` or `variable`. */
+    val type: String = "simple",
+    /** Selected WooCommerce category ids. */
+    val categoryIds: List<Long> = emptyList(),
+    /** Featured image (id, url) from the media library. */
+    val image: Pair<Long, String>? = null,
+    /** Gallery images (id, url), featured excluded. */
+    val gallery: List<Pair<Long, String>> = emptyList(),
+    /** Variable-product attributes being edited: name + comma-separated options. */
+    val attributes: List<AttrDraft> = emptyList(),
 )
+
+/** One attribute row of the variable-product form. */
+data class AttrDraft(
+    val name: String = "",
+    val options: String = "",
+)
+
+/** Which draft slot an uploaded image lands in. */
+sealed interface UploadTarget {
+    data object Featured : UploadTarget
+    data object Gallery : UploadTarget
+    data class Variation(val variationId: Long) : UploadTarget
+}
 
 data class ShopUiState(
     val section: ShopSection = ShopSection.Dashboard,
     val isLoading: Boolean = false,
     val errorFa: String? = null,
+    /** Non-error snackbar text (e.g. the generate-variations result). */
+    val noticeFa: String? = null,
     val products: List<ProductDto> = emptyList(),
     val orders: List<OrderDto> = emptyList(),
     val categories: List<CategoryDto> = emptyList(),
@@ -95,6 +129,13 @@ data class ShopUiState(
     val selectedOrder: OrderDto? = null,
     val editingDraft: ProductEditDraft? = null,
     val pendingApproval: PendingApproval? = null,
+    /** Where the in-flight `store.media.upload` approval will land. */
+    val pendingUploadTarget: UploadTarget? = null,
+    /** Variations of the product being edited (variable type only). */
+    val variations: List<Variation> = emptyList(),
+    val variationsLoading: Boolean = false,
+    /** Images picked for variations but not saved yet: variationId → (id, url). */
+    val variationImages: Map<Long, Pair<Long, String>> = emptyMap(),
 ) {
     /** KPI computed from already-loaded data (no fabricated numbers). */
     val todayOrdersCount: Int get() = orders.size
@@ -102,6 +143,8 @@ data class ShopUiState(
     val lowStockCount: Int get() = products.count { it.stock_quantity in 1..5 }
     val outOfStockCount: Int get() = products.count { it.stock_quantity <= 0L || it.stock_status == "outofstock" }
 }
+
+
 
 class ShopViewModel(private val client: ApiClient) : ViewModel() {
 
@@ -174,11 +217,14 @@ class ShopViewModel(private val client: ApiClient) : ViewModel() {
 
     fun refreshOrders() {
         val status = _state.value.orderFilter.status
+        val search = _state.value.orderSearch.trim()
         viewModelScope.launch {
             _state.update { it.copy(isLoading = true, errorFa = null) }
             val input = buildJsonObject {
                 put("per_page", 50); put("page", 1)
                 if (status != null) put("status", status)
+                // The plugin matches number / customer name / phone / email.
+                if (search.isNotEmpty()) put("search", search)
             }
             when (val r = client.callTool("store.orders.list", input, ListSerializer(OrderDto.serializer()))) {
                 is CallResult.Ok -> _state.update { it.copy(orders = r.value, isLoading = false) }
@@ -199,7 +245,11 @@ class ShopViewModel(private val client: ApiClient) : ViewModel() {
 
     fun onCategoryFilter(name: String?) = _state.update { it.copy(categoryFilter = name) }
 
-    fun onOrderSearch(q: String) = _state.update { it.copy(orderSearch = q) }
+    fun onOrderSearch(q: String) {
+        _state.update { it.copy(orderSearch = q) }
+        // Clearing the box restores the full list from the shop.
+        if (q.isBlank()) refreshOrders()
+    }
 
     fun onOrderFilter(f: OrderFilter) {
         _state.update { it.copy(orderFilter = f) }
@@ -241,6 +291,25 @@ class ShopViewModel(private val client: ApiClient) : ViewModel() {
     }
 
     fun startEditProduct(product: ProductDto) {
+        // The raw WooCommerce arrays (categories / images / attributes) carry
+        // everything the full form needs; the typed DTO only keeps scalars.
+        val categoryIds = product.categories.mapNotNull { element ->
+            (element as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+        }
+        val images = product.images.mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            val id = obj["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                ?: return@mapNotNull null
+            id to (obj["src"]?.jsonPrimitive?.contentOrNull.orEmpty())
+        }
+        val attributes = product.attributes.mapNotNull { element ->
+            val obj = element as? JsonObject ?: return@mapNotNull null
+            val name = obj["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val options = (obj["options"] as? JsonArray)
+                ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                .orEmpty()
+            if (name.isBlank()) null else AttrDraft(name = name, options = options.joinToString(", "))
+        }
         _state.update {
             it.copy(
                 editingDraft = ProductEditDraft(
@@ -253,10 +322,20 @@ class ShopViewModel(private val client: ApiClient) : ViewModel() {
                     description = product.description,
                     quantity = product.stock_quantity.toString(),
                     stockStatus = product.stock_status ?: "instock",
+                    shortDescription = product.short_description,
+                    type = product.type.ifBlank { "simple" },
+                    categoryIds = categoryIds,
+                    image = images.firstOrNull(),
+                    gallery = images.drop(1),
+                    attributes = attributes,
                 ),
                 selectedProduct = null,
+                variations = emptyList(),
+                variationImages = emptyMap(),
             )
         }
+        // Variations load through ShopScreen's LaunchedEffect on
+        // (productId, type), so a reopened edit fetches them once.
     }
 
     fun updateDraft(draft: ProductEditDraft) = _state.update { it.copy(editingDraft = draft) }
@@ -275,11 +354,54 @@ class ShopViewModel(private val client: ApiClient) : ViewModel() {
         val input = buildJsonObject {
             if (!isCreate) put("id", draft.productId!!)
             put("name", draft.name)
+            put("type", draft.type)
             if (draft.sku.isNotBlank()) put("sku", draft.sku)
             if (draft.regularPrice.isNotBlank()) put("regular_price", draft.regularPrice.trim())
             if (draft.salePrice.isNotBlank()) put("sale_price", draft.salePrice.trim())
             put("status", draft.status)
             if (draft.description.isNotBlank()) put("description", draft.description)
+            if (draft.shortDescription.isNotBlank()) put("short_description", draft.shortDescription)
+            if (draft.categoryIds.isNotEmpty()) {
+                put(
+                    "categories",
+                    JsonArray(draft.categoryIds.map { id ->
+                        JsonObject(mapOf("id" to JsonPrimitive(id)))
+                    }),
+                )
+            }
+            // Featured first (position 0), then the gallery in order.
+            val imageIds = listOfNotNull(draft.image) + draft.gallery
+            if (imageIds.isNotEmpty()) {
+                put(
+                    "images",
+                    JsonArray(imageIds.mapIndexed { index, (id, _) ->
+                        JsonObject(
+                            mapOf(
+                                "id" to JsonPrimitive(id),
+                                "position" to JsonPrimitive(index),
+                            ),
+                        )
+                    }),
+                )
+            }
+            if (draft.type == "variable") {
+                val attrs = draft.attributes.mapNotNull { attribute ->
+                    val options = attribute.options
+                        .split(',')
+                        .map(String::trim)
+                        .filter(String::isNotEmpty)
+                    if (attribute.name.isBlank() || options.isEmpty()) null
+                    else JsonObject(
+                        mapOf(
+                            "name" to JsonPrimitive(attribute.name),
+                            "options" to JsonArray(options.map { JsonPrimitive(it) }),
+                            "variation" to JsonPrimitive(true),
+                            "visible" to JsonPrimitive(true),
+                        ),
+                    )
+                }
+                if (attrs.isNotEmpty()) put("attributes", JsonArray(attrs))
+            }
         }
         viewModelScope.launch {
             _state.update { it.copy(isLoading = true, errorFa = null) }
@@ -369,14 +491,52 @@ class ShopViewModel(private val client: ApiClient) : ViewModel() {
     /** Confirm step: execute the exact minted call once (server checks token+input hash). */
     fun confirmPendingApproval() {
         val pending = _state.value.pendingApproval ?: return
+        // Captured before the draft is cleared: a saved variable product
+        // reopens the form (so تولید ترکیب‌ها is one tap away) instead of
+        // jumping to the read-only detail view.
+        val submittedDraft = _state.value.editingDraft
         _state.update { it.copy(pendingApproval = null, isLoading = true, errorFa = null, editingDraft = null) }
         viewModelScope.launch {
             when (pending.tool) {
                 "store.products.create", "store.products.update" -> {
                     when (val r = client.confirmApproved(pending.tool, pending.input, pending.token, ProductDto.serializer())) {
                         is CallResult.Ok -> {
-                            _state.update { it.copy(isLoading = false, selectedProduct = r.value) }
+                            if (submittedDraft?.type == "variable") {
+                                startEditProduct(r.value)
+                                _state.update { it.copy(isLoading = false) }
+                            } else {
+                                _state.update { it.copy(isLoading = false, selectedProduct = r.value) }
+                            }
                             refreshProducts()
+                        }
+                        is CallResult.Error -> _state.update { it.copy(errorFa = r.messageFa, isLoading = false) }
+                        is CallResult.ApprovalRequired -> _state.update { it.copy(errorFa = "تأیید دوباره لازم است؛ عملیات را از اول شروع کنید.", isLoading = false) }
+                    }
+                }
+                "store.media.upload" -> {
+                    when (val r = client.confirmApproved(pending.tool, pending.input, pending.token, JsonObject.serializer())) {
+                        is CallResult.Ok -> applyUploaded(r.value)
+                        is CallResult.Error -> _state.update { it.copy(errorFa = r.messageFa, isLoading = false, pendingUploadTarget = null) }
+                        is CallResult.ApprovalRequired -> _state.update { it.copy(errorFa = "تأیید دوباره لازم است؛ بارگذاری را از اول انجام دهید.", isLoading = false, pendingUploadTarget = null) }
+                    }
+                }
+                "store.variations.generate" -> {
+                    when (val r = client.confirmApproved(pending.tool, pending.input, pending.token, JsonElementSerializer)) {
+                        is CallResult.Ok -> {
+                            val created = (r.value as? JsonObject)
+                                ?.get("created")?.jsonPrimitive?.contentOrNull ?: "?"
+                            _state.update { it.copy(isLoading = false, noticeFa = "$created ترکیب جدید ساخته شد.") }
+                            submittedDraft?.productId?.let { id -> loadVariations(id) }
+                        }
+                        is CallResult.Error -> _state.update { it.copy(errorFa = r.messageFa, isLoading = false) }
+                        is CallResult.ApprovalRequired -> _state.update { it.copy(errorFa = "تأیید دوباره لازم است؛ عملیات را از اول شروع کنید.", isLoading = false) }
+                    }
+                }
+                "store.variations.update" -> {
+                    when (val r = client.confirmApproved(pending.tool, pending.input, pending.token, JsonElementSerializer)) {
+                        is CallResult.Ok -> {
+                            _state.update { it.copy(isLoading = false, noticeFa = "متغیر به‌روزرسانی شد.") }
+                            submittedDraft?.productId?.let { id -> loadVariations(id) }
                         }
                         is CallResult.Error -> _state.update { it.copy(errorFa = r.messageFa, isLoading = false) }
                         is CallResult.ApprovalRequired -> _state.update { it.copy(errorFa = "تأیید دوباره لازم است؛ عملیات را از اول شروع کنید.", isLoading = false) }
@@ -414,11 +574,219 @@ class ShopViewModel(private val client: ApiClient) : ViewModel() {
         }
     }
 
+    /** Place a finished `store.media.upload` answer into its draft slot. */
+    private fun applyUploaded(value: JsonObject) {
+        val id = value["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+        val url = value["url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        _state.update { st ->
+            if (id == null) {
+                st.copy(isLoading = false, pendingUploadTarget = null, errorFa = "پاسخ بارگذاری تصویر نامعتبر بود.")
+            } else when (val target = st.pendingUploadTarget) {
+                is UploadTarget.Featured -> st.copy(
+                    isLoading = false,
+                    pendingUploadTarget = null,
+                    editingDraft = st.editingDraft?.copy(image = id to url) ?: st.editingDraft,
+                )
+                is UploadTarget.Gallery -> st.copy(
+                    isLoading = false,
+                    pendingUploadTarget = null,
+                    editingDraft = st.editingDraft?.let { d -> d.copy(gallery = d.gallery + (id to url)) } ?: st.editingDraft,
+                )
+                is UploadTarget.Variation -> st.copy(
+                    isLoading = false,
+                    pendingUploadTarget = null,
+                    variationImages = st.variationImages + (target.variationId to (id to url)),
+                )
+                null -> st.copy(isLoading = false)
+            }
+        }
+    }
+
+    /**
+     * Upload one picked image: downscale to a sane size, base64 it, then
+     * call the gated `store.media.upload`. `call` handles every access
+     * mode: `ask` mints the card (lands in [ShopUiState.pendingApproval],
+     * applied by [confirmPendingApproval]), `full` runs it now (applied
+     * here), `readonly` refuses.
+     */
+    fun uploadImage(context: Context, uri: Uri, target: UploadTarget) {
+        viewModelScope.launch {
+            _state.update { it.copy(isLoading = true, errorFa = null) }
+            val encoded = withContext(Dispatchers.IO) { encodeImage(context, uri) }
+            if (encoded == null) {
+                _state.update { it.copy(isLoading = false, errorFa = "خواندن تصویر ممکن نشد.") }
+                return@launch
+            }
+            val (filename, mime, base64) = encoded
+            val input = buildJsonObject {
+                put("filename", filename)
+                put("mime_type", mime)
+                put("data_base64", base64)
+            }
+            when (val r = client.call("store.media.upload", input, JsonObject.serializer())) {
+                is CallResult.ApprovalRequired -> _state.update { st ->
+                    st.copy(
+                        isLoading = false,
+                        pendingUploadTarget = target,
+                        pendingApproval = PendingApproval(
+                            tool = "store.media.upload",
+                            input = input,
+                            token = r.token,
+                            summaryFa = "بارگذاری تصویر «$filename»",
+                            argHashShort = shortHashOf(input),
+                        ),
+                    )
+                }
+                is CallResult.Ok -> applyUploaded(r.value)
+                is CallResult.Error -> _state.update {
+                    it.copy(isLoading = false, pendingUploadTarget = null, errorFa = r.messageFa)
+                }
+            }
+        }
+    }
+
+    /** Decode + downscale + JPEG-encode a picked image (IO dispatcher). */
+    private fun encodeImage(context: Context, uri: Uri): Triple<String, String, String>? {
+        return runCatching {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return null
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            // Cap the long edge at 1600 px so a photo stays a small upload.
+            var sample = 1
+            val longEdge = maxOf(bounds.outWidth, bounds.outHeight)
+            while (longEdge / (sample * 2) >= 1600) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                ?: return null
+            val out = java.io.ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, 85, out)
+            val name = "shop-${System.currentTimeMillis()}.jpg"
+            Triple(name, "image/jpeg", java.util.Base64.getEncoder().encodeToString(out.toByteArray()))
+        }.getOrNull()
+    }
+
+    /** Drop the featured image / one gallery image from the draft. */
+    fun removeImage(target: UploadTarget) {
+        _state.update { st ->
+            val draft = st.editingDraft ?: return@update st
+            when (target) {
+                is UploadTarget.Featured -> st.copy(editingDraft = draft.copy(image = null))
+                is UploadTarget.Gallery -> st.copy(editingDraft = draft.copy(gallery = draft.gallery.dropLast(1)))
+                is UploadTarget.Variation -> st.copy(variationImages = st.variationImages - target.variationId)
+            }
+        }
+    }
+
+    /** Remove one specific gallery image by index. */
+    fun removeGalleryImage(index: Int) {
+        _state.update { st ->
+            val draft = st.editingDraft ?: return@update st
+            if (index !in draft.gallery.indices) return@update st
+            st.copy(editingDraft = draft.copy(gallery = draft.gallery.filterIndexed { i, _ -> i != index }))
+        }
+    }
+
+    // ----- variations of the product being edited -----
+
+    fun loadVariations(productId: Long) {
+        viewModelScope.launch {
+            _state.update { it.copy(variationsLoading = true) }
+            val input = buildJsonObject { put("id", productId) }
+            when (val r = client.callTool("store.variations.list", input, ListSerializer(Variation.serializer()))) {
+                is CallResult.Ok -> _state.update { it.copy(variations = r.value, variationsLoading = false) }
+                is CallResult.Error -> _state.update { it.copy(variationsLoading = false, errorFa = r.messageFa) }
+                is CallResult.ApprovalRequired -> _state.update { it.copy(variationsLoading = false) }
+            }
+        }
+    }
+
+    /** Mint the approval for `store.variations.generate` (one call, one card). */
+    fun generateVariations() {
+        val productId = _state.value.editingDraft?.productId ?: run {
+            _state.update { it.copy(errorFa = "اول محصول را ذخیره کنید، بعد ترکیب‌ها را بسازید.") }
+            return
+        }
+        val attributes = _state.value.editingDraft?.attributes.orEmpty()
+            .filter { attribute ->
+                attribute.name.isNotBlank() &&
+                    attribute.options.split(',').any { option -> option.trim().isNotEmpty() }
+            }
+        if (attributes.isEmpty()) {
+            _state.update { it.copy(errorFa = "حداقل یک ویژگی با گزینه وارد کنید.") }
+            return
+        }
+        val input = buildJsonObject { put("id", productId) }
+        viewModelScope.launch {
+            _state.update { it.copy(isLoading = true, errorFa = null) }
+            when (val r = client.call("store.variations.generate", input, JsonElement.serializer())) {
+                is CallResult.ApprovalRequired -> _state.update { st ->
+                    st.copy(
+                        isLoading = false,
+                        pendingApproval = PendingApproval(
+                            tool = "store.variations.generate",
+                            input = input,
+                            token = r.token,
+                            summaryFa = "ساخت ترکیب‌های متغیر محصول #$productId",
+                            argHashShort = shortHashOf(input),
+                        ),
+                    )
+                }
+                // full access mode: ran immediately — show what happened.
+                is CallResult.Ok -> {
+                    val created = (r.value as? JsonObject)
+                        ?.get("created")?.jsonPrimitive?.contentOrNull ?: "?"
+                    _state.update { it.copy(isLoading = false, noticeFa = "$created ترکیب جدید ساخته شد.") }
+                    loadVariations(productId)
+                }
+                is CallResult.Error -> _state.update { it.copy(isLoading = false, errorFa = r.messageFa) }
+            }
+        }
+    }
+
+    /** Approve-then-run one variation's price / stock / image. */
+    fun saveVariation(variationId: Long, quantity: Int, price: String) {
+        val productId = _state.value.editingDraft?.productId ?: return
+        val input = buildJsonObject {
+            put("id", productId)
+            put("variation_id", variationId)
+            put("stock_quantity", quantity)
+            if (price.isNotBlank()) put("regular_price", price.trim())
+            _state.value.variationImages[variationId]?.let { (id, _) ->
+                put("image", JsonObject(mapOf("id" to JsonPrimitive(id))))
+            }
+        }
+        viewModelScope.launch {
+            _state.update { it.copy(isLoading = true, errorFa = null) }
+            when (val r = client.call("store.variations.update", input, JsonElement.serializer())) {
+                is CallResult.ApprovalRequired -> _state.update { st ->
+                    st.copy(
+                        isLoading = false,
+                        pendingApproval = PendingApproval(
+                            tool = "store.variations.update",
+                            input = input,
+                            token = r.token,
+                            summaryFa = "به‌روزرسانی متغیر #$variationId (موجودی $quantity)",
+                            argHashShort = shortHashOf(input),
+                        ),
+                    )
+                }
+                is CallResult.Ok -> {
+                    _state.update { it.copy(isLoading = false, noticeFa = "متغیر به‌روزرسانی شد.") }
+                    loadVariations(productId)
+                }
+                is CallResult.Error -> _state.update { it.copy(isLoading = false, errorFa = r.messageFa) }
+            }
+        }
+    }
+
     fun rejectPendingApproval() {
-        _state.update { it.copy(pendingApproval = null, errorFa = "عملیات لغو شد؛ چیزی ذخیره نشد.") }
+        _state.update { it.copy(pendingApproval = null, pendingUploadTarget = null, errorFa = "عملیات لغو شد؛ چیزی ذخیره نشد.") }
     }
 
     fun consumeError() = _state.update { it.copy(errorFa = null) }
+
+    fun consumeNotice() = _state.update { it.copy(noticeFa = null) }
 
     companion object {
         fun factory(client: ApiClient): ViewModelProvider.Factory = object : ViewModelProvider.Factory {
