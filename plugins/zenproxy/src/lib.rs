@@ -587,12 +587,23 @@ pub const TOOLS: &[Tool] = &[
     Tool::new("model.tools.list", "List this plugin's tools."),
 ];
 
+/// Deserialize a message `content` that may be `null` (an assistant turn
+/// that only carries `tool_calls`) as the empty string.
+fn deserialize_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// One message of the conversation, modelled on the OpenAI chat shape.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// Who is speaking: `system`, `user`, `assistant` or `tool`.
     pub role: String,
-    /// What they said.
+    /// What they said. `null` (an assistant turn that only carries
+    /// `tool_calls`) is accepted and becomes the empty string.
+    #[serde(default, deserialize_with = "deserialize_content")]
     pub content: String,
     /// Set on `role: "tool"` messages: the id of the call being answered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -644,8 +655,17 @@ pub struct ToolCall {
     /// Identifier the host echoes back in the tool result.
     #[serde(default)]
     pub id: String,
+    /// The call kind, always `function`; OpenAI requires the field on the
+    /// assistant turn that echoes a call back to the model.
+    #[serde(rename = "type", default = "default_tool_type")]
+    pub kind: String,
     /// What to call.
     pub function: FunctionCall,
+}
+
+/// The tool-call discriminator OpenAI sends on every call.
+fn default_tool_type() -> String {
+    String::from("function")
 }
 
 /// The name and JSON-encoded arguments of a tool call.
@@ -714,27 +734,164 @@ struct ChatOutput {
     model: Option<String>,
 }
 
-/// Decode a plain JSON chat-completion response (the shape reported by
-/// `/v1/chat/completions`) into a [`ChatOutput`].
-fn decode_chat(body: &[u8], model: &str) -> Result<ChatOutput, PluginError> {
-    let parsed: ChatCompletionResponse =
-        serde_json::from_slice(body).map_err(|error| PluginError::Host {
-            operation: "http",
-            message: format!("the response body is not a chat completion: {error}"),
-        })?;
-    let choice = parsed.choices.into_iter().next();
-    let (content, tool_calls, usage) = match choice {
-        Some(c) => {
-            let msg = c.message;
-            (msg.content, msg.tool_calls, parsed.usage)
+/// A non-empty string field of a chunk (`content`, `id`, `name`, ...).
+fn sse_text(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+/// Collect a streamed chat-completion body (SSE `data: ...` chunks ending at
+/// `data: [DONE]`) into one [`ChatOutput`], mirroring the reference gateway's
+/// `collectChatCompletion`: text deltas accumulate, tool-call deltas merge by
+/// `index` (ids, names and argument fragments), usage rides on the last chunk
+/// that reports it, and an `error` chunk fails the attempt. Returns `None`
+/// when the body carries no parseable chunk at all, so the caller can report
+/// non-chat bodies unchanged.
+fn parse_sse_chat(body: &[u8], requested_model: &str) -> Result<Option<ChatOutput>, String> {
+    let text = String::from_utf8_lossy(body);
+    let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls: BTreeMap<usize, ToolCall> = BTreeMap::new();
+    let mut usage: Option<Usage> = None;
+    let mut model: Option<String> = None;
+    let mut saw_chunk = false;
+    for line in text.lines() {
+        let Some(raw) = line.trim().strip_prefix("data:") else {
+            continue;
+        };
+        let raw = raw.trim();
+        if raw.is_empty() || raw == "[DONE]" {
+            continue;
         }
-        None => (None, None, None),
+        let Ok(value) = serde_json::from_str::<Value>(raw) else {
+            continue;
+        };
+        if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("upstream stream error");
+            return Err(message.to_owned());
+        }
+        saw_chunk = true;
+        if let Some(reported) = sse_text(&value, "model") {
+            model = Some(reported);
+        }
+        if let Some(reported) = value.get("usage").filter(|usage| usage.is_object()) {
+            if let Ok(parsed) = serde_json::from_value::<Usage>(reported.clone()) {
+                usage = Some(parsed);
+            }
+        }
+        let Some(choice) = value
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|choices| choices.first())
+        else {
+            continue;
+        };
+        // Streamed chunks carry `delta`; a complete payload embedded in an
+        // event carries `message`. Take whichever is present.
+        let delta = choice
+            .get("delta")
+            .filter(|delta| delta.is_object())
+            .or_else(|| choice.get("message").filter(|message| message.is_object()));
+        let Some(delta) = delta else {
+            continue;
+        };
+        if let Some(fragment) = sse_text(delta, "content") {
+            content.push_str(&fragment);
+        }
+        if let Some(fragment) = sse_text(delta, "reasoning_content") {
+            reasoning.push_str(&fragment);
+        }
+        if let Some(calls) = delta.get("tool_calls").and_then(Value::as_array) {
+            for call in calls {
+                let index = call.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let entry = tool_calls.entry(index).or_insert_with(|| ToolCall {
+                    id: format!("call_{index}"),
+                    kind: default_tool_type(),
+                    function: FunctionCall::default(),
+                });
+                if let Some(id) = sse_text(call, "id") {
+                    entry.id = id;
+                }
+                if let Some(function) = call.get("function") {
+                    if let Some(name) = sse_text(function, "name") {
+                        entry.function.name = name;
+                    }
+                    if let Some(arguments) = sse_text(function, "arguments") {
+                        entry.function.arguments.push_str(&arguments);
+                    }
+                }
+            }
+        }
+    }
+    if !saw_chunk {
+        return Ok(None);
+    }
+    // Reasoning deltas are the fallback for a reply that only streamed
+    // reasoning; the reference gateway does the same.
+    let content = if !content.is_empty() {
+        Some(content)
+    } else if !reasoning.is_empty() {
+        Some(reasoning)
+    } else {
+        None
     };
-    Ok(ChatOutput {
+    let calls: Vec<ToolCall> = tool_calls.into_values().collect();
+    Ok(Some(ChatOutput {
         content,
-        tool_calls,
+        tool_calls: (!calls.is_empty()).then_some(calls),
         usage,
-        model: Some(model.to_owned()),
+        model: Some(model.unwrap_or_else(|| requested_model.to_owned())),
+    }))
+}
+
+/// Decode a chat-completion response from the Zen upstream. Handles both
+/// plain JSON (as before) and Server-Sent Events (SSE) when the upstream
+/// streams replies (the free tier sends `stream: true` and the gateway
+/// replies with `data: <json>` chunks terminated by `data: [DONE]`).
+fn decode_chat(body: &[u8], model: &str) -> Result<ChatOutput, PluginError> {
+    // 1) Try plain JSON first (backward compatible).
+    if let Ok(parsed) = serde_json::from_slice::<ChatCompletionResponse>(body) {
+        let choice = parsed.choices.into_iter().next();
+        let (content, tool_calls, usage) = match choice {
+            Some(c) => {
+                let msg = c.message;
+                (msg.content, msg.tool_calls, parsed.usage)
+            }
+            None => (None, None, None),
+        };
+        return Ok(ChatOutput {
+            content,
+            tool_calls,
+            usage,
+            model: Some(model.to_owned()),
+        });
+    }
+
+    // 2) Try SSE parsing.
+    match parse_sse_chat(body, model) {
+        Ok(Some(output)) => return Ok(output),
+        Ok(None) => {}
+        Err(message) => {
+            return Err(PluginError::Host {
+                operation: "http",
+                message: format!("the chat completion stream reported an error: {message}"),
+            });
+        }
+    }
+
+    // 3) Nothing matched.
+    let snippet = String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned();
+    Err(PluginError::Host {
+        operation: "http",
+        message: format!(
+            "the response body is not a chat completion: expected JSON or SSE data:, got: {snippet}"
+        ),
     })
 }
 
@@ -1605,6 +1762,89 @@ mod tests {
         assert_eq!(value["content"], json!("Hello!"));
         assert_eq!(value["tool_calls"], Value::Null);
         assert_eq!(value["model"], json!(DEFAULT_MODEL));
+    }
+
+    #[test]
+    fn a_streamed_sse_reply_is_collected_into_one_message() {
+        // The free tier always answers `stream: true`; the body is SSE, not
+        // JSON. Each `data:` chunk carries a delta and the reply is the sum.
+        let body = concat!(
+            "data: {\"model\":\"mimo-v2.6-flash-free\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hel\"}}]}\n\n",
+            "data: {\"model\":\"mimo-v2.6-flash-free\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"lo\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"model\":\"mimo-v2.6-flash-free\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":2,\"total_tokens\":12}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut plugin = ZenProxyPlugin::new(
+            granted_context().with_responses(vec![response(200, body.as_bytes())]),
+        );
+        let output = plugin.call("model.chat", chat_input()).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], json!("Hello"));
+        assert_eq!(value["model"], json!("mimo-v2.6-flash-free"));
+        assert_eq!(value["usage"]["total_tokens"], json!(12));
+        assert_eq!(value["tool_calls"], Value::Null);
+    }
+
+    #[test]
+    fn a_streamed_tool_call_merges_arguments_across_chunks() {
+        let body = concat!(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"type\":\"function\",\"function\":{\"name\":\"shell\",\"arguments\":\"{\\\"command\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"ls\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut plugin = ZenProxyPlugin::new(
+            granted_context().with_responses(vec![response(200, body.as_bytes())]),
+        );
+        let output = plugin.call("model.chat", chat_input()).unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], Value::Null);
+        assert_eq!(value["tool_calls"][0]["id"], json!("call_abc"));
+        assert_eq!(value["tool_calls"][0]["function"]["name"], json!("shell"));
+        assert_eq!(
+            value["tool_calls"][0]["function"]["arguments"],
+            json!("{\"command\":\"ls\"}")
+        );
+    }
+
+    #[test]
+    fn an_error_chunk_in_the_stream_fails_the_chat() {
+        let body = "data: {\"error\":{\"message\":\"model overloaded\"}}\n\ndata: [DONE]\n\n";
+        let mut plugin = ZenProxyPlugin::new(
+            granted_context().with_responses(vec![response(200, body.as_bytes())]),
+        );
+        let error = plugin.call("model.chat", chat_input()).unwrap_err();
+        assert!(error.to_string().contains("model overloaded"), "{error}");
+    }
+
+    #[test]
+    fn a_non_chat_body_names_its_first_bytes() {
+        let mut plugin = ZenProxyPlugin::new(
+            granted_context()
+                .with_responses(vec![response(200, b"<html>upstream proxy page</html>")]),
+        );
+        let error = plugin.call("model.chat", chat_input()).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("not a chat completion"), "{message}");
+        assert!(message.contains("<html>"), "{message}");
+    }
+
+    #[test]
+    fn an_assistant_tool_call_turn_with_null_content_is_accepted() {
+        // The agent echoes its assistant round on the next model call, and
+        // OpenAI-shaped tool-call turns carry `content: null`.
+        let request = br#"{"messages":[
+            {"role":"user","content":"hi"},
+            {"role":"assistant","content":null,"tool_calls":[
+                {"id":"call_1","function":{"name":"edit","arguments":"{}"}}
+            ]},
+            {"role":"tool","tool_call_id":"call_1","content":"done"}
+        ]}"#;
+        let parsed: ChatRequest = serde_json::from_slice(request).expect("request parses");
+        assert_eq!(parsed.messages[1].content, "");
+        assert_eq!(
+            parsed.messages[1].tool_calls.as_ref().expect("calls")[0].id,
+            "call_1"
+        );
     }
 
     #[test]
