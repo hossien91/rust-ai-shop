@@ -1,0 +1,14 @@
+# BoringSSL comes from the vendored tree in crates/host/vendor/boringssl.
+# It already contains btls-sys's own patches plus the brainpool
+# signature-scheme patch that lets the client advertise bun's exact
+# signature_algorithms list (see crates/host/vendor/boringssl-brainpool.patch),
+# so btls-sys must not try to re-apply its patches on top.
+[env]
+BORING_BSSL_SOURCE_PATH = { value = "crates/host/vendor/boringssl", relative = true }
+BORING_BSSL_ASSUME_PATCHED = "1"
+# BoringSSL's CMake passes clang-only warning flags (-Wnewline-eof,
+# -fcolor-diagnostics) while probing the compiler, so the native build needs
+# clang. Cross builds still take the target-specific CC_<triple>/CXX_<triple>
+# set by the Android toolchain.
+CC = "clang"
+CXX = "clang++"

@@ -78,16 +78,16 @@ pub const UPSTREAM_BASE: &str = "https://opencode.ai/inference/openai/v1";
 /// so testing this plugin never collides with that gateway on the same host.
 pub const GATEWAY_PORT: u16 = 8888;
 
-/// The local zen-proxy gateway (the bun-run process), a fallback route to
-/// the free tier when the direct route cannot be reached. It listens on
-/// [`GATEWAY_PORT`].
+/// The local zen-proxy gateway (a separate bun-run process), a fallback
+/// route to the free tier when the direct route cannot be reached. It
+/// listens on [`GATEWAY_PORT`].
 ///
-/// The direct route does not need it: HTTPS rides the host's bun pipe
-/// (`host::bunhttp`), the free tier fingerprints TLS stacks and accepts
-/// bun's, and a request only passes when it also wears a fresh opencode
-/// session identity (see [`ZenIdentity`]) and carries the agent tool
-/// manifest (see [`AGENT_TOOLS`]). The gateway remains useful when bun is
-/// missing on the host.
+/// The direct route does not need it: HTTPS rides the host's in-process
+/// TLS client (`host::tls_http`), which reproduces the exact BoringSSL
+/// ClientHello the free tier accepts, and a request only passes when it
+/// also wears a fresh opencode session identity (see [`ZenIdentity`]) and
+/// carries the agent tool manifest (see [`AGENT_TOOLS`]). The gateway
+/// remains useful as a fallback when the direct route is unreachable.
 pub const GATEWAY_BASE: &str = "http://127.0.0.1:8888/v1";
 
 /// Chat completions on the local gateway ([`GATEWAY_PORT`]).
@@ -97,15 +97,16 @@ pub const GATEWAY_CHAT_URL: &str = "http://127.0.0.1:8888/v1/chat/completions";
 pub const GATEWAY_MODELS_URL: &str = "http://127.0.0.1:8888/v1/models";
 
 /// Which upstream a request goes to. The direct route is primary — the
-/// host speaks it through bun, which the free tier accepts — and the local
-/// gateway is the fallback when the direct route cannot be reached at all.
+/// host speaks it with bun's exact TLS fingerprint (`host::tls_http`),
+/// which the free tier accepts — and the local gateway is the fallback
+/// when the direct route cannot be reached at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Upstream {
     /// The bun-run gateway on [`GATEWAY_BASE`], probed once per call when
     /// the direct route fails.
     Gateway,
-    /// OpenCode's own inference API, spoken through the host's bun pipe
-    /// with a full opencode-shaped request (see [`AGENT_TOOLS`]).
+    /// OpenCode's own inference API, spoken through the host's in-process
+    /// TLS client with a full opencode-shaped request (see [`AGENT_TOOLS`]).
     Direct,
 }
 

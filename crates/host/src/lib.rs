@@ -7,7 +7,6 @@
 #![forbid(unsafe_code)]
 
 pub mod builtin;
-pub mod bunhttp;
 pub mod config;
 pub mod diagnostics;
 pub mod history;
@@ -18,6 +17,7 @@ pub mod secrets;
 pub mod serve;
 pub mod sidecar;
 pub mod signing;
+pub mod tls_http;
 pub mod tool_fs;
 pub mod trust;
 

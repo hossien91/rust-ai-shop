@@ -1,8 +1,10 @@
 # Zen proxy: OpenCode Zen's free models as a `model` provider. The plugin
-# reaches the free tier through the local bun-run zen-proxy gateway
-# (127.0.0.1:8888, kept clear of dsh-zenproxy's 8787) — the free tier fingerprints the client's transport and
-# only accepts bun's stack — with `opencode.ai` as the fallback route when the
-# gateway is not running. It reads the optional BYOK key from the secret
+# reaches the free tier directly on `opencode.ai` — the free tier
+# fingerprints the client's transport and only accepts bun's stack, so the
+# host's in-process TLS client (`host::tls_http`) speaks that exact
+# fingerprint — with the local zen-proxy gateway (127.0.0.1:8888, kept
+# clear of dsh-zenproxy's 8787) as the fallback route when the direct
+# route cannot be reached. It reads the optional BYOK key from the secret
 # `zen_api_key`; anonymous access uses the public bearer. The host registers
 # this manifest before it loads zenproxy.wasm, and the module reports the same
 # manifest through its `plugin_manifest` export;
