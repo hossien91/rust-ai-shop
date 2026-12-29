@@ -41,9 +41,9 @@ object NativeBackend {
     // single-flight without blocking a thread while the caller suspends.
     private val startMutex = Mutex()
 
-    init {
+    private val loadError: Throwable? = runCatching {
         System.loadLibrary("host_android")
-    }
+    }.exceptionOrNull()
 
     /** Result of [start]: [Ok] carries the token, [Error] the diagnostic. */
     sealed interface StartResult {
@@ -76,6 +76,11 @@ object NativeBackend {
     suspend fun start(context: Context, port: Int = 8080): StartResult =
         startMutex.withLock {
             if (started) return@withLock StartResult.Ok(token)
+            loadError?.let {
+                return@withLock StartResult.Error(
+                    "native bridge library unavailable: ${it.message}",
+                )
+            }
 
             withContext(Dispatchers.IO) {
                 val root = File(context.filesDir, "plugins")
