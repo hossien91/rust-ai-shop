@@ -1,6 +1,6 @@
 # نقشه راه rust-ai-shop
 
-**هدف:** یک هستهٔ Rust که فقط **رجیستری** است و همهٔ قابلیت‌ها (ایجنت، مدل، ابزارها، فروشگاه ووکامرس، MCP، درگاه‌ها، zenproxy، aether) به‌صورت پلاگین روی آن سوار می‌شوند؛ نصب/حذف/آپدیت/عیب‌یابی بدون بیلد مجدد اپ.
+**هدف:** یک هستهٔ Rust که فقط **رجیستری** است و همهٔ قابلیت‌ها (ایجنت، مدل، ابزارها، فروشگاه ووکامرس، MCP، درگاه‌ها، zenproxy، aether) به‌صورت پلاگین روی آن سوار می‌شوند؛ نصب/حذف/آپدیت/عیب‌یابی بدون بیلد مجدد اپ. در **نسل ۲** حتی مغز (`core`)، رابط کاربری (`ui`) و پلاگین‌ها هم بسته‌های زمان‌اجرا هستند و **ایجنت باید بتواند همهٔ اجزای قابل‌تغییر را ویرایش، اعمال و در صورت خرابی برگرداند** (بخش ۳٫۵).
 
 **اپ مرجع:** `leverpol9797/ai-shop-manager` (اندروید Kotlin/Compose، ۸ ماژول Gradle، موتور KMP Agent Runtime). این ریپو فقط برای خواندن و مقایسه است؛ بازنویسی اینجاست.
 
@@ -45,6 +45,12 @@ WASM را جداگانه برای `wasm32-wasip1` می‌سازد و به شکل
 `POST /plugins/install` (به‌همراه `sha256`) در زمان اجرا نصب/به‌روزرسانی/بازنصب
 می‌کند؛ نصب دستی از URL نیز هست. نصب تازه با صفر پلاگین بالا می‌آید و همهٔ
 قابلیت‌ها (فروشگاه، مدل، ایجنت، ابزارها) از همین مسیر نصب و حذف می‌شوند.
+
+**معماری هدف (نسل ۲):** پوستهٔ APK به یک WebView + موتور native باریک
+(`wasmtime` مستقیم + host functionها) کاهش می‌یابد؛ مغز (`core.wasm`: kernel +
+رجیستری + مدیر پلاگین + روتر HTTP)، رابط کاربری (فایل‌های `ui/` با Preact+htm
+بدون بیلد) و پلاگین‌ها همه بسته‌های کاتالوگ‌اند. جزئیات و فازهای ۱۴ تا ۱۹ در
+بخش‌های ۳٫۵ و ۴ آمده است.
 
 ---
 
@@ -100,17 +106,19 @@ impl Registry {
 |---|---|---|
 | زبان هسته | Rust (edition 2024، آخرین stable) | ایمنی، async، native اندروید |
 | **هسته** | **فقط رجیستری (`kernel`)، بدون I/O و بدون دامنه** | **خواست کاربر؛ هر قابلیت پلاگین** |
-| چارچوب اپ اندروید | Kotlin/Compose به‌عنوان پوسته؛ هسته Rust از طریق JNI | بازنویسی UI اندروید در Rust یعنی از دست دادن Compose و Keystore/Room |
-| مرز پلاگین | WASM با [extism](https://github.com/extism/extism) + host functionهای capability-based | سندباکس واقعی، پلاگین به هر زبان (Rust/JS/Go...) |
+| چارچوب اپ اندروید | پوستهٔ باریک Kotlin + WebView؛ UI بستهٔ بدون‌بیلد Preact+htm روی دیسک؛ موتور native Rust از طریق JNI | UI باید زمان اجرا و توسط ایجنت قابل ویرایش باشد؛ UI کامپایل‌شده داخل APK قفل می‌شود (فاز ۱۴) |
+| مرز پلاگین | WASM با **wasmtime مستقیم** (حذف تدریجی extism در فاز ۱۶) + host functionهای capability-based | موتور استاندارد Rust، یک لایه کمتر، AOT/precompile، سندباکس واقعی |
 | ایجنت | پلاگین `agent` (حلقهٔ نوبت، registry ابزار، تأیید، نشست) | قابل حذف/تعویض/آپدیت بدون بیلد |
 | کلاینت مدل | پلاگین `model-openai` (WASM؛ transport از طریق `host_http`، تایپ‌ها الگوبرداری از `async-openai`، کلید از `host_secret`؛ [rig](https://github.com/0xPlaygrounds/rig) اختیاری) | بدون crate شبکه در خود پلاگین؛ همان capabilityهای `http`/`secrets` |
 | MCP | پلاگین `mcp` با [rust-sdk](https://github.com/modelcontextprotocol/rust-sdk) | رسمی |
 | **ووکامرس** | **پلاگین `store-woo` (WASM) که سرویس `store` و ابزارهای فروشگاه را فراهم می‌کند؛ کلیدها در Keystore، HTTP فقط به دامنهٔ فروشگاه** | **بدون بیلد قابل نصب/آپدیت است و اگر خاموش باشد اپ باز می‌شود** |
-| ذخیره‌سازی | پلاگین `storage-sqlite` (rusqlite) یا JSONL | قابل تعویض بدون دست‌زدن به هسته |
+| ذخیره‌سازی | SQLite به‌عنوان host function پایه در موتور native (rusqlite)؛ جایگزین WASM اختیاری؛ sidecar فقط برای سرور/دسکتاپ | روی اندروید W^X اجرای باینری دانلودی را منع می‌کند؛ storage زیرساخت پایه است (فاز ۱۸) |
 | تنظیمات/کلیدها | Keystore اندروید از طریق پوسته Kotlin؛ در Rust فقط trait | کلید هرگز در Rust یا فایل‌های معمولی نماند |
 | اجرای zenproxy | **پلاگین WASM: بازنویسی پل OpenAI-compatible در Rust** (تصمیم کاربر: nodejs-mobile حذف شد) | بدون زمان‌اجرای Node روی اندروید؛ سندباکس واقعی؛ جایگزین‌ها: rquickjs (JS درون‌فرآیند) یا sidecar با باینری node بسته‌بندی‌شده (محدودیت exec اندروید باید راستی‌آزمایی شود) |
-| aether | پلاگین native با باینری‌های arm64 | بدون بیلد هسته |
-| UI | Kotlin/Compose (پوسته)؛ هیچ UI در Rust | Compose، فونت فارسی، RTL و Keystore |
+| aether | روی اندروید `VpnService` داخل پوسته یا سرویس سمت سرور؛ sidecar دانلودی arm64 روی اندروید ممکن نیست (بازنگری فاز ۱۱ در فاز ۱۸) | محدودیت W^X؛ یک sidecar قابل‌دانلود روی اندروید اجرا نمی‌شود |
+| UI | WebView + Preact + htm؛ فایل‌های استاتیک بدون بیلد در `<filesDir>/ui` به‌صورت بستهٔ `ui.zip` از کاتالوگ | تغییر ظاهر بدون بیلد APK و قابل ویرایش توسط ایجنت؛ reload با WebView (فاز ۱۴–۱۵) |
+| بسته‌های زمان اجرا | `core` (kernel + روتر + مدیر پلاگین)، `ui` و `plugin`ها همه zipهای هش‌دار/امضاشده در کاتالوگ v2 با کانال `stable` و `dev` | هر چیزی بالای موتور native بدون APK قابل تعویض است (فاز ۱۶–۱۷) |
+| اصل ویرایش‌پذیری ایجنت | در پایان هر فاز، ایجنت باید همهٔ اجزای قابل‌تغییر همان فاز را بخواند، ویرایش کند، اعمال کند و در صورت خرابی برگرداند (نوشتن حساس با تأیید کاربر، خرابی با برگشت خودکار) | خواست کاربر: ایجنت مثل محیط DSH باید همه‌جا را ویرایش و عیب‌یابی کند (بخش ۳٫۵) |
 
 ## ۳. ساختار crateها
 
@@ -119,10 +127,14 @@ rust-ai-shop/
   Cargo.toml            (workspace)
   crates/
     kernel/             # فقط رجیستری: سرویس، پلاگین، capability، رویداد (no I/O)
-    host/               # باینری/کتابخانهٔ بوت: بارگذاری manifest، اجرای پلاگین‌ها، CLI/JSON-RPC
-    host-android/       # JNI (cdylib) برای پوستهٔ Kotlin
+    core/               # (جدید فاز ۱۶) بستهٔ WASM مغز: kernel + روتر + مدیر پلاگین؛ از host/src/serve.rs منتقل می‌شود
+    host/               # باینری/کتابخانهٔ بوت (CLI/سرور/دسکتاپ) + سایدکار؛ host functionهای موتور
+    host-android/       # JNI (cdylib) — فقط موتور native: wasmtime + host functionها + Keystore
+  ui/                   # (فاز ۱۴) UI بدون بیلد: index.html، app.js، style.css، theme.json، vendor/ (Preact+htm)
+  scripts/
+    plugin-catalog.py   # بسته‌بندی zipها + کاتالوگ v1 (سازگاری) و catalog v2 با kindهای core/ui/plugin
   plugins/
-    runtime-wasm/       # سندباکس WASM (extism) - پیاده‌سازی PluginRuntime
+    runtime-wasm/       # سندباکس WASM (wasmtime؛ extism تا فاز ۱۶) - پیاده‌سازی PluginRuntime
     runtime-native/     # مدیریت sidecarهای native (aether و غیره)
     # (این دو runtime فعلاً در crates/host/src/runtime.rs و
     #  crates/host/src/sidecar.rs پیاده شده‌اند؛ plugins/runtime-* برای
@@ -147,16 +159,77 @@ rust-ai-shop/
     zenproxy/           # پلاگین native: zenproxy روی Node
     aether/             # پلاگین native: aether
     gateway-telegram/   # درگاه پیام‌رسان (نمونه)
+    ui/                 # (فاز ۱۵) ابزارهای ویرایش UI برای ایجنت: ui.list/read/write/apply/rollback
   apps/
-    android/            # پوستهٔ Kotlin/Compose (رفرنس: ai-shop-manager)
+    android-kotlin/     # پوستهٔ باریک Kotlin + WebView (فاز ۱۴)
     server/             # باینری اختیاری Ubuntu VPS
 ```
 
 **قواعد وابستگی:** `kernel` به هیچ crate داخلی وابسته نیست. پلاگین‌ها فقط به `kernel` (و کتابخانه‌های خودشان) وابسته‌اند. `host` به `kernel` وابسته است. هیچ پلاگینی به `host` وابسته نیست. `host-android` فقط نقاط ورود JNI را صادر می‌کند.
 
+## ۳٫۵. معماری نسل ۲: پوستهٔ ثابت + بسته‌های قابل‌ویرایش
+
+### سه لایه
+
+1. **لایهٔ ثابت (APK، فقط با بیلد APK عوض می‌شود):**
+   - پوستهٔ باریک Kotlin/Java: یک `MainActivity` + `WebView` + `AndroidBridge` با توابع باریک (`token()`، `uiReady(version)`، `reload()`، `start/stop` موتور، `secrets`/Keystore و `boot.*`) + صفحهٔ `boot.html` برای بازیابی/نصب اولیه. هیچ API دامنه‌ای از JNI عبور نمی‌کند.
+   - موتور native Rust (`libhost_android.so`، همان نام فعلی): `wasmtime` مستقیم (بدون extism) + host functionهای پایه:
+     `http` (کلاینت با allowlist)، `storage`/`kv` (SQLite)، `fs` (محدود به scope)، `secrets` (Keystore)، `log`، `clock`، `ui.reload`؛ `process` فقط هدف سرور/دسکتاپ.
+   - هیچ منطق دامنه، هیچ پلاگین، هیچ UI و هیچ core در APK نیست.
+   - پوستهٔ HTTP روی `127.0.0.1:8080` در موتور native می‌ماند؛ گوش‌دادن/خواندن درخواست و پاسخ استریمی در native است و هر درخواست به تابع صادرشدهٔ `core` (`handle_http`) پاس داده می‌شود.
+
+2. **لایهٔ بسته‌های زمان اجرا (از کاتالوگ v2):**
+   - `core` (`core.zip`: `core.toml` + `core.wasm`): `kernel` + رجیستری + مدیر پلاگین + روتر HTTP + سرویس مدیر پلاگین. دو نسخهٔ A/B با health check و برگشت خودکار.
+   - `ui` (`ui.zip`): `index.html`، `app.js` (Preact + htm)، `style.css`، `theme.json`، `vendor/` و `version`؛ **بدون بیلد** (Node/Vite لازم نیست؛ بیلد فقط zip کردن است).
+   - `plugin`ها (`<id>.zip`: `plugin.toml` + `plugin.wasm`): ایجنت، مدل، فروشگاه، ابزارها، `ui` و بقیه.
+   - کاتالوگ v2: `{"schema":2,"channel":"stable|dev","packages":[{"id","kind":"core|ui|plugin","version","sha256","size","url","roles","requires"}]}`؛ `sha256` هر بسته پیش از نصب بررسی می‌شود.
+
+3. **لایهٔ دیسک (در `filesDir` اپ):**
+```
+filesDir/
+  core/current/ (core.toml, core.wasm)   core/previous/    core/version
+  plugins/<id>/ (plugin.toml, plugin.wasm)
+  ui/ (index.html, app.js, style.css, theme.json, vendor/, version, candidate/, previous/)
+  data/shop.db (SQLite موتور native)
+  ui-state.json (نسخهٔ تأییدشده/سلامت UI)
+```
+
+### جریان‌ها
+
+- **بوت:** موتور native بالا می‌آید → اگر `core` نیست یا هر دو slot خراب است، `boot.html` صفحهٔ نصب/تعمیر را نشان می‌دهد (دریافت کاتالوگ v2 و نصب `core`/`ui`) → `core` فعلی اجرا می‌شود → `handle_http` روتر و مدیر پلاگین را می‌سازد → پلاگین‌های `filesDir/plugins` را load می‌کند → `GET /ui/*` را از `filesDir/ui` سرو می‌کند.
+- **UI:** WebView آدرس `http://127.0.0.1:8080/ui/index.html` را باز می‌کند؛ توکن را از `android.token()` می‌گیرد و با `fetch` به روتر localhost وصل می‌شود؛ پس از اولین رندر `android.uiReady(version)` را صدا می‌زند.
+- **آپدیت:** کاتالوگ v2 (کانال `stable` یا `dev`) → دانلود بسته + بررسی `sha256` → نصب اتمیک → فعال‌سازی → health → در صورت خرابی برگشت به `previous`.
+
+### شاهراه واحد HTTP (`host::serve`) و مرز JNI
+
+**همهٔ ارتباطات HTTP از یک شاهراه عبور می‌کند:** فقط یک listener روی `127.0.0.1:8080` در موتور native وجود دارد و هر درخواست — از WebView/UI، از CLI/ایجنت، از پلاگین‌ها و از تونل دیباگ — به تابع `handle_http` بستهٔ `core` (که منطق `host::serve::PluginRouter` امروز در آن قرار دارد) می‌رسد. احراز هویت (Bearer)، CSP/مبدأ، لاگ، گیت تأیید و محدودیت نرخ یک‌بار در همین شاهراه اعمال می‌شوند. در نسل ۲، منطق `host::serve` به `core.wasm` منتقل می‌شود ولی listener و I/O شبکه در native می‌ماند. تماس‌های خروجی (ووکامرس، مدل) از شاهراه نیستند؛ از host function `http` با allowlist انجام می‌شوند.
+
+**Kotlin ↔ برنامه:**
+- **داده و منطق (APIها، چت، ابزارها، پلاگین‌ها، UI):** از **همین شاهراه HTTP** با `Authorization: Bearer <token>`. پوستهٔ Kotlin هیچ‌وقت مستقیماً توابع دامنه یا `PluginRouter` را صدا نمی‌زند.
+- **JNI فقط برای کنترل باریک موتور و چیزهایی که WebView/JS به آن دسترسی ندارد:** `start/stop` موتور native، `token()`، `uiReady(version)`، `reload()`، `secrets`/Keystore، و `boot.*` (وضعیت/نصب بسته وقتی core هنوز بالا نیامده). وقتی core بالاست، حتی نصب بسته هم از HTTP انجام می‌شود.
+- **توکن** در هر اجرا به‌صورت تصادفی توسط native ساخته و از طریق JNI به پوسته و از آن به JS تزریق می‌شود؛ listener فقط روی loopback bind می‌شود.
+- در حالت نبود/خرابی core، `boot.html` از یک مسیر حداقلی native (JNI `boot.*` یا endpoint موقت `/boot/*` روی همان listener) برای دریافت کاتالوگ و نصب `core`/`ui` استفاده می‌کند و بعد از سلامت core به شاهراه عادی برمی‌گردد.
+
+### اصل ویرایش‌پذیری ایجنت (شرط پذیرش در همهٔ فازها)
+
+**هیچ فازی پذیرفته نیست مگر اینکه در پایان آن، ایجنت بتواند همهٔ اجزای قابل‌تغییر معرفی‌شده در آن فاز را بخواند، ویرایش کند، اعمال کند و در صورت خرابی برگرداند.**
+
+| جزء | ایجنت چه می‌تواند بکند | ابزار/مسیر | تأیید | برگشت |
+|---|---|---|---|---|
+| فایل‌های UI (`filesDir/ui/**`) | خواندن، نوشتن در `candidate/`، اعمال، reload، rollback | پلاگین `ui`: `ui.list/read/write/apply/rollback` + host function `ui.reload` | `apply` و `rollback` با تأیید کاربر | خودکار: اگر `uiReady` ظرف ۵ ثانیه نیامد → `previous` |
+| تم/کانفیگ (`theme.json`, `config`) | خواندن/تغییر (رنگ، فونت، اندازه، ترتیب صفحه‌ها) | `config.*` یا `ui.write` روی `theme.json` | تغییرات مؤثر روی UI با تأیید | مقدار قبلی در `previous/` |
+| پلاگین‌ها (`filesDir/plugins/**`) | نصب از کاتالوگ/URL/base64/dir، آپدیت، reload، فعال/غیرفعال، حذف، rollback | سرویس `plugin`: `plugin.list/install/uninstall/enable/disable/reload/rollback` | نصب/حذف/غیرفعال‌سازی مخرب با تأیید | backupهای `.backup` + history |
+| `core` (`filesDir/core/**`) | نصب/آپدیت از کانال `dev`/`stable`، فعال‌سازی، rollback | مدیر بسته‌ها: `package.install/rollback` (فاز ۱۶–۱۷) | آپدیت core با تأیید | A/B + health check + برگشت خودکار |
+| `ui` به‌عنوان بسته (`filesDir/ui`) | نصب/آپدیت از کاتالوگ، جایگزینی کامل، rollback | مدیر بسته‌ها | آپدیت UI با تأیید | `ui/previous` + `uiReady` |
+| کد منبع در ریپو (توسعه) | خواندن، ویرایش، تست، بیلد، commit/push (در همین محیط توسعه) | `tool-fs`، `tool-shell` (scope ریپو) | نوشتن حساس طبق سیاست `fs` | git |
+| لاگ‌ها (`host.log.jsonl`, `/logs`) | خواندن برای عیب‌یابی | `tool-logs` / `GET /logs` | لازم نیست | — |
+| دادهٔ SQLite (`shop.db`) | خواندن/نوشتن از طریق ابزار storage | `storage.*` (فاز ۱۸) | نوشتن/حذف با تأیید | backup/transaction |
+
+**مرز غیرقابل‌ویرایش در دستگاه:** خود باینری موتور native و پوستهٔ APK (همان «Debian»). ایجنت در ریپو می‌تواند کد آن‌ها را هم ویرایش کند و CI APK جدید می‌سازد، ولی روی گوشی نمی‌شود آن‌ها را زمان اجرا عوض کرد. **مقادیر خام رازها** (consumer key/secret، کلید مدل) خواندنی نیستند؛ فقط نوشتن/چرخش آن‌ها از طریق `secrets.set` مجاز است. این دو استثنا در همهٔ فازها ثابت‌اند.
+
 ### پلاگین ووکامرس (`store-woo`) در یک نگاه
 
-- **نوع:** WASM (extism) تا سندباکس شود؛ فقط با capabilityهای `http(["<دامنهٔ فروشگاه>"])`، `secrets`، `kv` و `log`.
+- **نوع:** WASM (wasmtime؛ تا فاز ۱۶ extism) تا سندباکس شود؛ فقط با capabilityهای `http(["<دامنهٔ فروشگاه>"])`، `secrets`، `kv`، `storage` و `log`.
 - **سرویس‌ها:** `store` (تایپ مشترک در `kernel`/crate مشترک) برای استفادهٔ سایر پلاگین‌ها و `store-tools` برای ابزارهای ایجنت.
 - **وریانت‌ها:** خواندن محصولات/سفارش‌ها/مشتری‌ها/کوپن‌ها/گزارش‌ها؛ ساخت و ویرایش محصول؛ تغییر وضعیت سفارش؛ آپلود تصویر.
 - **اعتبارنامه:** consumer key/secret هرگز در پلاگین یا فایل نیست؛ از طریق trait `Secrets` در پوستهٔ Kotlin از Keystore خوانده می‌شود.
@@ -179,15 +252,135 @@ rust-ai-shop/
 | ۸ | 🔶 `mcp` (پلاگین WASM: `mcp.connect` / `mcp.tools.list` / `mcp.tools.call` روی Streamable HTTP) | کد، تست‌ها و CI سبز است؛ اتصال به یک سرور MCP واقعی و فراخوانی ابزار باقی مانده |
 | ۹ | ✅ **`store-woo` به‌صورت پلاگین (مختومه):** کلاینت REST `wc/v3`، ابزارهای محصول/سفارش/موجودی/دسته‌بندی، اعتبارنامه از secrets، پل HTTP (`host::serve`)، گیت تأیید دو مرحله‌ای برای نوشتن، و حل چالش ضدربات AES — همگی انجام و روی فروشگاه واقعی `rustshop.kesug.com` تأیید شدند. ابزارهای مشتری/کوپن/گزارش به فاز بعد منتقل شدند (لازم نیستند) | ✅ خواندن و نوشتن تأییدشده روی فروشگاه واقعی از مسیر پل HTTP؛ حذف پلاگین اپ منوط به فاز UI کاتلین |
 | ۱۰ | `zenproxy` (بازنویسی WASM در Rust؛ nodejs-mobile حذف شد) | zenproxy داخل اپ بالا بیاید و `/health` جواب دهد |
-| ۱۱ | `aether` (باینری arm64 در assets) | SOCKS5 محلی روی دستگاه |
+| ۱۱ | `aether` (بازنگری‌شده: روی اندروید `VpnService` داخل پوسته یا سرویس سمت سرور؛ sidecar دانلودی arm64 روی اندروید ممکن نیست) | SOCKS5 محلی روی دستگاه یا سرور |
 | ۱۲ | `gateway-telegram` | پیام از تلگرام به ایجنت برسد |
 | ۱۳ | `apps/server` | همان هسته روی VPS اوبونتو |
 
+### فازهای نسل ۲ (۱۴ تا ۱۹) — با جزئیات
+
+> در هر فاز، بند «ویرایش‌پذیری ایجنت» شرط پذیرش دارد: هر چیزی که در آن فاز
+> قابل‌تغییر می‌شود باید از ابزارهای ایجنت خواندنی، نوشتنی، اعمال‌شدنی و
+> برگشت‌پذیر باشد. مرز ثابت (موتور native/APK و مقادیر خام رازها) در بخش ۳٫۵
+> تعریف شده است.
+
+#### فاز ۱۴ — UI روی دیسک (WebView + Preact/htm) و کاتالوگ v2 پایه
+
+**هدف:** حذف UI کامپایل‌شده از APK و جایگزینی با بستهٔ `ui` روی دیسک که بدون بیلد و با reload WebView اعمال می‌شود.
+
+**کارها:**
+1. `apps/android-kotlin`: حذف صفحه‌های Compose (`ui/**`) و وابستگی‌های Compose/Kotlin UI از Gradle؛ نگه‌داشتن یک `MainActivity` با `WebView`، `NativeBackend` (شروع/توقف موتور) و `AndroidBridge` باریک با `token()`، `uiReady(version)`، `reload()`، `secrets`/Keystore و `boot.*`. صفحهٔ سادهٔ `boot.html` داخل APK برای نصب اولیه/تعمیر. هیچ API دامنه‌ای از JNI عبور نمی‌کند.
+2. `crates/host/src/serve.rs` (شاهراه واحد): افزودن سرو استاتیک `GET /ui/*` از `<filesDir>/ui` (با جلوگیری از path traversal) و هدایت `/` به `/ui/index.html`؛ WebView روی `http://127.0.0.1:8080/ui/index.html` لود می‌شود و توکن را از `android.token()` می‌گیرد (CSP سخت‌گیرانه، `connect-src` فقط self/loopback). همهٔ APIها، ابزارها و routeهای پلاگین‌ها فقط از همین روتر عبور می‌کنند و Kotlin هیچ مسیر داده‌ای موازی ندارد.
+3. پوشهٔ `ui/` در ریپو: `index.html`، `app.js` (Preact + htm)، `style.css`، `theme.json`، `vendor/preact.module.js`، `vendor/preact-hooks.module.js`، `vendor/htm.module.js` (همه نسخه‌دار در گیت؛ Node/Vite لازم نیست). حداقل صفحه‌ها: فروشگاه/پلاگین‌ها/چت/تنظیمات، معادل قابلیت‌های فعلی؛ همه با `fetch` به API محلی.
+4. `scripts/plugin-catalog.py`: گزینهٔ `--ui-dir ui` برای ساخت `ui.zip` و تولید `catalog-v2.json` با `schema:2` و `packages` شامل `kind:"ui"` (id=`ui`) و `kind:"plugin"`؛ در کنار `catalog.json` v1 فعلی (سازگاری با اپ قدیمی تا حذف کامل آن).
+5. بوت‌استرپ اولیه: اگر `<filesDir>/ui/index.html` نبود، موتور native کاتالوگ v2 را می‌خواند، `ui.zip` را دانلود و با بررسی `sha256` در `filesDir/ui` باز می‌کند، سپس WebView را به UI می‌برد. در نبود شبکه، `boot.html` پیام خطا و دکمهٔ تلاش مجدد نشان می‌دهد.
+6. حذف `ApiClient.kt` در صورت بی‌استفاده‌شدن؛ به‌روزرسانی CI (job کاتلین فقط پوسته را می‌سازد؛ تست‌های لازم به Rust/HTTP یا تست سادهٔ JS منتقل می‌شوند).
+
+**ویرایش‌پذیری ایجنت (پایان فاز):** فایل‌های `filesDir/ui/**` روی دیسک خواندنی/نوشتنی‌اند؛ ویرایش `style.css`/`app.js`/`theme.json` + reload باید تغییر را نشان دهد. تا فاز ۱۵ این کار از طریق `tool-fs` با scope محدود به `filesDir/ui` انجام می‌شود.
+
+**معیار پذیرش:**
+- APK دیگر هیچ صفحهٔ Compose و هیچ `assets/plugins` ندارد؛ حجم APK کاهش یابد.
+- نصب تازه → `boot.html` → دریافت کاتالوگ v2 → نصب `ui.zip` → UI Preact بالا می‌آید و `/health` و `/plugins` را صدا می‌زند.
+- ویرایش دستی یک فایل UI روی دیسک + reload → تغییر دیده می‌شود.
+- CI سبز: بیلد پوستهٔ باریک + تست‌های Rust + ساخت `ui.zip` و `catalog-v2.json`.
+
+#### فاز ۱۵ — ابزار ویرایش UI برای ایجنت + reload و برگشت خودکار
+
+**هدف:** ایجنت داخل اپ بتواند UI را بخواند، ویرایش کند، اعمال کند و در صورت خرابی خودکار برگردد؛ تغییر با reload WebView اعمال شود.
+
+**کارها:**
+1. پلاگین WASM `plugins/ui` با capability `ui` و سرویس `ui`؛ ابزارها: `ui.list`، `ui.read`، `ui.write` (فقط در `filesDir/ui/candidate/`)، `ui.apply`، `ui.rollback`، `ui.status`، و اختیاری `ui.screenshot`.
+2. `ui.apply`: اعتبارسنجی فایل‌های ضروری (`index.html`، `app.js`)، جابه‌جایی اتمیک `current→previous` و `candidate→current`، افزایش `filesDir/ui/version`، فراخوانی host function `ui.reload` برای reload کردن WebView.
+3. `AndroidBridge.uiReady(version)`: UI پس از اولین رندر آن را صدا می‌زند؛ اگر ظرف ۵ ثانیه نیامد، پوسته `previous` را برمی‌گرداند، reload می‌کند و پیام خطا نشان می‌دهد.
+4. تأیید: `ui.apply` و `ui.rollback` از گیت تأیید دو مرحله‌ای موجود استفاده می‌کنند؛ `ui.write` روی `candidate` آزاد است؛ scope `fs` پلاگین‌ها به `filesDir/ui` محدود می‌شود.
+5. routeهای دیباگ روی روتر برای تست: `GET /ui/status` (نسخهٔ فعلی/قبلی/وضعیت) و `POST /ui/reload` (برای تست‌های CI/دسکتاپ).
+
+**ویرایش‌پذیری ایجنت (پایان فاز):** هر فایل UI شامل HTML/CSS/JS/theme.json از طریق ابزارهای `ui.*` قابل خواندن، ویرایش، اعمال و برگشت است؛ ایجنت می‌تواند یک صفحه یا کل CSS را عوض کند و نتیجه را بعد از reload ببیند.
+
+**معیار پذیرش (تست end-to-end روی دستگاه/شبیه‌ساز):**
+- به ایجنت «رنگ دکمه‌ها را آبی کن» می‌گوییم → `style.css` را در `candidate` می‌نویسد → با تأیید `ui.apply` → پس از reload تغییر دیده می‌شود.
+- نوشتن عمدی JS خراب → `uiReady` نمی‌آید → برگشت خودکار به `previous` و بالا آمدن UI سالم + گزارش خطا.
+- حذف/خاموش‌کردن پلاگین `ui` → UI سالم می‌ماند و فقط امکان ویرایش UI توسط ایجنت از دست می‌رود.
+
+#### فاز ۱۶ — مغز قابل‌آپدیت (`core.wasm`) و wasmtime مستقیم
+
+**هدف:** انتقال `kernel` + مدیر پلاگین + روتر HTTP به بستهٔ `core` و کاهش موتور native به wasmtime + host functionها + JNI؛ آپدیت مغز بدون APK با A/B و برگشت خودکار.
+
+**کارها:**
+1. crate جدید `crates/core` (هدف `wasm32-wasip1`): انتقال `kernel` (به‌صورت کتابخانه)، مدیر پلاگین/loader، `serve.rs` (روتر HTTP + routeهای `/plugins`/`/ui`/...)، و سرویس مدیر پلاگین از `crates/host` به core. تابع صادرشدهٔ `handle_http(method, path, headers, body)` + پاسخ استریمی/SSE.
+2. موتور native (`host` و `host-android`): جایگزینی extism با `wasmtime` مستقیم (Cranelift JIT یا ماژول precompile/AOT `Module::deserialize` برای arm64 در CI)؛ host functionهای پایه: `http` client با allowlist، `storage`/`kv`، `fs` scoped، `secrets`، `log`، `clock`، `ui.reload`؛ `process` فقط هدف سرور/دسکتاپ. listener و پارس HTTP در native می‌ماند و درخواست‌ها را به `handle_http` در core می‌دهد.
+3. بوت core: `filesDir/core/current/core.wasm` از کاتالوگ v2 (`kind:"core"`، id=`core`)؛ دو slot A/B؛ health با `GET /live` (از طریق `handle_http`)؛ اگر core جدید ظرف ۵ ثانیه جواب نداد → برگشت به `previous` و ثبت لاگ؛ اگر هیچ core سالمی نبود → `boot.html` با دکمهٔ «تعمیر/دانلود core».
+4. `scripts/plugin-catalog.py`: ساخت `core.zip` (ریشه: `core.toml` + `core.wasm`) با `sha256` و مدخل `kind:"core"` در کاتالوگ v2.
+5. حذف وابستگی extism از مسیر Android/core (و در صورت امکان از پلاگین‌ها با حفظ ABI فعلی `plugin_sdk`)؛ تست‌های router/plugin-admin روی core (wasm) اجرا شوند.
+6. `crates/host/src/sidecar.rs`: فقط برای اهداف غیراندرویدی کامپایل/استفاده شود؛ کاتالوگ اندروید فقط `runtime=wasm` می‌پذیرد.
+
+**ویرایش‌پذیری ایجنت (پایان فاز):** بستهٔ `core` از کانال dev/stable قابل نصب/برگشت است و ایجنت (از طریق مدیر بسته با تأیید) می‌تواند کد core را در ریپو ویرایش، تست، از CI منتشر و روی دستگاه نصب/برگشت دهد. سرویس `plugin`/`package` ابزارهای لازم را در اختیار ایجنت می‌گذارد.
+
+**معیار پذیرش:**
+- اپ با `core.wasm` از دیسک بالا می‌آید؛ APK فقط موتور native + پوستهٔ WebView + `boot.html` دارد.
+- آپدیت core از کانال dev بدون APK اعمال می‌شود؛ core خراب عمدی → برگشت خودکار به `previous`.
+- تست‌های موجود روتر/مدیریت پلاگین روی core سبزند و `kernel` همچنان فقط رجیستری است (تست معماری CI).
+- مسیر Android دیگر از extism استفاده نمی‌کند؛ CI سبز.
+
+#### فاز ۱۷ — کاتالوگ v2 کامل، کانال‌های stable/dev و نصب تمیز
+
+**هدف:** همهٔ بسته‌ها (`core`/`ui`/`plugin`) از کاتالوگ v2 با کانال stable/dev نصب/آپدیت/برگشت شوند و نصب تازه با APK خام کامل شود.
+
+**کارها:**
+1. CI/اسکریپت: انتشار دو کانال (`stable` و `dev`) با `catalog.json` v2 (`schema:2`، `channel`، `packages` با `kind`/`version`/`sha256`/`size`/`url`/`roles`/`requires`)؛ بسته‌های `core.zip`، `ui.zip` و `<id>.zip` هر سه. (ریلیز/فایل v1 تا پایان مهاجرت دست‌نخورده بماند.)
+2. مدیر بسته در core: `GET /packages` (وضعیت core/ui/plugin و نسخه/کانال)، `POST /packages/{id}/install|rollback|channel`، کاتالوگ URL قابل تنظیم در `config`/تنظیمات (پیش‌فرض stable).
+3. UI صفحهٔ «بسته‌ها»: نمایش core/ui/plugin با نسخه، کانال، وضعیت (`loaded/disabled/failed/installed`) و دکمه‌های نصب/آپدیت/برگشت.
+4. گیت تأیید: آپدیت/جایگزینی `core` و `ui` و حذف پلاگین نیازمند تأیید کاربر؛ نصب پلاگین معمولی طبق سیاست قبلی.
+5. تست نصب تمیز: پاک‌کردن کامل داده/فایل‌های اپ → بوت → `boot.html` → کاتالوگ stable → نصب `core` → `ui` → پلاگین‌ها (انتخاب/پیش‌فرض‌ها) → اپ کامل کار کند.
+
+**ویرایش‌پذیری ایجنت (پایان فاز):** ایجنت می‌تواند کانال را عوض کند (stable↔dev)، `catalog URL` را تغییر دهد، هر بسته‌ای را نصب/آپدیت/برگشت دهد و یک بستهٔ canary را تست و سپس rollback کند — همه بدون APK.
+
+**معیار پذیرش:**
+- روی گوشی با APK خام: core/ui/pluginها از کاتالوگ v2 می‌آیند و اپ بالا می‌آید.
+- تغییر کانال به dev، نصب نسخهٔ canary (مثلاً core یا ui)، دیدن تغییر، برگشت به stable با rollback.
+- کاتالوگ v2 از لینک عمومی بدون احراز هویت قابل دریافت است و هر مدخل `sha256` دارد.
+
+#### فاز ۱۸ — storage در موتور native و جمع‌بندی sidecarها
+
+**هدف:** SQLite به‌عنوان قابلیت پایهٔ موتور native؛ حذف sidecar از مسیر اندروید؛ تعیین تکلیف `aether`.
+
+**کارها:**
+1. افزودن `storage` به host functionهای موتور native با `rusqlite` (bundled) روی `<filesDir>/data/shop.db`؛ API با پارامتر (`open/exec/query` یا `get/put/list/delete` روی KV)؛ پلاگین‌ها با capability `storage`/`kv`؛ مهاجرت داده‌های فعلی.
+2. حذف `storage-sqlite`/`storage-sidecar` از بسته‌ها و مسیر اجرای اندروید؛ runtime sidecar فقط برای `apps/server`/دسکتاپ می‌ماند؛ capability `process` فقط آنجا.
+3. `aether`: روی اندروید به‌صورت `VpnService` داخل پوسته (ثابت با APK) یا سرویس سمت سرور؛ دیگر به‌عنوان sidecar قابل‌دانلود در کاتالوگ اندروید نیست. تصمیم نهایی در مستندات ثبت شود.
+4. اطمینان از اینکه همهٔ پلاگین‌های اندرویدی (zenproxy، store-woo، ابزارها، ...) فقط WASM و از کاتالوگ‌اند.
+
+**ویرایش‌پذیری ایجنت (پایان فاز):** ایجنت می‌تواند کد پلاگین‌های storage را در ریپو ویرایش و از کانال dev نصب/برگشت کند؛ داده‌های `shop.db` را از طریق ابزار `storage.*` (با تأیید برای نوشتن/حذف) بخواند/تغییر دهد؛ در محیط توسعه/سرور sidecarها را هم ویرایش و تست کند.
+
+**معیار پذیرش:**
+- پلاگین WASM بدون پروسهٔ جدا به SQLite دسترسی دارد و تست‌های persistence پاس می‌شوند.
+- هیچ sidecar/باینری native دانلودی در مسیر اندروید نصب یا اجرا نمی‌شود؛ کاتالوگ اندروید فقط `core`/`ui`/پلاگین WASM دارد.
+- `aether` طبق تصمیم ثبت‌شده پیاده/مستند شده است.
+
+#### فاز ۱۹ — امنیت، عیب‌یابی، تست end-to-end و تحویل
+
+**هدف:** تثبیت همهٔ فازهای قبل: ایجنت همه‌جا را ویرایش و عیب‌یابی می‌کند، خرابی‌ها خودکار برمی‌گردند، APK فقط پوسته/موتور است و مستندات کامل‌اند.
+
+**کارها:**
+1. اعمال ماتریس مجوز/تأیید بخش ۳٫۵: خواندن آزاد (به‌جز مقادیر خام رازها)، نوشتن حساس (core/ui/حذف پلاگین/storage) با تأیید دو مرحله‌ای، auto-rollback.
+2. ابزارهای عیب‌یابی ایجنت: `logs.read` (سرویس tool-logs / `GET /logs`)، `plugin.invoke` برای تست مستقیم ابزار/route، نصب dev از `base64`/`dir`، `ui.screenshot` اختیاری، تونل دیباگ مستند (`adb forward` یا تونل احراز هویت‌شده).
+3. تست‌های end-to-end در CI/دستگاه: نصب تمیز؛ ویرایش UI توسط ایجنت + apply + reload + rollback؛ آپدیت core خراب + برگشت؛ نصب پلاگین خراب + دیدن `failed` + حذف/برگشت.
+4. به‌روزرسانی `README-fa.md`، `docs/ARCHITECTURE-fa.md` و همین `ROADMAP-fa.md`؛ حذف اشاره‌های قدیمی به Compose/extism/sidecar در اندروید.
+5. بازبینی APK: نبود هرگونه plugin/ui/core/کد دامنه در آن؛ فقط WebView shell + موتور native + `boot.html`.
+
+**ویرایش‌پذیری ایجنت (پایان فاز):** همهٔ موارد فازهای ۱۴–۱۸ از ابزارهای ایجنت قابل خواندن، ویرایش، اعمال و برگشت‌اند؛ تنها مرزهای ثابت، موتور native/APK و مقادیر خام رازها هستند.
+
+**معیار پذیرش:**
+- هر سه سناریوی تست end-to-end موفق باشند.
+- APK نهایی حداقلی باشد و هیچ کد قابل‌ویرایشی داخلش نباشد.
+- مستندات کامل و CI سبز باشد.
+
 ## ۵. مدل امنیت
 
-- پلاگین‌ها WASM سندباکس‌شده با capability صریح: `log`, `kv`, `http(hosts)`, `fs(scope)` (فقط نوشتن), `secrets`, `process(spawn با تأیید)`.
-- **اصل «ایجنت همهٔ کد را می‌بیند»:** خواندن همیشه مجاز است (مثل دیدن هسته) ولی در محدودهٔ ریشهٔ پروژه/workspace که host تعیین می‌کند، نه کل دستگاه. نوشتن فقط در مسیرهایی که `fs` داده شده. ابزار `tool-fs` برای خواندن مجوز نمی‌خواهد (جز محدودهٔ ریشه) و برای هر تغییر `fs` را بررسی می‌کند؛ در غیر این صورت خطای مجوز می‌دهد، نه سکوت.
-- پلاگین native (aether و غیره) با manifest امضاشده و تأیید کاربر نصب می‌شود؛ نه هر فایل دلخواه.
+- پلاگین‌ها WASM سندباکس‌شده با capability صریح: `log`, `kv`, `storage`, `http(hosts)`, `fs(scope)`, `ui(scope)`, `secrets`, `process(spawn با تأیید؛ فقط سرور/دسکتاپ)`.
+- **اصل «ایجنت همه‌جا را می‌بیند و ویرایش می‌کند»:** خواندن همهٔ کد و فایل‌های مجاز در scope مجاز است (به‌جز مقادیر خام رازها)؛ نوشتن در مسیرهایی که `fs`/`ui`/`storage` داده شده مجاز است و عملیات حساس (apply UI، آپدیت core/ui، حذف پلاگین، نوشتن/حذف storage) با تأیید دو مرحله‌ای کاربر انجام می‌شود. ابزار `tool-fs` برای خواندن مجوز نمی‌خواهد (جز محدودهٔ ریشه) و برای هر تغییر `fs` را بررسی می‌کند؛ در غیر این صورت خطای مجوز می‌دهد، نه سکوت. ماتریس کامل در بخش ۳٫۵.
+- **یک شاهراه HTTP:** همهٔ APIها و ارتباط UI/ایجنت فقط از listener لوپ‌بک (`127.0.0.1:8080`) و با Bearer token رد می‌شوند؛ JNI فقط کنترل باریک موتور/WebView و Keystore را انجام می‌دهد. جزئیات در «شاهراه واحد HTTP و مرز JNI» (بخش ۳٫۵).
+- پلاگین native/sidecar فقط در `apps/server`/دسکتاپ (خارج از مسیر اندروید) و با manifest امضاشده و تأیید کاربر؛ روی اندروید فقط پلاگین WASM نصب می‌شود و `aether` با `VpnService` یا سمت سرور است.
+- هر بستهٔ نصب‌شده از کاتالوگ v2 (core/ui/plugin) پیش از نصب `sha256` آن بررسی می‌شود؛ core/ui دو نسخهٔ A/B با health check و برگشت خودکار دارند.
 - هسته هیچ کد پلاگینی را خودش اجرا نمی‌کند؛ تنها درِ ورود، host functionها هستند.
 - مدل هرگز تأیید نمی‌دهد؛ تأیید به hash آرگومان‌ها گره خورده (همان اصل اپ فعلی).
 - کلیدها فقط در Keystore اندروید (پوسته Kotlin)؛ هیچ کلیدی در Rust یا فایل‌های dep نماند. این شامل consumer key/secret ووکامرس هم می‌شود.
@@ -197,7 +390,14 @@ rust-ai-shop/
 
 | ریسک | کاهش |
 |---|---|
-| wasmtime روی اندروید «کم‌آزمایش» است | فاز ۰/۳ روی CI واقعاً بیلد و اجرا شود؛ اگر شکست خورد، جایگزین: wasmer یا QuickJS-WASM |
+| wasmtime روی اندروید «کم‌آزمایش» است | فاز ۰/۳ روی CI واقعاً بیلد و اجرا شود؛ در نسل ۲ استفادهٔ مستقیم از wasmtime با precompile/AOT و تست CI؛ اگر شکست خورد، جایگزین: wasmer یا QuickJS-WASM |
+| WebView + Preact از Compose کندتر/پرمصرف‌تر است | UI سبک و بدون کتابخانه‌های سنگین؛ اندازه‌گیری زمان استارت/حافظه در CI و دستگاه؛ عملیات شبکه غالب است |
+| UI یا core خراب بعد از تغییر ایجنت/آپدیت | نسخهٔ قبلی (`previous`) + `uiReady`/health check + برگشت خودکار + `boot.html` برای تعمیر |
+| نبود شبکه/کاتالوگ در نصب اولیه | `boot.html` با خطای روشن و تلاش مجدد؛ امکان نصب محلی dev (`dir`/`base64`) برای توسعه |
+| رگرسیون مهاجرت Kotlin/Compose به WebView | انتقال صفحه‌ها یکی‌یکی با حفظ قرارداد HTTP؛ تست‌های Rust + e2e دستی؛ حذف Compose فقط بعد از پوشش کامل |
+| ویرایش‌های ایجنت باعث خرابی یا سوءاستفاده شود | scope محدود `fs`/`ui`/`storage`، تأیید برای apply/core/ui/حذف، لاگ کامل تغییرات، برگشت خودکار |
+| sidecar دانلودی روی اندروید کار نمی‌کند (W^X) | فقط WASM در کاتالوگ اندروید؛ SQLite به host function موتور native؛ aether با VpnService/سرور |
+| کاتالوگ v2 با اپ قدیمی Kotlin سازگار نباشد | `catalog.json` نسخهٔ ۱ تا حذف کامل پوستهٔ Kotlin کنار v2 می‌ماند |
 | بازنویسی zenproxy ممکن است از رفتار اصلی دور شود | تست قراردادی: همان شکل درخواست/پاسخ OpenAI-compatible؛ پذیرش فاز ۱۰ با `/health` |
 | حجم APK | زمان‌اجرای Node بسته‌بندی نمی‌شود (nodejs-mobile حذف شد)؛ پلاگین WASM چند مگابایت است |
 | JNI و دو زبان | مرز باریک: فقط `host-android` با چند تابع |
@@ -208,12 +408,19 @@ rust-ai-shop/
 ## ۷. معیار نهایی «موفق»
 
 1. `kernel` فقط رجیستری باشد (تست معماری CI) و هیچ کلمه‌ای از دامنه در آن نباشد.
-2. نصب/حذف/آپدیت یک پلاگین بدون بیلد APK.
+2. نصب/حذف/آپدیت هر بستهٔ زمان اجرا (`plugin`، `core`، `ui`) بدون بیلد APK.
 3. با خاموش‌کردن پلاگین `agent`، اپ باز شود و رجیستری/ذخیره‌سازی کار کند.
 4. **پلاگین ووکامرس بدون بیلد نصب شود، محصول و سفارش واقعی را بخواند، و تغییر با تأیید انجام دهد.**
 5. اجرای zenproxy داخل اپ.
 6. ایجنت بتواند فایل‌ها را ویرایش کند، تست اجرا کند، لاگ بخواند و خودش یک پلاگین بنویسد و (با تأیید) نصب کند.
 7. همان هسته روی Ubuntu VPS هم اجرا شود.
+8. APK فقط پوستهٔ WebView + موتور native + `boot.html` باشد؛ هیچ plugin/ui/core/کد دامنه داخلش نباشد.
+9. نصب تازه با `boot.html` از کاتالوگ v2، `core`/`ui`/پلاگین‌ها را با بررسی `sha256` نصب کند و اپ کامل بالا بیاید.
+10. ایجنت داخل اپ فایل‌های `filesDir/ui/**` را بخواند/ویرایش کند، با تأیید apply کند و با reload تغییر دیده شود؛ UI خراب خودکار برگردد.
+11. ایجنت بتواند core/UI/پلاگین را از کانال dev آپدیت کند و در خرابی به `previous` برگرداند — همه بدون بیلد APK.
+12. همهٔ ردیف‌های ماتریس بخش ۳٫۵ از ابزارهای ایجنت قابل انجام باشند؛ فقط موتور native/APK و مقادیر خام رازها استثنا هستند.
+13. storage روی اندروید از طریق host function موتور native (SQLite) باشد و هیچ sidecar در مسیر اندروید اجرا نشود.
+14. همهٔ ارتباط HTTP (UI، ایجنت، CLI، پلاگین‌ها) از یک شاهراه لوپ‌بک با احراز هویت عبور کند و Kotlin فقط از طریق JNI باریک (توکن/چرخهٔ عمر/Keystore) با موتور حرف بزند.
 
 ## ۸. تصمیم‌های فاز ۰
 
@@ -223,3 +430,14 @@ rust-ai-shop/
 4. هسته: فقط رجیستری؛ ایجنت و مدل و ابزار و **ووکامرس** پلاگین. (تأیید شد)
 5. runtime بوت‌استرپ اولیه: extism/wasmtime؛ در صورت شکست روی اندروید، wasmer یا QuickJS-WASM.
 6. برای zenproxy: **بازنویسی WASM در Rust** (تصمیم کاربر: nodejs-mobile حذف شد)؛ جایگزین‌ها: rquickjs یا sidecar با باینری node بسته‌بندی‌شده.
+
+## ۹. تصمیم‌های معماری نسل ۲ (بازنگری‌شده)
+
+1. **UI:** WebView + Preact + htm بدون بیلد؛ فایل‌های `ui/` روی دیسک و بستهٔ `ui.zip` از کاتالوگ. Compose تا پایان فاز ۱۴ حذف می‌شود. (جایگزین تصمیم ۳ فاز ۰)
+2. **APK:** فقط پوستهٔ باریک WebView + موتور native (`wasmtime` مستقیم + host functionها + Keystore) + `boot.html`؛ بدون plugin/ui/core.
+3. **همه‌چیز از کاتالوگ v2:** `core`، `ui` و پلاگین‌ها بسته‌های `kind`-دار با `sha256` و کانال‌های `stable`/`dev` هستند.
+4. **موتور WASM:** `wasmtime` مستقیم با precompile/AOT؛ extism به‌تدریج حذف می‌شود.
+5. **شاهراه واحد HTTP:** همهٔ درخواست‌های HTTP (UI، ایجنت، CLI، پلاگین‌ها، تونل دیباگ) از یک listener لوپ‌بک و `handle_http` در `core` عبور می‌کنند؛ Kotlin با JNI فقط موتور/WebView/Keystore/توکن را کنترل می‌کند و داده را از HTTP می‌گیرد. (پاسخ به تصمیم کاربر دربارهٔ `host::serve` و مرز JNI)
+6. **storage:** SQLite به‌عنوان host function پایهٔ موتور native؛ sidecar فقط سرور/دسکتاپ.
+7. **aether:** روی اندروید `VpnService` داخل پوسته یا سرویس سمت سرور؛ نه sidecar دانلودی.
+8. **اصل الزامی ویرایش‌پذیری ایجنت:** در پایان هر فاز، ایجنت باید همهٔ اجزای قابل‌تغییر آن فاز را بخواند/ویرایش/اعمال/برگرداند (بخش ۳٫۵)؛ عملیات حساس با تأیید کاربر و خرابی با برگشت خودکار.
