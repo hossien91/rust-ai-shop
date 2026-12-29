@@ -15,19 +15,20 @@ import java.util.UUID
 /**
  * JNI host for the Rust HTTP bridge (`crates/host-android`).
  *
- * [start] seeds each shipped `plugin.wasm` + `plugin.toml` bundle from
- * `assets/plugins/` into app-private storage once, then boots
- * `host::serve::Server` in-process on `127.0.0.1`. [ai.rustaishop.core.ApiClient]
- * therefore reaches `/health`, `/tools`, `/call`, `/v1/chat/completions` and the
- * plugins' own routes with no external backend binary on the device. Every
- * extracted bundle is loaded, so the store plugin and the model provider share
- * one socket.
+ * [start] boots `host::serve::PluginRouter` in-process on `127.0.0.1` and
+ * points it at the app's private plugin directory (`<filesDir>/plugins`).
+ * [ai.rustaishop.core.ApiClient] therefore reaches `/health`, `/tools`,
+ * `/call`, `/v1/chat/completions`, `/plugins/...` and the plugins' own routes
+ * with no external backend binary on the device. The host comes up with zero
+ * plugins, so a fresh install starts with an empty registry and every plugin
+ * is installed at runtime.
  *
- * Seeding is recorded per bundle id in `<filesDir>/plugins/.shipped`: a bundle
- * that is already on disk is never overwritten again, so a plugin installed or
- * updated through `POST /plugins/install` (or removed through
- * `DELETE /plugins/{id}`) keeps that state across app restarts. A bundle newly
- * added to the APK's assets is still extracted on the next launch.
+ * No plugin bundle is shipped in the APK: `assets/plugins/` is not read and
+ * nothing is extracted on start. The APK carries only the Kotlin shell and the
+ * Rust host/runtime; plugin bundles come from the catalog (or an https URL the
+ * user enters) through `POST /plugins/install`, and whatever `<filesDir>/plugins`
+ * contains after an install, update or `DELETE /plugins/{id}` is exactly what
+ * the next launch loads.
  *
  * On failure the native side returns a diagnostic string (which step failed);
  * it is logged under the `NativeBackend` tag and returned to the caller as
@@ -59,9 +60,9 @@ object NativeBackend {
     }
 
     // Returns null once the accept loop is spawned, or a diagnostic string
-    // describing which step (argument read / plugin load) failed. Every bundle
-    // under pluginsDir is loaded, so `store-woo` and the model provider are
-    // both reachable on the one socket.
+    // describing which step (argument read / boot) failed. Every bundle under
+    // pluginsDir is loaded; with none there the router still boots so the
+    // shell can install the first plugin through the bridge.
     private external fun startServer(
         pluginsDir: String,
         dataDir: String,
@@ -70,9 +71,9 @@ object NativeBackend {
     ): String?
 
     /**
-     * Extract the plugin bundles, start the bridge and wait until `/live`
-     * answers (the accept loop binds on a background thread, so the first
-     * client call would otherwise race it and see a ConnectException).
+     * Start the bridge and wait until `/live` answers (the accept loop binds
+     * on a background thread, so the first client call would otherwise race
+     * it and see a ConnectException).
      * Idempotent: once [StartResult.Ok] is returned the token is reused.
      *
      * This is a suspend fun running its network poll on [Dispatchers.IO]:
@@ -90,38 +91,13 @@ object NativeBackend {
             }
 
             withContext(Dispatchers.IO) {
+                // The APK carries no plugin bundles. Plugins live only in this
+                // app-private directory and are installed, enabled/disabled
+                // and removed at runtime through the bridge's `/plugins/...`
+                // routes (Settings → Plugins, fed by the catalog). The
+                // directory only has to exist so a fresh install can list and
+                // install into it.
                 val root = File(context.filesDir, "plugins").apply { mkdirs() }
-                val shipped = context.assets.list("plugins").orEmpty()
-                // Seed each shipped bundle exactly once. The marker records the
-                // ids already extracted, so a runtime install/update/uninstall
-                // is never undone by the next launch while a bundle added to
-                // the APK in an app update is still picked up.
-                val marker = File(root, ".shipped")
-                val seeded: MutableSet<String> = mutableSetOf()
-                if (marker.isFile) {
-                    runCatching {
-                        marker.readLines().filter { it.isNotBlank() }.forEach { seeded.add(it) }
-                    }.onFailure { e -> Log.w(TAG, "could not read plugin seed marker: ${e.message}") }
-                }
-                val toSeed = shipped.filter { it !in seeded }
-                if (toSeed.isNotEmpty()) {
-                    for (id in toSeed) {
-                        val dir = File(root, id).apply { mkdirs() }
-                        for (name in arrayOf("plugin.toml", "plugin.wasm")) {
-                            // A missing asset is reported by the bridge load step below.
-                            runCatching {
-                                context.assets.open("plugins/$id/$name").use { input ->
-                                    File(dir, name).outputStream().use { output -> input.copyTo(output) }
-                                }
-                            }.onFailure { e -> Log.w(TAG, "could not extract $id/$name: ${e.message}") }
-                        }
-                        if (File(dir, "plugin.toml").isFile && File(dir, "plugin.wasm").isFile) {
-                            seeded.add(id)
-                        }
-                    }
-                    runCatching { marker.writeText(seeded.sorted().joinToString("\n")) }
-                        .onFailure { e -> Log.w(TAG, "could not write plugin seed marker: ${e.message}") }
-                }
 
                 val data = File(context.filesDir, "bridge-data").apply { mkdirs() }
                 // JNI reads secrets through the Context-free KeystoreBridge

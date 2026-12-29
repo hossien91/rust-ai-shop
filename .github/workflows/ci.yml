@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -195,6 +196,10 @@ jobs:
   wasm-plugins:
     name: build WASM plugins
     runs-on: ubuntu-latest
+    # Publishing the rolling `plugins` release updates assets on the same tag;
+    # the default token needs explicit write access to do that.
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v4
       - uses: actions-rust-lang/setup-rust-toolchain@v1
@@ -248,6 +253,40 @@ jobs:
           echo "--- bundle ---"
           du -sh plugin-pack
           find plugin-pack -type f | sort
+      - name: Build plugin bundles and the runtime catalog
+        # The APK ships no plugin bundles: these <id>.zip assets (manifest +
+        # module at the archive root) and catalog.json are what the Android
+        # shell installs from at runtime. Every catalog entry pins the archive
+        # SHA-256, so the host verifies the download before unpacking it.
+        run: |
+          set -euo pipefail
+          python3 scripts/plugin-catalog.py package \
+            --input plugin-pack \
+            --out plugin-dist \
+            --base-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/plugins"
+          find plugin-dist -type f | sort
+          python3 -m json.tool plugin-dist/catalog.json > /dev/null
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-bundles
+          path: plugin-dist/
+      - name: Publish plugin bundles to the rolling release
+        # main only: a fixed tag/asset URL keeps the app's default catalog URL
+        # stable while every push refreshes the bundles. PRs only get the
+        # artifact above, so a pull request never changes what devices install.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view plugins --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create plugins --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "Plugin bundles (rolling)" \
+              --notes "Runtime-installable WASM plugin bundles for rust-ai-shop. Rebuilt from main on every push; \`catalog.json\` is the list the Android app reads in Settings → Plugins. The APK itself ships no plugins."
+          fi
+          gh release upload plugins plugin-dist/* --repo "$GITHUB_REPOSITORY" --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-plugins
@@ -302,24 +341,15 @@ jobs:
       - uses: ./.github/actions/setup-android
         with:
           packages: "platform-tools platforms;android-35 build-tools;35.0.0 ndk;27.0.12077973"
-      - name: Add the wasm target for the plugin bundle
-        run: rustup target add wasm32-wasip1
       - name: Build the Rust backend (libhost_android.so)
         # host-android links host::serve, so this compiles the HTTP bridge,
         # the WASM runtime and the plugin host into one JNI library.
         run: cargo build -p host-android --release --target aarch64-linux-android
-      - name: Build the plugin bundles for the device
-        # store-woo serves the shop tools; zenproxy serves model.chat and
-        # proxy.models; tool-logs serves logs.read (the لاگ‌ها row); agent
-        # serves agent.run, which the chat screen already calls for its step
-        # chips; tool-system serves system.info. The bridge loads every bundle
-        # it finds, so any tool whose bundle is missing answers 502.
-        run: |
-          set -euo pipefail
-          for p in store-woo zenproxy tool-logs agent tool-system; do
-            (cd "plugins/$p" && cargo build -p "$p" --release --target wasm32-wasip1)
-          done
-      - name: Stage jniLibs and the plugin bundles
+      - name: Stage jniLibs
+        # The APK carries the Kotlin shell plus the Rust host and no plugin
+        # bundles: plugins are installed at runtime from the catalog (see the
+        # wasm-plugins job). Staging assets/plugins here would bake them back
+        # into the APK and defeat uninstall without an app rebuild.
         run: |
           set -euo pipefail
           jni=apps/android-kotlin/app/src/main/jniLibs/arm64-v8a
@@ -333,15 +363,7 @@ jobs:
             cp_shared=$(find "$ndk/toolchains/llvm/prebuilt" -name 'libc++_shared.so' -path '*aarch64*' -print -quit)
           fi
           cp "$cp_shared" "$jni/"
-          for p in store-woo zenproxy tool-logs agent tool-system; do
-            bundle="apps/android-kotlin/app/src/main/assets/plugins/$p"
-            mkdir -p "$bundle"
-            cp "plugins/$p/plugin.toml" "$bundle/plugin.toml"
-            crate=$(echo "$p" | tr '-' '_')
-            cp "plugins/$p/target/wasm32-wasip1/release/$crate.wasm" "$bundle/plugin.wasm"
-            echo "staged $p -> $bundle/plugin.wasm"
-          done
-          find apps/android-kotlin/app/src/main/jniLibs apps/android-kotlin/app/src/main/assets -type f | sort
+          find apps/android-kotlin/app/src/main/jniLibs -type f | sort
       - name: Build the APK
         working-directory: apps/android-kotlin
         run: ./gradlew :app:assembleDebug --stacktrace

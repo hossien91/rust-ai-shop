@@ -372,3 +372,31 @@ data class PluginInfoDto(
 data class PluginsState(
     val plugins: List<PluginInfoDto> = emptyList(),
 )
+
+/**
+ * One plugin offered by the runtime catalog (`catalog.json`, published with
+ * the rolling `plugins` release).
+ *
+ * [url] is the https location of the `<id>.zip` bundle and [sha256] pins the
+ * archive bytes: the shell passes both to `POST /plugins/install`, and the
+ * host refuses a download whose digest differs before unpacking it. [roles]
+ * and [requires] come from the plugin's `provides` / `requires` tables.
+ */
+@Serializable
+data class PluginCatalogEntryDto(
+    val id: String = "",
+    val name: String = "",
+    val version: String = "",
+    val roles: List<String> = emptyList(),
+    val requires: List<String> = emptyList(),
+    val size: Long = 0,
+    val sha256: String = "",
+    val url: String = "",
+)
+
+/** `catalog.json`: the plugins a fresh install can add at runtime. */
+@Serializable
+data class PluginCatalogState(
+    val schema: Int = 1,
+    val plugins: List<PluginCatalogEntryDto> = emptyList(),
+)

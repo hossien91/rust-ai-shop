@@ -57,6 +57,11 @@ import java.util.concurrent.TimeUnit
  * - GET|POST|PUT|DELETE /products, /products/{id}, /orders, /orders/{id},
  *   /inventory/{id}, /categories  (store-woo plugin routes; writes gated)
  *
+ * No plugin bundle is baked into the APK. The shell fetches the catalog
+ * ([DEFAULT_PLUGIN_CATALOG_URL], or a URL the user enters) itself and installs
+ * an entry through `POST /plugins/install`, passing the entry's `sha256` so
+ * the host verifies the archive before unpacking it.
+ *
  * The bearer token and the shop credentials live in the Android Keystore
  * (see `KeystoreBridge`); they are never written to UI state or logs.
  * This client only holds the token in memory for the request header.
@@ -399,16 +404,73 @@ class ApiClient(
     }
 
     /**
+     * Fetch the runtime plugin catalog from [url] — the shell's own discovery
+     * request, so the bearer token and the bridge are not involved. The
+     * default is [DEFAULT_PLUGIN_CATALOG_URL]; the Plugins screen lets the
+     * user point it at another https URL.
+     *
+     * `catalog.json` is `{"schema":1,"plugins":[...]}`; a bare array is
+     * accepted too so a hand-written catalog does not turn into "invalid
+     * response" just for omitting the wrapper object.
+     */
+    suspend fun pluginCatalog(
+        url: String = DEFAULT_PLUGIN_CATALOG_URL,
+    ): CallResult<PluginCatalogState> = withContext(Dispatchers.IO) {
+        val target = url.trim()
+        validateBaseUrl(target)?.let { message ->
+            return@withContext CallResult.Error(ApiError.Network(message))
+        }
+        val request = Request.Builder().url(target).get().build()
+        try {
+            client.newCall(request).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = runCatching { json.parseToJsonElement(text) }
+                    .getOrNull()
+                    ?.let { element ->
+                        when (element) {
+                            is JsonArray, is JsonObject -> element
+                            else -> null
+                        }
+                    }
+                if (resp.code !in 200..299) {
+                    val serverError = (root as? JsonObject)?.errorText()
+                    return@use CallResult.Error(httpError(resp.code, serverError))
+                }
+                val element: JsonElement = when (root) {
+                    is JsonArray -> JsonObject(mapOf("plugins" to root))
+                    is JsonObject -> (root["result"] as? JsonObject) ?: root
+                    else -> return@use CallResult.Error(
+                        ApiError.InvalidResponse("پاسخ نامعتبر از کاتالوگ."),
+                    )
+                }
+                val catalog = try {
+                    json.decodeFromJsonElement(PluginCatalogState.serializer(), element)
+                } catch (e: Exception) {
+                    return@use CallResult.Error(
+                        ApiError.InvalidResponse("پاسخ نامعتبر از کاتالوگ."),
+                    )
+                }
+                CallResult.Ok(catalog)
+            }
+        } catch (e: IOException) {
+            CallResult.Error(ApiError.Network(e.toUserMessage()))
+        }
+    }
+
+    /**
      * `POST /plugins/install` — install or update a bundle from an https
-     * URL. Returns the refreshed plugin list.
+     * URL. Returns the refreshed plugin list. When [sha256] is given the host
+     * refuses the download unless the archive bytes hash to it.
      */
     suspend fun installPluginFromUrl(
         url: String,
         overwrite: Boolean = false,
+        sha256: String? = null,
     ): CallResult<PluginsState> {
         val body = buildJsonObject {
             put("url", url)
             put("overwrite", overwrite)
+            sha256?.takeIf { it.isNotBlank() }?.let { put("sha256", it) }
         }
         return pluginMutation("/plugins/install", "POST", body.toString())
     }
@@ -946,6 +1008,16 @@ class ApiClient(
 
     companion object {
         const val DEFAULT_BASE_URL = "http://127.0.0.1:8080"
+
+        /**
+         * Catalog of runtime-installable plugin bundles: `catalog.json` on
+         * the rolling `plugins` GitHub release, rebuilt from main by CI. The
+         * APK ships no plugin bundles; this list is where a fresh install
+         * gets store-woo, zenproxy, agent and the tool plugins.
+         */
+        const val DEFAULT_PLUGIN_CATALOG_URL =
+            "https://github.com/hossien91/rust-ai-shop/releases/download/plugins/catalog.json"
+
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
 
         /**

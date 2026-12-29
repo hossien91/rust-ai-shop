@@ -33,6 +33,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import ai.rustaishop.core.ApiClient
 import ai.rustaishop.core.CallResult
+import ai.rustaishop.core.PluginCatalogEntryDto
 import ai.rustaishop.core.PluginInfoDto
 import ai.rustaishop.core.PluginsState
 import ai.rustaishop.ui.theme.ShopLine
@@ -43,12 +44,18 @@ import kotlinx.coroutines.launch
 /**
  * Frame C of `design/screens/04-settings-quick.html`: the plugins sub-page.
  *
- * Every installed bundle is listed with its real state — `loaded`,
- * `disabled` or `failed` with the load error — plus enable/disable and
- * uninstall actions. Installing from an https URL and reloading the plugins
- * directory work without rebuilding the APK: the bridge exposes
+ * The APK ships no plugin bundles. Every plugin — store, model, agent, tools
+ * — is a runtime-installable bundle fetched from the catalog (published as a
+ * `catalog.json` asset with the rolling `plugins` release) or from an https
+ * URL the user enters. Each catalog entry carries the bundle URL and its
+ * SHA-256, which the bridge verifies before unpacking.
+ *
+ * Installed plugins are listed with their real state — `loaded`, `disabled`
+ * or `failed` with the load error — plus enable/disable, uninstall and reload
+ * actions. All of it goes through the bridge's `GET /plugins`,
  * `POST /plugins/install`, `POST /plugins/reload`,
- * `POST /plugins/{id}/enable|disable` and `DELETE /plugins/{id}`.
+ * `POST /plugins/{id}/enable|disable` and `DELETE /plugins/{id}`, so nothing
+ * here needs an app rebuild.
  */
 @Composable
 fun PluginsScreen(
@@ -64,6 +71,13 @@ fun PluginsScreen(
     var reloading by remember { mutableStateOf(false) }
     var installUrl by remember { mutableStateOf("") }
     var notice by remember { mutableStateOf<String?>(null) }
+
+    var catalogUrl by remember { mutableStateOf(ApiClient.DEFAULT_PLUGIN_CATALOG_URL) }
+    var catalog by remember { mutableStateOf<List<PluginCatalogEntryDto>>(emptyList()) }
+    var catalogLoading by remember { mutableStateOf(true) }
+    var catalogError by remember { mutableStateOf<String?>(null) }
+    var catalogBusyId by remember { mutableStateOf<String?>(null) }
+
     val scope = rememberCoroutineScope()
 
     suspend fun applyResult(result: CallResult<PluginsState>) {
@@ -77,18 +91,28 @@ fun PluginsScreen(
         }
     }
 
+    suspend fun loadCatalog() {
+        catalogLoading = true
+        catalogError = null
+        when (val result = client.pluginCatalog(catalogUrl)) {
+            is CallResult.Ok -> catalog = result.value.plugins
+            is CallResult.Error -> {
+                catalog = emptyList()
+                catalogError = result.messageFa
+            }
+            is CallResult.ApprovalRequired -> Unit
+        }
+        catalogLoading = false
+    }
+
     LaunchedEffect(Unit) {
         when (val result = client.plugins()) {
-            is CallResult.Error -> {
-                errorFa = result.messageFa
-                loading = false
-            }
-            is CallResult.ApprovalRequired -> loading = false
-            is CallResult.Ok -> {
-                plugins = result.value.plugins
-                loading = false
-            }
+            is CallResult.Error -> errorFa = result.messageFa
+            is CallResult.ApprovalRequired -> Unit
+            is CallResult.Ok -> plugins = result.value.plugins
         }
+        loading = false
+        loadCatalog()
     }
 
     Column(
@@ -125,7 +149,7 @@ fun PluginsScreen(
             )
 
             plugins.isEmpty() -> Text(
-                "افزونه‌ای نصب نشده است.",
+                "هنوز پلاگینی نصب نشده است. پلاگین‌ها همراه APK نیستند؛ از کاتالوگ پایین نصبشان کنید.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = ShopMuted,
                 modifier = Modifier.padding(top = 8.dp),
@@ -168,14 +192,104 @@ fun PluginsScreen(
             )
         }
 
-        // Install by https URL: the bridge downloads the archive, verifies it
-        // and hot-loads the bundle without an app rebuild.
+        // Runtime catalog: the shell reads catalog.json itself and installs an
+        // entry through the bridge with the entry's sha256, so the host can
+        // verify the archive before unpacking it.
+        SectionRow(
+            title = "کاتالوگ پلاگین‌ها",
+            modifier = Modifier.padding(top = 16.dp),
+        ) {
+            if (!catalogLoading) {
+                Text(
+                    "${catalog.size} پلاگین",
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = ShopPrimaryDark,
+                )
+            }
+        }
+        OutlinedTextField(
+            value = catalogUrl,
+            onValueChange = { catalogUrl = it },
+            label = { Text("نشانی کاتالوگ (catalog.json)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+        )
+        OutlinedButton(
+            onClick = { scope.launch { loadCatalog() } },
+            enabled = !catalogLoading,
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            shape = RoundedCornerShape(12.dp),
+            border = BorderStroke(1.dp, ShopLine),
+            colors = ButtonDefaults.outlinedButtonColors(contentColor = ShopPrimaryDark),
+        ) {
+            Text(
+                if (catalogLoading) "در حال خواندن کاتالوگ…" else "خواندن دوبارهٔ کاتالوگ",
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+            )
+        }
+        when {
+            catalogLoading -> Column(
+                Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) { CircularProgressIndicator() }
+
+            catalogError != null -> Text(
+                catalogError.orEmpty(),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.error,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+
+            catalog.isEmpty() -> Text(
+                "کاتالوگ پلاگینی ندارد.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = ShopMuted,
+                modifier = Modifier.padding(top = 8.dp),
+            )
+
+            else -> Column(
+                Modifier.padding(top = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                catalog.forEach { entry ->
+                    val installed = plugins.firstOrNull { it.id == entry.id }
+                    CatalogRow(
+                        entry = entry,
+                        installed = installed,
+                        busy = catalogBusyId == entry.id,
+                        onInstall = {
+                            catalogBusyId = entry.id
+                            scope.launch {
+                                applyResult(
+                                    client.installPluginFromUrl(
+                                        url = entry.url,
+                                        overwrite = installed != null,
+                                        sha256 = entry.sha256.ifBlank { null },
+                                    ),
+                                )
+                                catalogBusyId = null
+                            }
+                        },
+                    )
+                }
+            }
+        }
+
+        // Manual install by https URL: the bridge downloads the archive,
+        // verifies it and hot-loads the bundle without an app rebuild. This is
+        // the escape hatch for a bundle not listed in any catalog.
+        SectionRow(
+            title = "نصب مستقیم",
+            modifier = Modifier.padding(top = 16.dp),
+        )
         OutlinedTextField(
             value = installUrl,
             onValueChange = { installUrl = it },
             label = { Text("نشانی https بستهٔ پلاگین (zip یا tar.gz)") },
             singleLine = true,
-            modifier = Modifier.fillMaxWidth().padding(top = 14.dp),
+            modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
         )
         PrimaryButton(
             text = if (installing) "در حال نصب…" else "＋ نصب از URL",
@@ -214,13 +328,13 @@ fun PluginsScreen(
         }
 
         Note(
-            text = "نصب، فعال/غیرفعال‌سازی و حذف پلاگین‌ها در زمان اجرا انجام می‌شود و نیازی به بیلد دوبارهٔ APK ندارد. بستهٔ خراب فقط همان پلاگین را از کار می‌اندازد و در فهرست با خطا نمایش داده می‌شود.",
+            text = "پلاگین‌ها همراه APK نیستند؛ فقط پوستهٔ Kotlin و هسته/میزبان Rust داخل بسته است. نصب، آپدیت، فعال/غیرفعال‌سازی و حذف هر پلاگین در زمان اجرا و بدون بیلد دوبارهٔ APK انجام می‌شود. بستهٔ خراب فقط همان پلاگین را از کار می‌اندازد و در فهرست با خطا نمایش داده می‌شود.",
             modifier = Modifier.padding(top = 14.dp),
         )
     }
 }
 
-/** One row of the plugin list (design C). */
+/** One row of the installed plugin list (design C). */
 @Composable
 private fun PluginRow(
     plugin: PluginInfoDto,
@@ -292,6 +406,77 @@ private fun PluginRow(
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
                 ) {
                     Text("حذف", fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
+    }
+}
+
+/** One catalog entry: install, update or reinstall through the bridge. */
+@Composable
+private fun CatalogRow(
+    entry: PluginCatalogEntryDto,
+    installed: PluginInfoDto?,
+    busy: Boolean,
+    onInstall: () -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(12.dp))
+            .border(1.dp, ShopLine, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(emojiFor(entry.id), fontSize = 18.sp, modifier = Modifier.padding(end = 10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "${entry.name.ifBlank { entry.id }} · v${entry.version}",
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                )
+                Text(
+                    buildString {
+                        append(entry.id)
+                        if (entry.roles.isNotEmpty()) {
+                            append(" · نقش‌ها: ")
+                            append(entry.roles.joinToString(", "))
+                        }
+                        if (entry.requires.isNotEmpty()) {
+                            append(" · نیاز: ")
+                            append(entry.requires.joinToString(", "))
+                        }
+                    },
+                    fontSize = 10.sp,
+                    color = ShopMuted,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            if (installed != null) {
+                PillBadge(text = "نصب‌شده", tone = PillTone.On)
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (busy) {
+                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+            } else {
+                val label = when {
+                    installed == null -> "نصب"
+                    installed.version != entry.version -> "به‌روزرسانی"
+                    else -> "بازنصب"
+                }
+                OutlinedButton(
+                    onClick = onInstall,
+                    enabled = entry.url.startsWith("https://"),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ShopLine),
+                    colors = ButtonDefaults.outlinedButtonColors(contentColor = ShopPrimaryDark),
+                ) {
+                    Text(label, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
                 }
             }
         }

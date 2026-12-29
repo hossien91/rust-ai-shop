@@ -196,4 +196,71 @@ class ApiClientTest {
         val msg = (r as CallResult.Error).error.messageFa
         assertFalse(msg.contains("test-token"))
     }
+
+    @Test
+    fun `plugin catalog parses entries and install sends sha256 with auth`() = runTest {
+        server.enqueue(
+            jsonResponse(
+                200,
+                """{"schema":1,"plugins":[{"id":"store-woo","name":"WooCommerce store","version":"0.1.0","roles":["store"],"requires":["storage"],"size":318,"sha256":"abc123","url":"https://example.com/store-woo.zip"},{"id":"agent","name":"Agent loop","version":"0.2.0","roles":[],"requires":[],"size":276,"sha256":"def456","url":"https://example.com/agent.zip"}]}""",
+            ),
+        )
+        val catalog = client.pluginCatalog(server.url("/catalog.json").toString())
+        assertTrue(catalog is CallResult.Ok)
+        val entries = (catalog as CallResult.Ok).value.plugins
+        assertEquals(2, entries.size)
+        assertEquals("store-woo", entries[0].id)
+        assertEquals("abc123", entries[0].sha256)
+        assertEquals(listOf("store"), entries[0].roles)
+
+        server.enqueue(
+            jsonResponse(
+                200,
+                """{"result":{"plugins":[{"id":"store-woo","version":"0.1.0","enabled":true,"loaded":true,"status":"loaded","roles":["store"],"tools":["store.products.list"]}]}}""",
+            ),
+        )
+        val installed = client.installPluginFromUrl(
+            entries[0].url,
+            overwrite = true,
+            sha256 = entries[0].sha256,
+        )
+        assertTrue(installed is CallResult.Ok)
+        assertEquals("store-woo", (installed as CallResult.Ok).value.plugins.single().id)
+
+        // The catalog fetch is unauthenticated; the install goes through the
+        // bridge with the bearer token and the pinned digest.
+        val catalogReq = server.takeRequest()
+        assertEquals("GET", catalogReq.method)
+        assertEquals("/catalog.json", catalogReq.path)
+        assertEquals(null, catalogReq.getHeader("Authorization"))
+        val installReq = server.takeRequest()
+        assertEquals("POST", installReq.method)
+        assertEquals("/plugins/install", installReq.path)
+        assertEquals("Bearer test-token", installReq.getHeader("Authorization"))
+        val body = installReq.body.readUtf8()
+        assertTrue(body.contains("\"url\":\"https://example.com/store-woo.zip\""))
+        assertTrue(body.contains("\"overwrite\":true"))
+        assertTrue(body.contains("\"sha256\":\"abc123\""))
+    }
+
+    @Test
+    fun `plugin catalog accepts a bare array`() = runTest {
+        server.enqueue(
+            jsonResponse(
+                200,
+                """[{"id":"agent","name":"Agent loop","version":"0.2.0","url":"https://example.com/agent.zip","sha256":"def456"}]""",
+            ),
+        )
+        val catalog = client.pluginCatalog(server.url("/catalog.json").toString())
+        assertTrue(catalog is CallResult.Ok)
+        assertEquals("agent", (catalog as CallResult.Ok).value.plugins.single().id)
+    }
+
+    @Test
+    fun `plugin catalog rejects remote plain http without a request`() = runTest {
+        val result = client.pluginCatalog("http://example.com/catalog.json")
+        assertTrue(result is CallResult.Error)
+        assertTrue((result as CallResult.Error).error is ApiError.Network)
+        assertEquals(0, server.requestCount)
+    }
 }
