@@ -115,7 +115,7 @@ impl Registry {
 | ذخیره‌سازی | SQLite به‌عنوان host function پایه در موتور native (rusqlite)؛ جایگزین WASM اختیاری؛ sidecar فقط برای سرور/دسکتاپ | روی اندروید W^X اجرای باینری دانلودی را منع می‌کند؛ storage زیرساخت پایه است (فاز ۱۸) |
 | تنظیمات/کلیدها | Keystore اندروید از طریق پوسته Kotlin؛ در Rust فقط trait | کلید هرگز در Rust یا فایل‌های معمولی نماند |
 | اجرای zenproxy | **پلاگین WASM: بازنویسی پل OpenAI-compatible در Rust** (تصمیم کاربر: nodejs-mobile حذف شد) | بدون زمان‌اجرای Node روی اندروید؛ سندباکس واقعی؛ جایگزین‌ها: rquickjs (JS درون‌فرآیند) یا sidecar با باینری node بسته‌بندی‌شده (محدودیت exec اندروید باید راستی‌آزمایی شود) |
-| aether | روی اندروید `VpnService` داخل پوسته یا سرویس سمت سرور؛ sidecar دانلودی arm64 روی اندروید ممکن نیست (بازنگری فاز ۱۱ در فاز ۱۸) | محدودیت W^X؛ یک sidecar قابل‌دانلود روی اندروید اجرا نمی‌شود |
+| aether | **Aether واقعی (userspace WARP: MASQUE/WireGuard، بدون TUN/root):** روی اندروید باینری native arm64 داخل APK (`lib/arm64-v8a/aether`) با supervisor در موتور native؛ config از `filesDir/aether/aether.conf`؛ همهٔ ترافیک خارجی هارنس از پروکسی SOCKS5/HTTP آن عبور می‌کند. روی سرور/دسکتاپ sidecar قابل نصب. (جایگزین فرض قبلی VpnService؛ فازهای ۱۱ و ۱۸) | پلاگین `dsh-aether` روی همین Aether کاربر‑فضایی کار می‌کند؛ W^X اجرای باینری از nativeLibraryDir خود APK را مجاز می‌داند؛ config بدون APK قابل تغییر است |
 | UI | WebView + Preact + htm؛ فایل‌های استاتیک بدون بیلد در `<filesDir>/ui` به‌صورت بستهٔ `ui.zip` از کاتالوگ | تغییر ظاهر بدون بیلد APK و قابل ویرایش توسط ایجنت؛ reload با WebView (فاز ۱۴–۱۵) |
 | بسته‌های زمان اجرا | `core` (kernel + روتر + مدیر پلاگین)، `ui` و `plugin`ها همه zipهای هش‌دار/امضاشده در کاتالوگ v2 با کانال `stable` و `dev` | هر چیزی بالای موتور native بدون APK قابل تعویض است (فاز ۱۶–۱۷) |
 | اصل ویرایش‌پذیری ایجنت | در پایان هر فاز، ایجنت باید همهٔ اجزای قابل‌تغییر همان فاز را بخواند، ویرایش کند، اعمال کند و در صورت خرابی برگرداند (نوشتن حساس با تأیید کاربر، خرابی با برگشت خودکار) | خواست کاربر: ایجنت مثل محیط DSH باید همه‌جا را ویرایش و عیب‌یابی کند (بخش ۳٫۵) |
@@ -135,7 +135,7 @@ rust-ai-shop/
     plugin-catalog.py   # بسته‌بندی zipها + کاتالوگ v1 (سازگاری) و catalog v2 با kindهای core/ui/plugin
   plugins/
     runtime-wasm/       # سندباکس WASM (wasmtime؛ extism تا فاز ۱۶) - پیاده‌سازی PluginRuntime
-    runtime-native/     # مدیریت sidecarهای native (aether و غیره)
+    runtime-native/     # مدیریت sidecarهای native فقط سرور/دسکتاپ (aether و غیره)
     # (این دو runtime فعلاً در crates/host/src/runtime.rs و
     #  crates/host/src/sidecar.rs پیاده شده‌اند؛ plugins/runtime-* برای
     #  جداکردن به‌صورت پلاگین، بعداً ساخته می‌شود)
@@ -157,7 +157,7 @@ rust-ai-shop/
         tools.rs        # ابزارهای ایجنت: store.products.list/get/create/update، store.orders.list/get/update_status، ...
         models.rs       # Product، Order، Customer، Coupon (serde)
     zenproxy/           # پلاگین native: zenproxy روی Node
-    aether/             # پلاگین native: aether
+    aether/             # (فاز ۱۱) کنترلر/config/UI aether؛ باینری native Aether در APK یا sidecar سرور/دسکتاپ
     gateway-telegram/   # درگاه پیام‌رسان (نمونه)
     ui/                 # (فاز ۱۵) ابزارهای ویرایش UI برای ایجنت: ui.list/read/write/apply/rollback
   apps/
@@ -173,9 +173,10 @@ rust-ai-shop/
 
 1. **لایهٔ ثابت (APK، فقط با بیلد APK عوض می‌شود):**
    - پوستهٔ باریک Kotlin/Java: یک `MainActivity` + `WebView` + `AndroidBridge` با توابع باریک (`token()`، `uiReady(version)`، `reload()`، `start/stop` موتور، `secrets`/Keystore و `boot.*`) + صفحهٔ `boot.html` برای بازیابی/نصب اولیه. هیچ API دامنه‌ای از JNI عبور نمی‌کند.
+   - **باینری ثابت Aether (فاز ۱۱):** `aether` arm64 (userspace WARP، بدون TUN) در `lib/arm64-v8a/` داخل APK، supervised توسط موتور native؛ config در `filesDir/aether/aether.conf`. این تنها باینری غیرموتور داخل APK است و با APK به‌روز می‌شود.
    - موتور native Rust (`libhost_android.so`، همان نام فعلی): `wasmtime` مستقیم (بدون extism) + host functionهای پایه:
      `http` (کلاینت با allowlist)، `storage`/`kv` (SQLite)، `fs` (محدود به scope)، `secrets` (Keystore)، `log`، `clock`، `ui.reload`؛ `process` فقط هدف سرور/دسکتاپ.
-   - هیچ منطق دامنه، هیچ پلاگین، هیچ UI و هیچ core در APK نیست.
+   - هیچ منطق دامنه، هیچ پلاگین، هیچ UI و هیچ core در APK نیست؛ تنها استثنا باینری ثابت Aether (فاز ۱۱) است.
    - پوستهٔ HTTP روی `127.0.0.1:8080` در موتور native می‌ماند؛ گوش‌دادن/خواندن درخواست و پاسخ استریمی در native است و هر درخواست به تابع صادرشدهٔ `core` (`handle_http`) پاس داده می‌شود.
 
 2. **لایهٔ بسته‌های زمان اجرا (از کاتالوگ v2):**
@@ -223,6 +224,20 @@ filesDir/
 - **JNI فقط برای کنترل باریک موتور و چیزهایی که WebView/JS به آن دسترسی ندارد:** `start/stop` موتور native، `token()`، `uiReady(version)`، `reload()`، `secrets`/Keystore، و `boot.*` (وضعیت/نصب بسته وقتی core هنوز بالا نیامده). وقتی core بالاست، حتی نصب بسته هم از HTTP انجام می‌شود.
 - **توکن** در هر اجرا به‌صورت تصادفی توسط native ساخته و از طریق JNI به پوسته و از آن به JS تزریق می‌شود؛ listener فقط روی loopback bind می‌شود.
 - در حالت نبود/خرابی core، `boot.html` از یک مسیر حداقلی native (JNI `boot.*` یا endpoint موقت `/boot/*` روی همان listener) برای دریافت کاتالوگ و نصب `core`/`ui` استفاده می‌کند و بعد از سلامت core به شاهراه عادی برمی‌گردد.
+
+### aether: تونل کاربر‑فضایی WARP و شبکهٔ واحد هارنس
+
+**مبنا (پلاگین `dsh-aether`):** Aether یک کلاینت Cloudflare WARP کاربر‑فضایی (Rust؛ MASQUE روی HTTP/2 یا HTTP/3 و WireGuard) است که **بدون root و TUN** کار می‌کند و پروکسی SOCKS5 (`127.0.0.1:1819`) و HTTP CONNECT (`127.0.0.1:1820`) محلی می‌دهد. پلاگین DSH پروسه را supervise می‌کند، `fetch` هارنس را از پروکسی عبور می‌دهد، متغیرهای پروکسی شل را تنظیم می‌کند و API کنترل `/aether/api` + کارت تنظیمات دارد.
+
+**در اپ ما:**
+
+- **باینری:** نسخهٔ arm64 Aether در APK داخل `lib/arm64-v8a/aether` بسته‌بندی می‌شود؛ چون از `nativeLibraryDir` خود APK اجرا می‌شود، W^X مشکلی ندارد. به‌روزرسانی این باینری = APK جدید (فاز ۱۱/۱۸). این تنها باینری دامنه‌ای ثابت در APK است.
+- **Supervisor در موتور native:** موتور native (نه Kotlin) پروسه را با args ساخته‌شده از `filesDir/aether/aether.conf` اجرا می‌کند؛ داده/هویت در `filesDir/aether/data` با دسترسی خصوصی؛ لاگ محدود؛ `start/stop/restart/status/health`؛ auto-start اختیاری. کلیدهای config: `protocol` (masque/wg/...)، `carrier` (h2/h3)، `scan_mode`، `family`، `noize`، `extra_args`، `socks_port=1819`، `http_port=1820`، `shim_port`/off، `require_aether=true`، `allow_direct_bootstrap=false`، `upstream_url`.
+- **مسیریابی اجباری همهٔ ترافیک هارنس:** host function `http` (تنها راه خروج شبکه برای core و پلاگین‌ها) همیشه از پروکسی HTTP CONNECT یا SOCKS5 مربوط به Aether استفاده می‌کند؛ DNS از طریق پروکسی (remote resolve) تا نشت نکند؛ `localhost`/`127.0.0.1`/`::1` فقط برای UI↔core، خود پروکسی و localStorage استثنا هستند. پلاگین‌ها هیچ سوکت خامی ندارند. هر پروسهٔ فرزند (سرور/دسکتاپ) `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY=http://127.0.0.1:1820` و `NO_PROXY=localhost,127.0.0.1,::1` می‌گیرد.
+- **Fail-closed:** با `require_aether=true` (پیش‌فرض)، اگر Aether در حال اجرا/سالم نباشد هر درخواست خارجی با خطای ساختاریافته رد می‌شود (نه direct). UI/loopback و `boot.html` سالم می‌مانند. تنها مسیر مستقیم، اتصال خود Aether به گیت‌وی WARP و در صورت اجازهٔ صریح `allow_direct_bootstrap` دانلود بسته‌های ترمیم است.
+- **کنترل و ویرایش‌پذیری:** API `GET /aether/api` و `POST /aether/api` با actionهای `start/stop/restart/shim-start/shim-stop/status`؛ صفحهٔ تنظیمات Aether در UI (Preact)؛ ابزارهای ایجنت `aether.status/start/stop/restart/config.get/config.set`؛ فایل config روی دیسک با `tool-fs`/UI قابل ویرایش و با restart اعمال می‌شود — بدون APK. خود باینری ثابت است.
+- **پوشش همهٔ اجزا:** `model-openai`، `store-woo`، `mcp`، `tool-http`، `zenproxy`، `gateway-telegram`، مدیر بسته/کاتالوگ — همه از host function `http` استفاده می‌کنند و در نتیجه از Aether عبور می‌کنند.
+- **سرور/دسکتاپ:** Aether می‌تواند به‌صورت sidecar معمولی (نصب/حذف از کاتالوگ/URL با manifest امضاشده) یا با همان supervisor اجرا شود؛ روی اندروید فقط باینری داخل APK.
 
 ### اصل ویرایش‌پذیری ایجنت (شرط پذیرش در همهٔ فازها)
 
@@ -277,11 +292,11 @@ filesDir/
 | ۸ | 🔶 `mcp` (پلاگین WASM: `mcp.connect` / `mcp.tools.list` / `mcp.tools.call` روی Streamable HTTP) | کد، تست‌ها و CI سبز است؛ اتصال به یک سرور MCP واقعی و فراخوانی ابزار باقی مانده |
 | ۹ | ✅ **`store-woo` به‌صورت پلاگین (مختومه):** کلاینت REST `wc/v3`، ابزارهای محصول/سفارش/موجودی/دسته‌بندی، اعتبارنامه از secrets، پل HTTP (`host::serve`)، گیت تأیید دو مرحله‌ای برای نوشتن، و حل چالش ضدربات AES — همگی انجام و روی فروشگاه واقعی `rustshop.kesug.com` تأیید شدند. ابزارهای مشتری/کوپن/گزارش به فاز بعد منتقل شدند (لازم نیستند) | ✅ خواندن و نوشتن تأییدشده روی فروشگاه واقعی از مسیر پل HTTP؛ حذف پلاگین اپ منوط به فاز UI کاتلین |
 | ۱۰ | `zenproxy` (بازنویسی WASM در Rust؛ nodejs-mobile حذف شد) | zenproxy داخل اپ بالا بیاید و `/health` جواب دهد |
-| ۱۱ | `aether` (بازنگری‌شده: روی اندروید `VpnService` داخل پوسته یا سرویس سمت سرور؛ sidecar دانلودی arm64 روی اندروید ممکن نیست) | SOCKS5 محلی روی دستگاه یا سرور |
+| ۱۱ | **Aether (طرح واقعی مبتنی بر `dsh-aether`):** باینری native Aether (userspace WARP، MASQUE/WireGuard، بدون TUN/root) داخل APK `lib/arm64-v8a/`؛ supervisor در موتور native (start/stop/restart/status/logs، config از `filesDir/aether/aether.conf`)؛ همهٔ HTTP خارجی هارنس از پروکسی SOCKS5/HTTP محلی (پیش‌فرض 1819/1820) عبور کند؛ API کنترل `/aether/api` و صفحهٔ تنظیمات UI؛ روی سرور/دسکتاپ sidecar قابل نصب | تست: با روشن‌بودن Aether، ترافیک مدل/ووکامرس/ابزار HTTP از تونل عبور کند (`warp=on`/لاگ)؛ با خاموش‌شدن Aether و `require_aether=true` درخواست خارجی fail شود و bypass نباشد؛ تغییر config از UI/فایل بدون APK |
 | ۱۲ | `gateway-telegram` | پیام از تلگرام به ایجنت برسد |
 | ۱۳ | `apps/server` | همان هسته روی VPS اوبونتو |
 
-### فازهای نسل ۲ (۱۴ تا ۱۹) — با جزئیات
+### فازهای نسل ۲ (۱۴ تا ۲۰) — با جزئیات
 
 > در هر فاز، بند «ویرایش‌پذیری ایجنت» شرط پذیرش دارد: هر چیزی که در آن فاز
 > قابل‌تغییر می‌شود باید از ابزارهای ایجنت خواندنی، نوشتنی، اعمال‌شدنی و
@@ -366,12 +381,12 @@ filesDir/
 
 #### فاز ۱۸ — storage در موتور native و جمع‌بندی sidecarها
 
-**هدف:** SQLite به‌عنوان قابلیت پایهٔ موتور native؛ حذف sidecar از مسیر اندروید؛ تعیین تکلیف `aether`.
+**هدف:** SQLite به‌عنوان قابلیت پایهٔ موتور native؛ حذف sidecar قابل‌دانلود از مسیر اندروید؛ تثبیت Aether به‌عنوان باینری ثابت داخل APK و شبکهٔ واحد هارنس.
 
 **کارها:**
 1. افزودن `storage` به host functionهای موتور native با `rusqlite` (bundled) روی `<filesDir>/data/shop.db`؛ API با پارامتر (`open/exec/query` یا `get/put/list/delete` روی KV)؛ پلاگین‌ها با capability `storage`/`kv`؛ مهاجرت داده‌های فعلی.
 2. حذف `storage-sqlite`/`storage-sidecar` از بسته‌ها و مسیر اجرای اندروید؛ runtime sidecar فقط برای `apps/server`/دسکتاپ می‌ماند؛ capability `process` فقط آنجا.
-3. `aether`: روی اندروید به‌صورت `VpnService` داخل پوسته (ثابت با APK) یا سرویس سمت سرور؛ دیگر به‌عنوان sidecar قابل‌دانلود در کاتالوگ اندروید نیست. تصمیم نهایی در مستندات ثبت شود.
+3. `aether`: روی اندروید باینری native Aether (userspace WARP، بدون TUN) داخل APK و تحت supervisor موتور native؛ **نه VpnService و نه sidecar قابل‌دانلود**. config از `filesDir/aether/aether.conf`؛ کنترل start/stop/restart/status با `/aether/api` و UI؛ روی سرور/دسکتاپ می‌تواند sidecar معمولی باشد. به‌روزرسانی خود باینری Aether نیازمند APK جدید است.
 4. اطمینان از اینکه همهٔ پلاگین‌های اندرویدی (zenproxy، store-woo، ابزارها، ...) فقط WASM و از کاتالوگ‌اند.
 
 **ویرایش‌پذیری ایجنت (پایان فاز):** ایجنت می‌تواند کد پلاگین‌های storage را در ریپو ویرایش و از کانال dev نصب/برگشت کند؛ داده‌های `shop.db` را از طریق ابزار `storage.*` (با تأیید برای نوشتن/حذف) بخواند/تغییر دهد؛ در محیط توسعه/سرور sidecarها را هم ویرایش و تست کند.
@@ -379,7 +394,7 @@ filesDir/
 **معیار پذیرش:**
 - پلاگین WASM بدون پروسهٔ جدا به SQLite دسترسی دارد و تست‌های persistence پاس می‌شوند.
 - هیچ sidecar/باینری native دانلودی در مسیر اندروید نصب یا اجرا نمی‌شود؛ کاتالوگ اندروید فقط `core`/`ui`/پلاگین WASM دارد.
-- `aether` طبق تصمیم ثبت‌شده پیاده/مستند شده است.
+- Aether طبق طرح بخش «aether: تونل کاربر‑فضایی WARP و شبکهٔ واحد هارنس» پیاده/مستند شده و همهٔ ترافیک خارجی هارنس از آن عبور می‌کند.
 
 #### فاز ۱۹ — امنیت، عیب‌یابی، تست end-to-end و تحویل
 
@@ -390,7 +405,7 @@ filesDir/
 2. ابزارهای عیب‌یابی ایجنت: `logs.read` (سرویس tool-logs / `GET /logs`)، `plugin.invoke` برای تست مستقیم ابزار/route، نصب dev از `base64`/`dir`، `ui.screenshot` اختیاری، تونل دیباگ مستند (`adb forward` یا تونل احراز هویت‌شده).
 3. تست‌های end-to-end در CI/دستگاه: نصب تمیز؛ ویرایش UI توسط ایجنت + apply + reload + rollback؛ آپدیت core خراب + برگشت؛ نصب پلاگین خراب + دیدن `failed` + حذف/برگشت.
 4. به‌روزرسانی `README-fa.md`، `docs/ARCHITECTURE-fa.md` و همین `ROADMAP-fa.md`؛ حذف اشاره‌های قدیمی به Compose/extism/sidecar در اندروید.
-5. بازبینی APK: نبود هرگونه plugin/ui/core/کد دامنه در آن؛ فقط WebView shell + موتور native + `boot.html`.
+5. بازبینی APK: نبود هرگونه plugin/ui/core/کد دامنه در آن؛ فقط WebView shell + موتور native + باینری ثابت Aether + `boot.html`.
 
 **ویرایش‌پذیری ایجنت (پایان فاز):** همهٔ موارد فازهای ۱۴–۱۸ از ابزارهای ایجنت قابل خواندن، ویرایش، اعمال و برگشت‌اند؛ تنها مرزهای ثابت، موتور native/APK و مقادیر خام رازها هستند.
 
@@ -426,7 +441,8 @@ filesDir/
 - پلاگین‌ها WASM سندباکس‌شده با capability صریح: `log`, `kv`, `storage`, `http(hosts)`, `fs(scope)`, `ui(scope)`, `secrets`, `process(spawn با تأیید؛ فقط سرور/دسکتاپ)`.
 - **اصل «ایجنت همه‌جا را می‌بیند و ویرایش می‌کند»:** خواندن همهٔ کد و فایل‌های مجاز در scope مجاز است (به‌جز مقادیر خام رازها)؛ نوشتن در مسیرهایی که `fs`/`ui`/`storage` داده شده مجاز است و عملیات حساس (apply UI، آپدیت core/ui، حذف پلاگین، نوشتن/حذف storage) با تأیید دو مرحله‌ای کاربر انجام می‌شود. ابزار `tool-fs` برای خواندن مجوز نمی‌خواهد (جز محدودهٔ ریشه) و برای هر تغییر `fs` را بررسی می‌کند؛ در غیر این صورت خطای مجوز می‌دهد، نه سکوت. ماتریس کامل در بخش ۳٫۵.
 - **یک شاهراه HTTP:** همهٔ APIها و ارتباط UI/ایجنت فقط از listener لوپ‌بک (`127.0.0.1:8080`) و با Bearer token رد می‌شوند؛ JNI فقط کنترل باریک موتور/WebView و Keystore را انجام می‌دهد. جزئیات در «شاهراه واحد HTTP و مرز JNI» (بخش ۳٫۵).
-- **مدیریت sidecar:** پلاگین native/sidecar فقط در `apps/server`/دسکتاپ (خارج از مسیر اندروید) با manifest امضاشده و تأیید کاربر نصب/فعال/غیرفعال/حذف می‌شود. روی اندروید هیچ sidecar قابل‌دانلودی نصب، فعال یا اجرا نمی‌شود (W^X)؛ کاتالوگ اندروید فقط WASM می‌پذیرد و مدخل‌های sidecar در UI فیلتر/با پیام «روی این دستگاه پشتیبانی نمی‌شود» نشان داده می‌شوند. اگر باینری sidecar داخل APK ثابت باشد فقط enable/disable می‌شود و install/update/delete/حذف مستقل ندارد؛ بنابراین در معماری نسل ۲ sidecar روی اندروید نداریم و `aether` با `VpnService` داخل پوسته یا سمت سرور است.
+- **شبکهٔ خروجی فقط از Aether:** هیچ پلاگین یا کد core سوکت خام ندارد؛ هر ترافیک خارجی از host function `http` و پروکسی محلی Aether (SOCKS5/HTTP CONNECT) عبور می‌کند. فقط `localhost` برای UI↔core/پروکسی مستثناست. با `require_aether=true` و نبود/خرابی Aether درخواست‌های خارجی fail-closed رد می‌شوند و DNS از طریق پروکسی حل می‌شود. جزئیات در بخش «aether: تونل کاربر‑فضایی WARP و شبکهٔ واحد هارنس».
+- **مدیریت sidecar:** پلاگین native/sidecar فقط در `apps/server`/دسکتاپ (خارج از مسیر اندروید) با manifest امضاشده و تأیید کاربر نصب/فعال/غیرفعال/حذف می‌شود. روی اندروید هیچ sidecar قابل‌دانلودی نصب، فعال یا اجرا نمی‌شود (W^X)؛ کاتالوگ اندروید فقط WASM می‌پذیرد و مدخل‌های sidecar در UI فیلتر/با پیام «روی این دستگاه پشتیبانی نمی‌شود» نشان داده می‌شوند. اگر باینری sidecar داخل APK ثابت باشد فقط enable/disable می‌شود و install/update/delete/حذف مستقل ندارد؛ بنابراین در معماری نسل ۲ sidecar روی اندروید نداریم. **استثنای طراحی‌شده:** باینری Aether (فاز ۱۱) به‌صورت ثابت داخل APK است، با config قابل ویرایش و supervisor در موتور native؛ این باینری با APK به‌روز می‌شود و sidecar قابل‌دانلود نیست.
 - هر بستهٔ نصب‌شده از کاتالوگ v2 (core/ui/plugin) پیش از نصب `sha256` آن بررسی می‌شود؛ core/ui دو نسخهٔ A/B با health check و برگشت خودکار دارند.
 - هسته هیچ کد پلاگینی را خودش اجرا نمی‌کند؛ تنها درِ ورود، host functionها هستند.
 - مدل هرگز تأیید نمی‌دهد؛ تأیید به hash آرگومان‌ها گره خورده (همان اصل اپ فعلی).
@@ -443,12 +459,14 @@ filesDir/
 | نبود شبکه/کاتالوگ در نصب اولیه | `boot.html` با خطای روشن و تلاش مجدد؛ امکان نصب محلی dev (`dir`/`base64`) برای توسعه |
 | رگرسیون مهاجرت Kotlin/Compose به WebView | انتقال صفحه‌ها یکی‌یکی با حفظ قرارداد HTTP؛ تست‌های Rust + e2e دستی؛ حذف Compose فقط بعد از پوشش کامل |
 | ویرایش‌های ایجنت باعث خرابی یا سوءاستفاده شود | scope محدود `fs`/`ui`/`storage`، تأیید برای apply/core/ui/حذف، لاگ کامل تغییرات، برگشت خودکار |
-| sidecar دانلودی روی اندروید کار نمی‌کند (W^X) | فقط WASM در کاتالوگ اندروید؛ SQLite به host function موتور native؛ aether با VpnService/سرور |
+| sidecar دانلودی روی اندروید کار نمی‌کند (W^X) | فقط WASM در کاتالوگ اندروید؛ SQLite به host function موتور native؛ Aether باینری ثابت داخل APK یا سرور |
+| Aether روی شبکهٔ فیلترشده گیت‌وی پیدا نکند یا قطع شود | حالت‌های scan (`balanced/turbo/...`) و carrier h2/h3 قابل تنظیم در config؛ retry خودکار Aether؛ نمایش وضعیت/لاگ و دکمهٔ restart؛ fail-closed برای ترافیک هارنس تا نشت نکند |
+| نشت ترافیک خارج از تونل Aether | `require_aether=true` پیش‌فرض؛ همهٔ خروجی فقط از host function `http` با پروکسی Aether؛ پلاگین‌ها سوکت خام ندارند؛ DNS از طریق پروکسی؛ تست egress در CI/دستگاه |
 | کاتالوگ v2 با اپ قدیمی Kotlin سازگار نباشد | `catalog.json` نسخهٔ ۱ تا حذف کامل پوستهٔ Kotlin کنار v2 می‌ماند |
 | بازنویسی zenproxy ممکن است از رفتار اصلی دور شود | تست قراردادی: همان شکل درخواست/پاسخ OpenAI-compatible؛ پذیرش فاز ۱۰ با `/health` |
 | حجم APK | زمان‌اجرای Node بسته‌بندی نمی‌شود (nodejs-mobile حذف شد)؛ پلاگین WASM چند مگابایت است |
 | JNI و دو زبان | مرز باریک: فقط `host-android` با چند تابع |
-| aether کلید WireGuard دارد | Keystore + فایل داخلی؛ هرگز در APK یا git |
+| Aether هویت/کلید WireGuard خود را نگه می‌دارد | فقط در حافظهٔ خصوصی اپ (`filesDir/aether/data` با دسترسی 0700)، خارج از backup/APK/git و لاگ‌ها؛ config حاوی راز نیست |
 | هستهٔ «فقط رجیستری» نتواند کافی باشد | سرویس‌های سیستمی (runtime، config، storage) هم پلاگین‌اند؛ bootstrap حداقلی در host |
 | ووکامرس با کلید نامعتبر یا فروشگاه آفلاین | خطای ساختاریافته، retry محدود، و ابزار باید کلید/آدرس را از تنظیمات بخواند؛ هیچ‌گاه کلید در لاگ نرود |
 
@@ -461,13 +479,14 @@ filesDir/
 5. اجرای zenproxy داخل اپ.
 6. ایجنت بتواند فایل‌ها را ویرایش کند، تست اجرا کند، لاگ بخواند و خودش یک پلاگین بنویسد و (با تأیید) نصب کند.
 7. همان هسته روی Ubuntu VPS هم اجرا شود.
-8. APK فقط پوستهٔ WebView + موتور native + `boot.html` باشد؛ هیچ plugin/ui/core/کد دامنه داخلش نباشد.
+8. APK فقط پوستهٔ WebView + موتور native + `boot.html` + باینری ثابت Aether باشد؛ هیچ plugin/ui/core/کد دامنه داخلش نباشد.
 9. نصب تازه با `boot.html` از کاتالوگ v2، `core`/`ui`/پلاگین‌ها را با بررسی `sha256` نصب کند و اپ کامل بالا بیاید.
 10. ایجنت داخل اپ فایل‌های `filesDir/ui/**` را بخواند/ویرایش کند، با تأیید apply کند و با reload تغییر دیده شود؛ UI خراب خودکار برگردد.
 11. ایجنت بتواند core/UI/پلاگین را از کانال dev آپدیت کند و در خرابی به `previous` برگرداند — همه بدون بیلد APK.
 12. همهٔ ردیف‌های ماتریس بخش ۳٫۵ از ابزارهای ایجنت قابل انجام باشند؛ فقط موتور native/APK و مقادیر خام رازها استثنا هستند.
 13. storage روی اندروید از طریق host function موتور native (SQLite) باشد و هیچ sidecar در مسیر اندروید اجرا نشود.
 14. همهٔ ارتباط HTTP (UI، ایجنت، CLI، پلاگین‌ها) از یک شاهراه لوپ‌بک با احراز هویت عبور کند و Kotlin فقط از طریق JNI باریک (توکن/چرخهٔ عمر/Keystore) با موتور حرف بزند.
+15. همهٔ ترافیک خارجی هارنس (مدل، ووکامرس، MCP، ابزار HTTP، zenproxy، آپدیت بسته‌ها) از Aether عبور کند؛ با خاموش/خرابی Aether و `require_aether=true` هیچ درخواست خارجی مستقیم نرود و UI/loopback سالم بماند؛ config از فایل/UI بدون APK تغییر کند.
 
 ## ۸. تصمیم‌های فاز ۰
 
@@ -481,11 +500,11 @@ filesDir/
 ## ۹. تصمیم‌های معماری نسل ۲ (بازنگری‌شده)
 
 1. **UI:** WebView + Preact + htm بدون بیلد؛ فایل‌های `ui/` روی دیسک و بستهٔ `ui.zip` از کاتالوگ. Compose تا پایان فاز ۱۴ حذف می‌شود. (جایگزین تصمیم ۳ فاز ۰)
-2. **APK:** فقط پوستهٔ باریک WebView + موتور native (`wasmtime` مستقیم + host functionها + Keystore) + `boot.html`؛ بدون plugin/ui/core.
+2. **APK:** فقط پوستهٔ باریک WebView + موتور native (`wasmtime` مستقیم + host functionها + Keystore) + `boot.html` + باینری ثابت Aether (فاز ۱۱)؛ بدون plugin/ui/core.
 3. **همه‌چیز از کاتالوگ v2:** `core`، `ui` و پلاگین‌ها بسته‌های `kind`-دار با `sha256` و کانال‌های `stable`/`dev` هستند.
 4. **موتور WASM:** `wasmtime` مستقیم با precompile/AOT؛ extism به‌تدریج حذف می‌شود.
 5. **شاهراه واحد HTTP:** همهٔ درخواست‌های HTTP (UI، ایجنت، CLI، پلاگین‌ها، تونل دیباگ) از یک listener لوپ‌بک و `handle_http` در `core` عبور می‌کنند؛ Kotlin با JNI فقط موتور/WebView/Keystore/توکن را کنترل می‌کند و داده را از HTTP می‌گیرد. (پاسخ به تصمیم کاربر دربارهٔ `host::serve` و مرز JNI)
 6. **storage:** SQLite به‌عنوان host function پایهٔ موتور native؛ sidecar فقط سرور/دسکتاپ.
-7. **aether:** روی اندروید `VpnService` داخل پوسته یا سرویس سمت سرور؛ نه sidecar دانلودی. منطق aether (SOCKS5/پروتکل/مسیریابی) می‌تواند در WASM باشد و از کاتالوگ آپدیت شود، ولی TUN/VpnService پل ثابت APK می‌خواهد؛ WASM به‌تنهایی به سوکت/TUN دسترسی ندارد. Deno Core هم راه‌حل نیست: یک runtime native است که روی اندروید فقط داخل APK بسته‌بندی می‌شود (W^X)، VpnService را فراهم نمی‌کند و فقط سربار حجم/حافظه اضافه می‌کند.
+7. **aether:** Aether واقعی (همان کلاینت userspace WARP که پلاگین `dsh-aether` اجرا می‌کند) **بدون TUN/root** کار می‌کند و SOCKS5/HTTP CONNECT محلی می‌دهد؛ روی اندروید باینری native arm64 آن داخل APK (`lib/arm64-v8a/aether`) به‌صورت ثابت قرار می‌گیرد و موتور native آن را supervise می‌کند؛ config در `filesDir/aether/aether.conf` قابل ویرایش است و با restart اعمال می‌شود. همهٔ ترافیک خارجی هارنس از پروکسی Aether عبور می‌کند (`require_aether=true`، fail-closed)؛ **VpnService لازم نیست** و فرض قبلی آن منسوخ است. به‌روزرسانی خود باینری Aether نیاز به APK جدید دارد؛ config/UI/کنترلر بدون APK تغییر می‌کند.
 8. **اصل الزامی ویرایش‌پذیری ایجنت:** در پایان هر فاز، ایجنت باید همهٔ اجزای قابل‌تغییر آن فاز را بخواند/ویرایش/اعمال/برگرداند (بخش ۳٫۵)؛ عملیات حساس با تأیید کاربر و خرابی با برگشت خودکار.
 9. **مدیریت فایل:** دسترسی دیسک به‌صورت host function `fs` با scope در موتور native؛ ابزارها و routeهای `/files/*` در پلاگین WASM `tool-fs` از کاتالوگ؛ صفحهٔ فایل‌ها در UI از همان HTTP؛ Kotlin فقط برای SAF/اشتراک‌گذاری/Downloads و انتخاب فایل سیستمی — هیچ منطق مدیریت فایل در Kotlin نیست.
