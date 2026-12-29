@@ -342,6 +342,28 @@ pub fn run_tool(
     }
 }
 
+/// The assistant turn of a model service reply. The host's `model.chat`
+/// contract (both `zenproxy` and `model-openai`) is
+/// `{"content": ..., "tool_calls": [...], "usage": ...}`; a raw OpenAI
+/// `choices[0].message` payload is accepted too so chained proxies and older
+/// mocks still work.
+fn assistant_message(response: &Value) -> Value {
+    if let Some(message) = response
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+        .and_then(|choice| choice.get("message"))
+        .filter(|message| message.is_object())
+    {
+        return message.clone();
+    }
+    json!({
+        "role": "assistant",
+        "content": response.get("content").cloned().unwrap_or(Value::Null),
+        "tool_calls": response.get("tool_calls").cloned().unwrap_or(Value::Null),
+    })
+}
+
 /// The tools one service lists through its `<service>.tools.list`
 /// convention — empty when the service has no list tool (a disabled or
 /// older bundle): discovery must never fail a turn.
@@ -535,19 +557,15 @@ impl<C: Context> AgentPlugin<C> {
                         "the model service returned a malformed chat completion: {error}"
                     ),
                 })?;
-            let message = response
-                .get("choices")
-                .and_then(Value::as_array)
-                .and_then(|choices| choices.first())
-                .and_then(|choice| choice.get("message"))
-                .filter(|message| message.is_object())
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let message = assistant_message(&response);
 
             // c. echo the assistant round exactly as the model sent it,
             // tool_calls included, so the model sees its own request.
             messages.push(message.clone());
-            answer = message.get("content").cloned();
+            answer = message
+                .get("content")
+                .filter(|content| !content.is_null())
+                .cloned();
 
             // d. no (or empty) tool calls means the model is done.
             let tool_calls = message
@@ -927,6 +945,46 @@ mod tests {
             plugin.context.requests[0]["messages"][1]["content"],
             json!("greet me")
         );
+    }
+
+    #[test]
+    fn a_direct_answer_in_the_model_service_contract_is_read() {
+        // The host's model.chat contract is `{content, tool_calls, ...}`
+        // (zenproxy / model-openai), not raw OpenAI `choices[0].message`.
+        let mut plugin = plugin(vec![json!({"content": "Hello!", "tool_calls": null})]);
+        let output = plugin
+            .call("agent.run", br#"{"task":"greet me"}"#)
+            .expect("run");
+        let value: Value = serde_json::from_slice(&output).expect("output json");
+        assert_eq!(value["answer"], json!("Hello!"));
+        assert_eq!(value["stopped"], json!("done"));
+        assert_eq!(value["steps"], json!([]));
+        assert_eq!(plugin.context.requests.len(), 1);
+    }
+
+    #[test]
+    fn a_tool_call_in_the_model_service_contract_runs_and_echoes() {
+        let mut plugin = plugin(vec![
+            json!({
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "function": {"name": "memory.set", "arguments": "{\"key\":\"mood\",\"value\":\"sunny\"}"}
+                }]
+            }),
+            json!({"content": "sunny", "tool_calls": null}),
+        ]);
+        let output = plugin
+            .call(
+                "agent.run",
+                br#"{"task":"remember the mood","session_id":"s1"}"#,
+            )
+            .expect("run");
+        let value: Value = serde_json::from_slice(&output).expect("output json");
+        assert_eq!(value["answer"], json!("sunny"));
+        assert_eq!(value["stopped"], json!("done"));
+        assert_eq!(value["steps"].as_array().expect("steps").len(), 1);
+        assert_eq!(value["steps"][0]["results"][0], json!({"ok": true}));
     }
 
     #[test]
