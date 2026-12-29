@@ -71,6 +71,14 @@ fun StoreSettingsScreen(
     var keyField by remember { mutableStateOf("") }
     var secretField by remember { mutableStateOf("") }
 
+    // WordPress credentials for wp/v2 media uploads (Application Password).
+    var wpUsernameSet by remember { mutableStateOf(false) }
+    var wpAppPasswordSet by remember { mutableStateOf(false) }
+    var wpUsernameEntry by remember { mutableStateOf("wp_username") }
+    var wpAppPasswordEntry by remember { mutableStateOf("wp_app_password") }
+    var wpUsernameField by remember { mutableStateOf("") }
+    var wpPasswordField by remember { mutableStateOf("") }
+
     LaunchedEffect(Unit) {
         // The plugin id is resolved from the roles it provides rather than
         // hardcoded, so renaming the bundle does not silently break this
@@ -97,10 +105,16 @@ fun StoreSettingsScreen(
                 baseUrl = config["base_url"]?.jsonPrimitive?.contentOrNull ?: ""
                 keySet = config["consumer_key_set"]?.jsonPrimitive?.contentOrNull == "true"
                 secretSet = config["consumer_secret_set"]?.jsonPrimitive?.contentOrNull == "true"
+                wpUsernameSet = config["wp_username_set"]?.jsonPrimitive?.contentOrNull == "true"
+                wpAppPasswordSet = config["wp_app_password_set"]?.jsonPrimitive?.contentOrNull == "true"
                 config["secrets"]?.jsonObject?.get("consumer_key")?.jsonPrimitive?.contentOrNull
                     ?.let { keyEntry = it }
                 config["secrets"]?.jsonObject?.get("consumer_secret")?.jsonPrimitive?.contentOrNull
                     ?.let { secretEntry = it }
+                config["secrets"]?.jsonObject?.get("wp_username")?.jsonPrimitive?.contentOrNull
+                    ?.let { wpUsernameEntry = it }
+                config["secrets"]?.jsonObject?.get("wp_app_password")?.jsonPrimitive?.contentOrNull
+                    ?.let { wpAppPasswordEntry = it }
                 loading = false
             }
             is CallResult.Error -> {
@@ -128,7 +142,9 @@ fun StoreSettingsScreen(
                     if (connected) {
                         val storeName = config["store_name"]?.jsonPrimitive?.contentOrNull ?: ""
                         val wcVersion = config["wc_version"]?.jsonPrimitive?.contentOrNull ?: ""
-                        testResult = "✅ اتصال برقرار شد${if (storeName.isNotEmpty()) " — $storeName" else ""}${if (wcVersion.isNotEmpty()) " (WooCommerce $wcVersion)" else ""}"
+                        val wpReady = config["wp_media_ready"]?.jsonPrimitive?.contentOrNull == "true"
+                        val wpNote = if (!wpReady) "\n⚠️ برای آپلود عکس: نام کاربری و رمز برنامه وردپرس را وارد کنید." else ""
+                        testResult = "✅ اتصال برقرار شد${if (storeName.isNotEmpty()) " — $storeName" else ""}${if (wcVersion.isNotEmpty()) " (WooCommerce $wcVersion)" else ""}$wpNote"
                     } else {
                         val error = config["error"]?.jsonPrimitive?.contentOrNull ?: "خطای ناشناخته"
                         testResult = "❌ $error"
@@ -179,6 +195,16 @@ fun StoreSettingsScreen(
                     KeystoreBridge.writeSecret(context, secretEntry, secretField.trim())
                     secretSet = true
                     secretField = ""
+                }
+                if (wpUsernameField.isNotBlank()) {
+                    KeystoreBridge.writeSecret(context, wpUsernameEntry, wpUsernameField.trim())
+                    wpUsernameSet = true
+                    wpUsernameField = ""
+                }
+                if (wpPasswordField.isNotBlank()) {
+                    KeystoreBridge.writeSecret(context, wpAppPasswordEntry, wpPasswordField.trim())
+                    wpAppPasswordSet = true
+                    wpPasswordField = ""
                 }
             }.onFailure {
                 saving = false
@@ -254,9 +280,45 @@ fun StoreSettingsScreen(
             shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
         )
 
+        // WordPress credentials for wp/v2 media uploads.
+        OutlinedTextField(
+            value = wpUsernameField,
+            onValueChange = { wpUsernameField = it },
+            label = {
+                Text(
+                    if (wpUsernameSet) "نام کاربری وردپرس — تنظیم‌شده" else "نام کاربری وردپرس (برای آپلود عکس)",
+                )
+            },
+            placeholder = { Text("admin") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+        )
+        OutlinedTextField(
+            value = wpPasswordField,
+            onValueChange = { wpPasswordField = it },
+            label = {
+                Text(
+                    if (wpAppPasswordSet) "رمز برنامه وردپرس — تنظیم‌شده" else "رمز برنامه وردپرس (Application Password)",
+                )
+            },
+            placeholder = { Text("xxxx xxxx xxxx xxxx xxxx xxxx") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp),
+            shape = androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+        )
+        Text(
+            "برای آپلود عکس محصول لازم است. در پیشخوان وردپرس: کاربران ← نمایه ← رمزهای برنامه.",
+            style = MaterialTheme.typography.labelSmall,
+            color = ShopMuted,
+            modifier = Modifier.padding(top = 2.dp),
+        )
+
         SectionRow(title = "جزئیات اتصال", modifier = Modifier.padding(top = 16.dp))
         KvRow(label = "نسخهٔ API", value = "wc/v3")
         KvRow(label = "پروفایل فروشگاه", value = "تک‌فروشگاهی")
+        KvRow(label = "آپلود عکس (رسانه)", value = if (wpUsernameSet && wpAppPasswordSet) "آماده ✅" else "نیاز به رمز برنامه ⚠️")
 
         errorFa?.let { message ->
             Text(

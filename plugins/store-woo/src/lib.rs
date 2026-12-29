@@ -47,6 +47,13 @@ pub const BASE_URL_KEY: &str = "store:base_url";
 pub const CONSUMER_KEY_SECRET: &str = "wc_consumer_key";
 /// Secret name for the WooCommerce REST consumer secret.
 pub const CONSUMER_SECRET_SECRET: &str = "wc_consumer_secret";
+/// Secret name for the WordPress username used by media uploads.
+///
+/// WordPress core only accepts application passwords on `wp/v2`; the
+/// WooCommerce consumer key is rejected there with `invalid_username`.
+pub const WP_USERNAME_SECRET: &str = "wp_username";
+/// Secret name for the WordPress Application Password used by media uploads.
+pub const WP_APP_PASSWORD_SECRET: &str = "wp_app_password";
 /// Default `User-Agent`: a browser identity.
 ///
 /// The shop sits behind a WAF that challenges unknown bot user-agents
@@ -74,12 +81,13 @@ pub const TOOLS: &[Tool] = &[
     ),
     Tool::with_schema(
         "store.settings",
-        "Read the saved shop configuration for the settings page. Output: {\"configured\": bool, \"base_url\": \"...\", \"api\": \"wc/v3\", \"consumer_key_set\": bool, \"consumer_secret_set\": bool}. The secrets themselves are never returned.",
+        "Read the saved shop configuration for the settings page. Output: {\"configured\": bool, \"base_url\": \"...\", \"api\": \"wc/v3\", \"consumer_key_set\": bool, \"consumer_secret_set\": bool, \
+         \"wp_username_set\": bool, \"wp_app_password_set\": bool, \"media_upload_ready\": bool}. The secrets themselves are never returned.",
         r#"{"type":"object","properties":{}}"#,
     ),
     Tool::with_schema(
         "store.test_connection",
-        "Test the connection to the WooCommerce shop by fetching the system status. Input: {}. Output: {\"connected\": bool, \"store_name\": \"...\", \"wc_version\": \"...\", \"error\": \"...\"}.",
+        "Test the connection to the WooCommerce shop by fetching the system status. Input: {}. Output: {\"connected\": bool, \"store_name\": \"...\", \"wc_version\": \"...\", \"wp_media_ready\": bool, \"error\": \"...\"}.",
         r#"{"type":"object","properties":{}}"#,
     ),
     Tool::with_schema(
@@ -138,6 +146,8 @@ pub const TOOLS: &[Tool] = &[
         "Upload a product image to the WordPress media library and return its id / URL, \
          for the `images` array of a product. Input: {\"filename\":\"photo.jpg\",\
          \"mime_type\":\"image/jpeg\",\"data_base64\":\"<base64 of the file bytes>\"}. \
+         Needs the WordPress username / Application Password from the store settings \
+         (the WooCommerce consumer key is rejected on wp/v2). \
          Output: {\"id\":123,\"url\":\"...\"}.",
         r#"{"type":"object","properties":{"filename":{"type":"string"},"mime_type":{"type":"string"},"data_base64":{"type":"string"}},"required":["filename","mime_type","data_base64"]}"#,
     ),
@@ -260,6 +270,58 @@ impl<C: Context> StoreWooPlugin<C> {
         ))
     }
 
+    /// Whether a named secret exists and holds a value.
+    ///
+    /// The settings page draws a field as `تنظیم‌شده` from this alone, so an
+    /// empty Keystore entry must count as "not set" the same way
+    /// [`Self::basic_auth`] treats it.
+    fn secret_present(&mut self, name: &str) -> bool {
+        self.context
+            .secret(name)
+            .map(|value| !value.expose().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Build the Basic auth header WordPress accepts on `wp/v2`.
+    ///
+    /// The consumer key/secret only work on `wc/*` routes — WordPress core
+    /// answers `invalid_username` to them — so uploading to the media
+    /// library needs a real username plus an Application Password. Both
+    /// values come from the host secrets and, like [`Self::basic_auth`],
+    /// never leave this function beyond the header itself.
+    fn wp_basic_auth(&mut self) -> Result<String, PluginError> {
+        let username = self.context.secret(WP_USERNAME_SECRET).map_err(|e| {
+            PluginError::invalid_input("store", format!("reading wp_username: {e}"))
+        })?;
+        let password = self.context.secret(WP_APP_PASSWORD_SECRET).map_err(|e| {
+            PluginError::invalid_input("store", format!("reading wp_app_password: {e}"))
+        })?;
+        let username = String::from_utf8_lossy(username.expose())
+            .trim()
+            .to_string();
+        // An Application Password is grouped as `xxxx xxxx xxxx xxxx`; the
+        // groups are part of the value, only the outer padding is not.
+        let password = String::from_utf8_lossy(password.expose())
+            .trim()
+            .to_string();
+        if username.is_empty() || password.is_empty() {
+            return Err(PluginError::invalid_input(
+                "store.media.upload",
+                "wp_username / wp_app_password are not set; create a WordPress \
+                 Application Password (Users → Profile → Application Passwords) \
+                 and enter both in the store settings",
+            ));
+        }
+        let combined = format!("{username}:{password}");
+        Ok(format!(
+            "Basic {}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                combined.as_bytes()
+            )
+        ))
+    }
+
     /// One WooCommerce / WordPress REST request. `path` is relative to
     /// `{base_url}/wp-json/wc/v3/` (or `wp/v2/` when `wordpress` is true).
     /// The optional `body` is sent as JSON; everything else — URL, auth,
@@ -279,7 +341,15 @@ impl<C: Context> StoreWooPlugin<C> {
                     message: format!("encoding the request body: {e}"),
                 })?;
         let body_slice = body_bytes.as_deref().unwrap_or(&[]);
-        self.woo_request_bytes(method, path, wordpress, "application/json", &[], body_slice)
+        self.woo_request_bytes(
+            method,
+            path,
+            wordpress,
+            "application/json",
+            &[],
+            body_slice,
+            None,
+        )
     }
 
     /// One WooCommerce / WordPress REST request carrying raw bytes.
@@ -287,7 +357,12 @@ impl<C: Context> StoreWooPlugin<C> {
     /// The WordPress media endpoint takes the file itself rather than JSON,
     /// so the content type and the extra headers (the image's
     /// `Content-Disposition`) come from the caller while the URL building,
-    /// Basic auth and the anti-bot replay stay in one place.
+    /// Basic auth and the anti-bot replay stay in one place. `auth`
+    /// overrides the WooCommerce consumer credentials — `wp/v2` needs the
+    /// WordPress username / Application Password instead.
+    // The parameters mirror one HTTP request; a struct would only add
+    // ceremony to a function every call site spells out inline.
+    #[allow(clippy::too_many_arguments)]
     fn woo_request_bytes(
         &mut self,
         method: HttpMethod,
@@ -296,6 +371,7 @@ impl<C: Context> StoreWooPlugin<C> {
         content_type: &str,
         extra_headers: &[(&str, &str)],
         body: &[u8],
+        auth: Option<&str>,
     ) -> Result<Value, PluginError> {
         let base = self.base_url()?;
         let api = if wordpress { "wp/v2" } else { "wc/v3" };
@@ -304,9 +380,16 @@ impl<C: Context> StoreWooPlugin<C> {
             base.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
-        let auth = self.basic_auth()?;
+        let fallback_auth;
+        let auth = match auth {
+            Some(provided) => provided,
+            None => {
+                fallback_auth = self.basic_auth()?;
+                fallback_auth.as_str()
+            }
+        };
         let mut headers = vec![
-            ("Authorization", auth.as_str()),
+            ("Authorization", auth),
             ("Content-Type", content_type),
             ("Accept", "application/json"),
             ("User-Agent", BROWSER_USER_AGENT),
@@ -535,20 +618,28 @@ impl<C: Context> StoreWooPlugin<C> {
     /// key stays in the Keystore where the plugin reads it from.
     pub fn settings(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let base_url = self.base_url().unwrap_or_default();
-        let consumer_key = self.context.secret(CONSUMER_KEY_SECRET).is_ok();
-        let consumer_secret = self.context.secret(CONSUMER_SECRET_SECRET).is_ok();
+        let consumer_key = self.secret_present(CONSUMER_KEY_SECRET);
+        let consumer_secret = self.secret_present(CONSUMER_SECRET_SECRET);
+        let wp_username = self.secret_present(WP_USERNAME_SECRET);
+        let wp_app_password = self.secret_present(WP_APP_PASSWORD_SECRET);
         serde_json::to_vec(&json!({
             "configured": !base_url.is_empty(),
             "base_url": base_url,
             "api": "wc/v3",
             "consumer_key_set": consumer_key,
             "consumer_secret_set": consumer_secret,
+            "wp_username_set": wp_username,
+            "wp_app_password_set": wp_app_password,
+            // Media uploads need both WordPress credentials present.
+            "media_upload_ready": wp_username && wp_app_password,
             // Where the shell must write each value: the key goes straight
             // to the Keystore and never crosses the local HTTP bridge, so
             // the UI has to be told the entry name rather than guess it.
             "secrets": {
                 "consumer_key": CONSUMER_KEY_SECRET,
                 "consumer_secret": CONSUMER_SECRET_SECRET,
+                "wp_username": WP_USERNAME_SECRET,
+                "wp_app_password": WP_APP_PASSWORD_SECRET,
             },
         }))
         .map_err(|error| PluginError::Host {
@@ -583,8 +674,8 @@ impl<C: Context> StoreWooPlugin<C> {
         }
 
         // Check that secrets are present before attempting the request.
-        let has_key = self.context.secret(CONSUMER_KEY_SECRET).is_ok();
-        let has_secret = self.context.secret(CONSUMER_SECRET_SECRET).is_ok();
+        let has_key = self.secret_present(CONSUMER_KEY_SECRET);
+        let has_secret = self.secret_present(CONSUMER_SECRET_SECRET);
         if !has_key || !has_secret {
             return Ok(serde_json::to_vec(&json!({
                 "connected": false,
@@ -592,6 +683,10 @@ impl<C: Context> StoreWooPlugin<C> {
             }))
             .unwrap_or_default());
         }
+        // Whether `store.media.upload` can authenticate: WordPress only
+        // accepts the username / Application Password pair on `wp/v2`.
+        let wp_media_ready =
+            self.secret_present(WP_USERNAME_SECRET) && self.secret_present(WP_APP_PASSWORD_SECRET);
 
         // Make a lightweight request to the system status endpoint.
         match self.woo_request(HttpMethod::Get, "system_status", false, None) {
@@ -612,6 +707,7 @@ impl<C: Context> StoreWooPlugin<C> {
                     "connected": true,
                     "store_name": store_name,
                     "wc_version": wc_version,
+                    "wp_media_ready": wp_media_ready,
                 }))
                 .unwrap_or_default())
             }
@@ -768,9 +864,20 @@ impl<C: Context> StoreWooPlugin<C> {
             .collect();
         let disposition = format!("attachment; filename=\"{safe_name}\"");
         let extra = [("Content-Disposition", disposition.as_str())];
+        // `wp/v2` rejects the WooCommerce consumer key with
+        // `invalid_username`, so this one call authenticates as WordPress
+        // with the username / Application Password from the settings.
+        let auth = self.wp_basic_auth()?;
         // Raw bytes, not JSON: `wp/v2/media` reads the body as the file.
-        let value =
-            self.woo_request_bytes(HttpMethod::Post, "media", true, mime_type, &extra, &bytes)?;
+        let value = self.woo_request_bytes(
+            HttpMethod::Post,
+            "media",
+            true,
+            mime_type,
+            &extra,
+            &bytes,
+            Some(&auth),
+        )?;
         let id = value.get("id").and_then(Value::as_i64).unwrap_or_default();
         let url = value
             .get("source_url")
@@ -1330,6 +1437,9 @@ mod tests {
         response: Value,
         /// Recorded requests for assertions.
         requests: Vec<RecordedRequest>,
+        /// When set, the WordPress credentials report as absent so the
+        /// "not configured" path of `store.media.upload` can be tested.
+        empty_wp_secrets: bool,
     }
 
     impl TestContext {
@@ -1345,11 +1455,17 @@ mod tests {
                 kv: Vec::new(),
                 response: json!([]),
                 requests: Vec::new(),
+                empty_wp_secrets: false,
             }
         }
 
         fn with_response(mut self, response: Value) -> Self {
             self.response = response;
+            self
+        }
+
+        fn without_wp_secrets(mut self) -> Self {
+            self.empty_wp_secrets = true;
             self
         }
     }
@@ -1409,6 +1525,11 @@ mod tests {
             let value = match name {
                 "wc_consumer_key" => "ck_test_key",
                 "wc_consumer_secret" => "cs_test_secret",
+                "wp_username" | "wp_app_password" if self.empty_wp_secrets => "",
+                "wp_username" => "shopadmin",
+                // Grouped the way WordPress displays them; the groups are
+                // part of the value and must survive into the header.
+                "wp_app_password" => "abcd efgh ijkl mnop",
                 _ => "",
             };
             Ok(plugin_sdk::Secret::new(value.as_bytes().to_vec()))
@@ -1674,12 +1795,78 @@ mod tests {
                     && value == "attachment; filename=\"photo.jpg\""),
             "wrong Content-Disposition: {headers:?}"
         );
-        assert!(
-            headers.iter().any(
-                |(name, value)| name.as_str() == "Authorization" && value.starts_with("Basic ")
-            ),
-            "the upload must carry the same auth as every other call: {headers:?}"
+        // `wp/v2` rejects the consumer key with `invalid_username`, so the
+        // upload must authenticate as WordPress, not as WooCommerce.
+        let expected = format!(
+            "Basic {}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                "shopadmin:abcd efgh ijkl mnop".as_bytes()
+            )
         );
+        let wc_auth = format!(
+            "Basic {}",
+            base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                "ck_test_key:cs_test_secret".as_bytes()
+            )
+        );
+        let authorization = headers
+            .iter()
+            .find(|(name, _)| name.as_str() == "Authorization")
+            .map(|(_, value)| value.as_str())
+            .unwrap_or_default();
+        assert_eq!(
+            authorization, expected,
+            "the upload must carry the WordPress credentials: {headers:?}"
+        );
+        assert_ne!(
+            authorization, wc_auth,
+            "the WooCommerce consumer key must not be sent to wp/v2"
+        );
+    }
+
+    #[test]
+    fn media_upload_requires_wordpress_credentials() {
+        // Without the username / Application Password pair the call must
+        // fail with guidance instead of sending the consumer key at wp/v2
+        // (WordPress would answer `invalid_username`).
+        let ctx = TestContext::new()
+            .with_response(json!({ "id": 7 }))
+            .without_wp_secrets();
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let payload: &[u8] = b"\xff\xd8\xff\xe0jpeg-bytes";
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, payload);
+        let err = plugin
+            .call(
+                "store.media.upload",
+                serde_json::to_string(&json!({
+                    "filename": "photo.jpg",
+                    "mime_type": "image/jpeg",
+                    "data_base64": encoded,
+                }))
+                .unwrap()
+                .as_bytes(),
+            )
+            .unwrap_err();
+        match err {
+            PluginError::InvalidInput { reason, .. } => {
+                assert!(
+                    reason.contains("wp_username"),
+                    "the error must point at the settings fields: {reason}"
+                );
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        // Nothing may reach the network without credentials.
+        let ctx = plugin.context;
+        assert!(ctx.requests.is_empty(), "no request without credentials");
     }
 
     #[test]
@@ -1819,15 +2006,63 @@ mod tests {
             "the page has to know a key exists to draw it as set"
         );
         assert_eq!(
+            value["wp_username_set"],
+            json!(true),
+            "the WordPress username feeds its own field label"
+        );
+        assert_eq!(
+            value["wp_app_password_set"],
+            json!(true),
+            "the Application Password feeds its own field label"
+        );
+        assert_eq!(
+            value["media_upload_ready"],
+            json!(true),
+            "both WordPress credentials present means uploads can work"
+        );
+        assert_eq!(
             value["secrets"]["consumer_key"],
             json!("wc_consumer_key"),
             "the shell writes to the Keystore and must be told the entry name"
+        );
+        assert_eq!(
+            value["secrets"]["wp_username"],
+            json!("wp_username"),
+            "the shell writes the WordPress username to its own Keystore entry"
+        );
+        assert_eq!(
+            value["secrets"]["wp_app_password"],
+            json!("wp_app_password"),
+            "the shell writes the Application Password to its own Keystore entry"
         );
 
         // Presence only: neither secret may appear anywhere in the payload.
         let text = String::from_utf8_lossy(&out);
         assert!(!text.contains("ck_"), "consumer key leaked: {text}");
         assert!(!text.contains("cs_"), "consumer secret leaked: {text}");
+        assert!(
+            !text.contains("shopadmin") && !text.contains("abcd efgh"),
+            "WordPress credentials leaked: {text}"
+        );
+    }
+
+    #[test]
+    fn settings_reports_missing_wordpress_credentials() {
+        // The page draws the fields as unset until the operator fills them
+        // in, so a missing Keystore entry has to read back as `false`.
+        let ctx = TestContext::new().without_wp_secrets();
+        let mut plugin = StoreWooPlugin::new(ctx);
+        plugin
+            .call(
+                "store.configure",
+                br#"{"base_url":"https://shop.example.com"}"#,
+            )
+            .unwrap();
+        let out = plugin.call("store.settings", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["wp_username_set"], json!(false));
+        assert_eq!(value["wp_app_password_set"], json!(false));
+        assert_eq!(value["media_upload_ready"], json!(false));
     }
 
     #[test]
