@@ -23,6 +23,21 @@ WASM)، **پل سرویس** (`host_call_service` + `Capability::Service`) با �
 از مسیر پل، با گیت تأیید دو مرحله‌ای برای ابزارهای نوشتنی). بقیه نقشه
 در انتظار است.
 
+**مدیریت پلاگین در زمان اجرا:** `PluginRouter` حالا بدون بیلد دوباره و بدون
+ری‌استارت، بسته‌ها را نصب/حذف/فعال/غیرفعال/بارگذاری مجدد می‌کند. `GET /plugins`
+وضعیت واقعی هر بسته را برمی‌گرداند (`loaded` / `disabled` / `failed` همراه با
+نسخه و خطای بارگذاری) و مسیرهای `POST /plugins/install` (از `archive_base64`،
+`url` یا `dir`)، `POST /plugins/reload`، `POST /plugins/{id}/enable|disable` و
+`DELETE /plugins/{id}` روی پل HTTP اضافه شدند. خطای یک بسته (مانیفست خراب یا نبود
+wasm) دیگر بوت را متوقف نمی‌کند؛ همان بسته با وضعیت `failed` گزارش می‌شود و سرور
+حتی با صفر پلاگین بالا می‌آید تا نصب/تعمیر از همان مسیر انجام شود. همین عملیات
+به‌صورت سرویس میزبان `plugin` (`plugin.list` / `plugin.install` /
+`plugin.uninstall` / `plugin.enable` / `plugin.disable` / `plugin.reload`) روی
+پل سرویس منتشر شد تا ایجنت هم از طریق `tool.call` به آن برسد. در پوستهٔ Kotlin،
+صفحهٔ پلاگین‌ها وضعیت و خطا را نشان می‌دهد و دکمه‌های فعال/غیرفعال، حذف، نصب از
+URL و reload دارد؛ بسته‌های همراه APK هم فقط یک‌بار (با نشانگر `.shipped`)
+استخراج می‌شوند تا نصب/به‌روزرسانی/حذف زمان اجرا با ری‌استارت از بین نرود.
+
 ---
 
 ## ۰. اصل حاکم: هسته فقط رجیستری است
@@ -147,7 +162,7 @@ rust-ai-shop/
 |---|---|---|
 | ۰ | Scaffold: workspace، `kernel` با رجیستری سرویس/پلاگین + تست‌های واحد، `host` که یک manifest داخلی را ثبت می‌کند، CI | CI سبز؛ `cargo test -p kernel` |
 | ۱ | `kernel` نهایی: نسخه‌بندی، حل وابستگی، capability، رویدادهای چرخهٔ عمر، تست معماری | هیچ وابستگی سنگین در kernel؛ تست حل تعارض نسخه |
-| ۲ | `host`: loader، manifest (TOML)، نصب از پوشه/URL، enable/disable، rollback، لاگ | نصب/حذف یک پلاگین بدون بیلد host |
+| ۲ | 🔶 `host`: loader، manifest (TOML)، نصب از پوشه/URL، enable/disable، rollback، لاگ؛ مدیریت زمان اجرا از پل HTTP و سرویس `plugin` (نصب/حذف/فعال/غیرفعال/reload، جداسازی بستهٔ خراب، بوت با صفر پلاگین) | نصب/حذف/تغییر وضعیت یک پلاگین بدون بیلد host و بدون ری‌استارت؛ تأیید end-to-end روی دستگاه/APK در انتظار CI |
 | ۳ | ✅ `runtime-wasm` (extism) + host functionهای لاگ، kv، http محدود + پلاگین نمونه `hello` | پلاگین WASM اجرا و تست می‌شود |
 | ۴ | ✅ `runtime-native`: مدیریت sidecar با manifest امضاشده | یک sidecar آزمایشی نصب/اجرا/توقف |
 | ۵ | ✅ `config` + `storage-sqlite` + trait `Secrets` (اتصال Keystore در فاز ۶ با `host-android`) | دادهٔ ماندگار و کلید امن |
