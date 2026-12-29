@@ -242,9 +242,11 @@ filesDir/
 1. **دسترسی واقعی فایل (host function `fs` در موتور native Rust):** هیچ پلاگین/WASM مستقیماً به دیسک دسترسی ندارد. `fs` با scope صریح (مثلاً `workspace`، `ui`، `plugins`، `core`، `uploads`) کار می‌کند؛ canonicalize مسیر، جلوگیری از `..`/symlink escape، نوشتن اتمیک (`tmp`+rename)، quota و لاگ. روی اندروید ریشه‌ها داخل `filesDir` هستند (حافظهٔ خصوصی اپ، بدون مجوز حافظه)؛ روی سرور/دسکتاپ از `--workspace`.
 2. **پلاگین `tool-fs` (WASM، از کاتالوگ):** همهٔ ابزارهای مدیریت فایل را به ایجنت می‌دهد: `fs.read`، `fs.write`، `fs.edit`، `fs.list`، `fs.search`، `fs.mkdir`، `fs.move`، `fs.copy`، `fs.delete`، `fs.stat`؛ و routeهای `/files/*` روی شاهراه HTTP برای صفحهٔ «فایل‌ها» در UI (مرور، خواندن، ویرایش، آپلود/دانلود، حذف). خواندن آزاد در scope، نوشتن با `fs` grant، `delete`/بازنویسی با تأیید دو مرحله‌ای و لاگ. ارتقای قابلیت‌ها/اضافه‌کردن ابزار جدید = آپدیت پلاگین از کاتالوگ، بدون APK.
 3. **صفحهٔ «فایل‌ها» در UI (Preact):** فقط از `/files/*` روی شاهراه استفاده می‌کند؛ هیچ کد Kotlin ندارد.
-4. **Kotlin فقط برای کارهای سیستمی‌ای که JS/WASM نمی‌توانند:** انتخاب پوشه/فایل بیرونی با SAF (`ACTION_OPEN_DOCUMENT_TREE`/`ACTION_OPEN_DOCUMENT`) و دادن grant موقت به‌عنوان یک root به موتور، به‌اشتراک‌گذاری/باز کردن با سایر اپ‌ها، ذخیره در Downloads با MediaStore و انتخابگر تصویر برای آپلود. این پل نازک (`android.fs.pick`/`android.fs.share`) است، نه مدیر فایل؛ هیچ منطق دامنه/فهرست/جست‌وجو در Kotlin نیست.
+4. **Kotlin فقط برای کارهای سیستمی‌ای که JS/WASM نمی‌توانند:** انتخاب پوشه/فایل بیرونی با SAF (`ACTION_OPEN_DOCUMENT_TREE`/`ACTION_OPEN_DOCUMENT`) و دادن grant موقت به‌عنوان یک root به موتور، به‌اشتراک‌گذاری/باز کردن با سایر اپ‌ها، ذخیره در Downloads با MediaStore و انتخابگر تصویر برای آپلود. این پل نازک (`android.fs.pick`/`android.fs.share`/`android.fs.export`) است، نه مدیر فایل؛ هیچ منطق دامنه/فهرست/جست‌وجو در Kotlin نیست.
 5. **چرا Kotlin نه:** اگر منطق فایل در Kotlin باشد، پلاگین WASM/ایجنت بدون JNI→Kotlin→Rust نمی‌تواند از آن استفاده کند؛ شاهراه واحد می‌شکند، تست‌پذیر نیست، فقط اندروید است و با بسته‌های کاتالوگ آپدیت نمی‌شود. Kotlin قفل‌شده در APK است و اصل ویرایش‌پذیری ایجنت را نقض می‌کند.
 6. **وضعیت فعلی کد:** پلاگین WASM `plugins/tool-fs` فعلاً `fs.read`/`fs.write` را دارد و host function `fs` در موتور هست؛ نسخهٔ native غنی‌تر (`crates/host/src/tool_fs.rs` با `list/search/edit/delete`) باید به پلاگین منتقل/تکمیل شود تا منبع حقیقت یکی باشد. `filesDir/ui` برای ویرایش UI توسط ایجنت همچنان از ابزارهای `ui.*` (فاز ۱۵) و scope `ui` استفاده می‌کند، نه `tool-fs` آزاد.
+7. **خروجی به `/sdcard/Download`:** در UI دکمهٔ «ذخیره در Downloads» → `POST /files/export` روی شاهراه (فقط با اقدام/تأیید کاربر) → host function `fs.export` در موتور native → JNI upcall به `AndroidBridge.exportToDownloads(name, mime, bytes)`. اندروید ۱۰+ (API 29+) با `MediaStore.Downloads` در `Download/rustaishop/` می‌نویسد (بدون مجوز حافظه)؛ اندروید ۹ و پایین‌تر با `WRITE_EXTERNAL_STORAGE`؛ اختیاری: SAF `OPEN_DOCUMENT_TREE` برای انتخاب پوشهٔ دلخواه. `MANAGE_EXTERNAL_STORAGE` استفاده نمی‌شود.
+8. **فایل از محیط هارنس چطور به گوشی می‌رسد:** اگر هارنس/ایجنت روی گوشی است، فایل همان‌جا در `filesDir/workspace` است و مستقیم export می‌شود؛ اگر هارنس روی سرور/دسکتاپ جداست، فایل را از طریق HTTPS (API/آرتیفکت هارنس) در دسترس بگذار و در اپ با `POST /files/import` (دانلود با host function `http` و allowlist) وارد workspace کن، بعد export کن؛ یا در توسعه از `adb push` روی کامپیوتر متصل استفاده کن.
 
 ## ۴. مراحل
 
@@ -382,6 +384,28 @@ filesDir/
 - هر سه سناریوی تست end-to-end موفق باشند.
 - APK نهایی حداقلی باشد و هیچ کد قابل‌ویرایشی داخلش نباشد.
 - مستندات کامل و CI سبز باشد.
+
+#### فاز ۲۰ — مدیریت فایل در اپ و خروجی به `/sdcard/Download`
+
+**هدف:** صفحهٔ «فایل‌ها» در UI + ابزارهای ایجنت + خروجی امن به Download گوشی؛ همه از شاهراه HTTP و با پل نازک Kotlin برای MediaStore/SAF.
+
+**کارها:**
+1. تکمیل پلاگین WASM `plugins/tool-fs`: ابزارهای `fs.list/read/write/edit/search/mkdir/move/copy/delete/stat` روی host function `fs` با scope؛ routeهای `/files/*` روی شاهراه: `GET /files` (فهرست)، `GET /files/content`، `PUT /files/content`، `POST /files/upload`، `POST /files/mkdir|move|copy|import`، `DELETE /files`، `POST /files/export`. نوشتن/حذف/export با تأیید و لاگ.
+2. صفحهٔ «فایل‌ها» در `ui/`: مرور پوشه‌ها، پیش‌نمایش/ویرایش متن، آپلود/دانلود، جست‌وجو، دکمهٔ «ذخیره در Downloads» برای فایل انتخاب‌شده؛ فقط `fetch` به `/files/*`، بدون کد Kotlin.
+3. پل خروجی اندروید: host function `fs.export` (با capability و اقدام صریح کاربر) → JNI upcall به `AndroidBridge.exportToDownloads(name, mime, bytes)`:
+   - API 29+: `MediaStore.Downloads` با `RELATIVE_PATH = Download/rustaishop/` (بدون مجوز حافظه، بدون `MANAGE_EXTERNAL_STORAGE`)؛
+   - API ≤28: نوشتن در `Environment.DIRECTORY_DOWNLOADS` با مجوز `WRITE_EXTERNAL_STORAGE`؛
+   - اختیاری: SAF `OPEN_DOCUMENT_TREE` برای انتخاب پوشهٔ دلخواه کاربر (grant پایدار).
+   - نام فایل sanitize شود؛ پیام موفقیت/خطا به UI برگردد و در لاگ ثبت شود.
+4. ورود فایل از هارنس: هارنس روی گوشی → فایل در `filesDir/workspace` و مستقیم export؛ هارنس روی سرور/دسکتاپ → فایل با HTTPS در دسترس، `POST /files/import` با allowlist آن را وارد workspace می‌کند، سپس export؛ یا در توسعه `adb push` از کامپیوتر به `/sdcard/Download/`.
+5. تست‌ها: export روی API 29+ و 28، رد مسیرهای غیرمجاز، رد export بدون تأیید، عدم استفاده از `MANAGE_EXTERNAL_STORAGE`.
+
+**ویرایش‌پذیری ایجنت (پایان فاز):** ابزارها و routeهای `/files/*` از پلاگین `tool-fs` قابل خواندن/نوشتن/حذف/جست‌وجو و export هستند؛ صفحهٔ فایل‌ها بخشی از `ui/` است و با `ui.*` ویرایش می‌شود؛ پل Kotlin فقط MediaStore/SAF را انجام می‌دهد و منطق فایل ندارد.
+
+**معیار پذیرش:**
+- در اپ یک فایل از workspace انتخاب می‌شود و با دکمهٔ «ذخیره در Downloads» در `/sdcard/Download/rustaishop/` (نمایش در Files) دیده می‌شود.
+- ایجنت می‌تواند فایل را در workspace بسازد/ویرایش کند و UI آن را ببیند و export کند؛ فایل خراب/غیرمجاز رد می‌شود.
+- `tool-fs` از کاتالوگ آپدیت می‌شود و اضافه‌کردن ابزار فایل جدید نیاز به APK ندارد.
 
 ## ۵. مدل امنیت
 
