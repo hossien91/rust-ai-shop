@@ -50,6 +50,10 @@ import java.util.concurrent.TimeUnit
  * - GET  /v1/models              (Bearer)
  * - POST /v1/chat/completions    (Bearer; OpenAI-shaped; `stream:true`
  *                                 yields `text/event-stream` SSE frames)
+ * - GET  /plugins                (Bearer; installed plugins + status)
+ * - POST /plugins/install, POST /plugins/reload,
+ *   POST /plugins/{id}/enable|disable, DELETE /plugins/{id}
+ *                                 (Bearer; runtime plugin management, no APK rebuild)
  * - GET|POST|PUT|DELETE /products, /products/{id}, /orders, /orders/{id},
  *   /inventory/{id}, /categories  (store-woo plugin routes; writes gated)
  *
@@ -372,16 +376,66 @@ class ApiClient(
         }
 
     /**
-     * `GET /plugins` — every plugin the host loaded, the roles it provides
-     * and the tools it answers to.
-     *
-     * "Loaded" is the only status the host can verify over HTTP: the
-     * registry's started/stopped/failed lifecycle lives in `host::ops` and
-     * has no route yet, so this reports what is true rather than a state it
-     * cannot read.
+     * `GET /plugins` — every installed plugin with its status (`loaded`,
+     * `disabled` or `failed`), the roles it provides and the tools it
+     * answers to.
      */
     suspend fun plugins(): CallResult<PluginsState> = withContext(Dispatchers.IO) {
         val request = authedRequest("/plugins").get().build()
+        try {
+            client.newCall(request).execute().use { resp ->
+                val text = resp.body?.string().orEmpty()
+                val root = resp.parseJsonOrNull(text)
+                if (resp.code !in 200..299) {
+                    return@use CallResult.Error(httpError(resp.code, root?.errorText()))
+                }
+                val result = root?.get("result")
+                    ?: return@use CallResult.Error(ApiError.InvalidResponse("پاسخ نامعتبر از سرور."))
+                CallResult.Ok(json.decodeFromJsonElement(PluginsState.serializer(), result))
+            }
+        } catch (e: IOException) {
+            CallResult.Error(ApiError.Network(e.toUserMessage()))
+        }
+    }
+
+    /**
+     * `POST /plugins/install` — install or update a bundle from an https
+     * URL. Returns the refreshed plugin list.
+     */
+    suspend fun installPluginFromUrl(
+        url: String,
+        overwrite: Boolean = false,
+    ): CallResult<PluginsState> {
+        val body = buildJsonObject {
+            put("url", url)
+            put("overwrite", overwrite)
+        }
+        return pluginMutation("/plugins/install", "POST", body.toString())
+    }
+
+    /** `POST /plugins/reload` — re-scan the plugins directory without a restart. */
+    suspend fun reloadPlugins(): CallResult<PluginsState> =
+        pluginMutation("/plugins/reload", "POST", "{}")
+
+    /** `POST /plugins/{id}/enable` or `/disable` — persisted and hot-reloaded. */
+    suspend fun setPluginEnabled(id: String, enabled: Boolean): CallResult<PluginsState> =
+        pluginMutation("/plugins/$id/${if (enabled) "enable" else "disable"}", "POST", "{}")
+
+    /** `DELETE /plugins/{id}` — back up (when versioned) and remove a plugin. */
+    suspend fun uninstallPlugin(id: String): CallResult<PluginsState> =
+        pluginMutation("/plugins/$id", "DELETE", null)
+
+    /** Shared request/response handling for the `/plugins/...` mutations. */
+    private suspend fun pluginMutation(
+        path: String,
+        method: String,
+        body: String?,
+    ): CallResult<PluginsState> = withContext(Dispatchers.IO) {
+        val builder = authedRequest(path)
+        val request = when (method) {
+            "DELETE" -> builder.delete().build()
+            else -> builder.post((body ?: "{}").toRequestBody(JSON_MEDIA)).build()
+        }
         try {
             client.newCall(request).execute().use { resp ->
                 val text = resp.body?.string().orEmpty()

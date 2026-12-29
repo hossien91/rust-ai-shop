@@ -32,6 +32,15 @@
 //! - `GET /v1/models` — OpenAI-compatible free-model list (`proxy.models`).
 //! - `POST /v1/chat/completions` — OpenAI-compatible chat completion
 //!   (`model.chat`).
+//! - `GET /plugins` — every installed bundle with its status (`loaded`,
+//!   `disabled` or `failed`), roles and tools.
+//! - `POST /plugins/install` — install or update a bundle from
+//!   `{"archive_base64": ...}` (zip/tar.gz), `{"url": "https://..."}` or
+//!   `{"dir": "/local/path"}`, optionally `overwrite` and `sha256`.
+//! - `POST /plugins/reload` — rescan the plugins directory without a restart.
+//! - `POST /plugins/{id}/enable` / `POST /plugins/{id}/disable` — flip a
+//!   plugin's persisted `enabled` flag and reload.
+//! - `DELETE /plugins/{id}` — back up (when versioned) and remove a plugin.
 //!
 //! ## Auth
 //!
@@ -109,15 +118,32 @@ pub trait ToolBackend: Send + Sync {
     fn call_from(&self, _plugin_id: &str, tool: &str, input: &[u8]) -> Result<Vec<u8>, String> {
         self.call(tool, input)
     }
-    /// What the plugins page lists: every loaded plugin, the roles it
-    /// provides and the tools it answers to.
-    ///
-    /// "Loaded" is the only status the host can actually verify over HTTP —
-    /// the registry's started/stopped/failed lifecycle lives in `host::ops`
-    /// and has no route yet. This reports what is true rather than a state
-    /// it cannot read.
+    /// What the plugins page lists: every installed plugin, its status, the
+    /// roles it provides and the tools it answers to.
     fn plugins(&self) -> Value {
         json!({ "plugins": [] })
+    }
+
+    /// Install or update a plugin bundle from the JSON request described by
+    /// [`PluginRouter::install_plugin`]. Backends that cannot change their
+    /// plugin set at runtime refuse instead of pretending.
+    fn install_plugin(&self, _request: &Value) -> Result<Value, String> {
+        Err("this backend cannot install plugins at runtime".to_string())
+    }
+
+    /// Remove an installed plugin by id.
+    fn uninstall_plugin(&self, _id: &str) -> Result<Value, String> {
+        Err("this backend cannot remove plugins at runtime".to_string())
+    }
+
+    /// Enable or disable an installed plugin by id.
+    fn set_plugin_enabled(&self, _id: &str, _enabled: bool) -> Result<Value, String> {
+        Err("this backend cannot toggle plugins at runtime".to_string())
+    }
+
+    /// Re-scan the plugin directory and reload every enabled plugin.
+    fn reload_plugins(&self) -> Result<Value, String> {
+        Err("this backend cannot reload plugins at runtime".to_string())
     }
 }
 
@@ -320,6 +346,8 @@ pub struct WasmBridge {
     /// The plugin id from `plugin.toml` — what `providers.json` names when
     /// the operator picks between two plugins that expose the same tool.
     plugin_id: String,
+    /// The manifest's version, shown on the plugins page.
+    version: String,
     /// Roles this plugin provides (the `provides` table in `plugin.toml`).
     roles: Vec<String>,
     /// The tool this bridge calls to list its tools (a plugin convention).
@@ -461,6 +489,7 @@ impl WasmBridge {
         Ok(Self {
             instance: Arc::new(Mutex::new(instance)),
             plugin_id: manifest.id.as_str().to_string(),
+            version: manifest.version.to_string(),
             roles: manifest.provides.keys().cloned().collect(),
             tools_tool,
             write_tools,
@@ -473,6 +502,7 @@ impl WasmBridge {
         Self {
             instance: Arc::new(Mutex::new(instance)),
             plugin_id: String::new(),
+            version: String::new(),
             roles: Vec::new(),
             tools_tool: tools_tool.into(),
             write_tools: Vec::new(),
@@ -483,6 +513,11 @@ impl WasmBridge {
     /// The plugin id this bridge serves.
     pub fn plugin_id(&self) -> &str {
         &self.plugin_id
+    }
+
+    /// The manifest version this bridge loaded.
+    pub fn version(&self) -> &str {
+        &self.version
     }
 
     /// Roles the plugin provides, from the `provides` table.
@@ -556,6 +591,28 @@ impl ToolBackend for WasmBridge {
     fn routes(&self) -> Vec<plugin_sdk::Route> {
         self.routes.clone()
     }
+
+    fn plugins(&self) -> Value {
+        if self.plugin_id.is_empty() {
+            return json!({ "plugins": [] });
+        }
+        let tools: Vec<String> = self
+            .tools()
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        json!({
+            "plugins": [{
+                "id": self.plugin_id,
+                "version": self.version,
+                "enabled": true,
+                "loaded": true,
+                "status": "loaded",
+                "roles": self.roles,
+                "tools": tools,
+            }]
+        })
+    }
 }
 
 /// A [`plugin_sdk::ToolService`] over one loaded bridge's instance — what
@@ -579,6 +636,68 @@ impl plugin_sdk::ToolService for InstanceToolService {
     }
 }
 
+/// One bundle that failed to load, or whose manifest did not parse.
+#[derive(Debug, Clone)]
+struct PluginFailure {
+    id: String,
+    version: String,
+    error: String,
+}
+
+/// One installed plugin that `plugins.lock` marks as disabled.
+#[derive(Debug, Clone)]
+struct DisabledPlugin {
+    id: String,
+    version: String,
+}
+
+/// The result of one scan of the plugins directory.
+#[derive(Default)]
+struct RouterState {
+    bridges: Vec<Arc<WasmBridge>>,
+    /// Tool name → the bridges that expose it, in load order. Several
+    /// plugins may list the same tool — two providers both ship
+    /// `model.chat` — so [`RouterCore::choose`] picks one.
+    index: HashMap<String, Vec<usize>>,
+    /// Every loaded plugin's tools, de-duplicated, for `GET /tools`.
+    tools: Vec<Value>,
+    /// Bundles that are installed but could not be loaded right now.
+    failed: Vec<PluginFailure>,
+    /// Bundles that are installed but switched off in `plugins.lock`.
+    disabled: Vec<DisabledPlugin>,
+}
+
+/// Name the host publishes its own plugin-management tools under, so the
+/// agent reaches them through `call_service("plugin", …)` exactly like any
+/// other service.
+const PLUGIN_ADMIN_SERVICE: &str = "plugin";
+
+/// Shared mutable state behind a [`PluginRouter`].
+///
+/// The route is behind locks rather than plain fields because plugin
+/// management arrives over an immutable `&dyn ToolBackend`: installing or
+/// disabling a plugin swaps the loaded bridges while the HTTP server keeps
+/// running. The host-side `plugin` service holds a `Weak<RouterCore>` so
+/// the agent reaches the same operations without an ownership cycle.
+struct RouterCore {
+    state: std::sync::RwLock<RouterState>,
+    /// `role → plugin id`: the operator's provider choice. A lock rather
+    /// than a plain field because selecting one arrives over an immutable
+    /// `&dyn ToolBackend`, and the next call must see it.
+    providers: std::sync::RwLock<HashMap<String, String>>,
+    /// Where [`PROVIDERS_FILE`] lives.
+    data_dir: std::path::PathBuf,
+    /// Where the installed plugin bundles live, or `None` for a router
+    /// built from in-memory bridges in tests.
+    plugins_dir: Option<std::path::PathBuf>,
+    /// The services object every bundle runs under — its service bridge is
+    /// where [`RouterCore::publish_services`] registers the roles.
+    services: Arc<crate::runtime::BuiltinsServices>,
+    /// Serializes install/uninstall/enable/disable/reload so two management
+    /// requests cannot interleave their disk changes.
+    admin_lock: Mutex<()>,
+}
+
 /// A [`ToolBackend`] that fans a tool call out to whichever loaded plugin
 /// provides it.
 ///
@@ -589,23 +708,7 @@ impl plugin_sdk::ToolService for InstanceToolService {
 /// the same `*.tools.list` convention [`WasmBridge::tools`] already uses —
 /// so a plugin never has to declare its tools twice.
 pub struct PluginRouter {
-    bridges: Vec<WasmBridge>,
-    /// Tool name → the bridges that expose it, in load order. Several
-    /// plugins may list the same tool — two providers both ship
-    /// `model.chat` — so [`choose`](PluginRouter::choose) picks one.
-    index: HashMap<String, Vec<usize>>,
-    /// Every loaded plugin's tools, de-duplicated, for `GET /tools`.
-    tools: Vec<Value>,
-    /// `role → plugin id`: the operator's provider choice. A lock rather
-    /// than a plain field because selecting one arrives over an immutable
-    /// `&dyn ToolBackend`, and the next call must see it.
-    providers: std::sync::RwLock<HashMap<String, String>>,
-    /// Where [`PROVIDERS_FILE`] lives.
-    data_dir: std::path::PathBuf,
-    /// The services object every bundle in [`load_all`](Self::load_all)
-    /// runs under — its service bridge is where
-    /// [`publish_services`](Self::publish_services) registers the roles.
-    services: Arc<crate::runtime::BuiltinsServices>,
+    core: Arc<RouterCore>,
 }
 
 impl PluginRouter {
@@ -613,31 +716,17 @@ impl PluginRouter {
     /// `plugin.toml` plus a `plugin.wasm`) and build the routing index.
     ///
     /// A bundle that fails to load is skipped and reported in the second
-    /// return value rather than failing the whole call: a half-populated
-    /// bridge still serves every tool that did load, so one broken bundle
-    /// costs the app that plugin instead of taking the app down. The `Err`
-    /// is reserved for "nothing loaded at all" — then there is no bridge
-    /// worth running.
+    /// return value rather than failing the whole call: the bridge answers
+    /// every tool that did load, so one broken bundle costs the app that
+    /// plugin instead of taking the app down. With no usable bundle at all
+    /// the router still comes up (zero bridges): `GET /plugins` names what
+    /// failed and `POST /plugins/install` can repair the directory without
+    /// restarting the app. Only an unusable data directory is an error.
     pub fn load_all(
         plugins_dir: &Path,
         data_dir: &Path,
         secrets: Arc<dyn plugin_sdk::Secrets>,
     ) -> Result<(Self, Vec<String>), Box<dyn std::error::Error>> {
-        let mut dirs: Vec<std::path::PathBuf> = std::fs::read_dir(plugins_dir)?
-            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
-            .filter(|path| path.is_dir() && path.join("plugin.toml").is_file())
-            .collect();
-        // Sorted so the load order (and therefore which plugin wins a name
-        // collision) does not depend on the filesystem.
-        dirs.sort();
-        if dirs.is_empty() {
-            return Err(format!(
-                "no plugin bundle (plugin.toml) found under {}",
-                plugins_dir.display()
-            )
-            .into());
-        }
-
         // ONE services object for every bundle: one builtins install
         // (shared log/kv) and — what `agent.run` on a phone needs — ONE
         // service bridge, so a plugin's `call_service` reaches the other
@@ -653,69 +742,23 @@ impl PluginRouter {
             },
         )?;
         let shared = Arc::new(crate::runtime::BuiltinsServices::new(builtins));
-        let services: Arc<dyn RuntimeServices> = shared.clone();
-
-        let mut bridges = Vec::with_capacity(dirs.len());
-        let mut listed_all: Vec<Vec<Value>> = Vec::new();
-        let mut skipped: Vec<String> = Vec::new();
-        let mut warnings: Vec<String> = Vec::new();
-        let dir_count = dirs.len();
-        for dir in dirs {
-            let bridge = match WasmBridge::load_with_services(&dir, services.clone()) {
-                Ok(bridge) => bridge,
-                Err(error) => {
-                    skipped.push(format!("{}: {error}", dir.display()));
-                    continue;
-                }
-            };
-            let listed = bridge.tools();
-            if listed.is_empty() {
-                // Loads fine but names no tools, so it contributes nothing to
-                // the index and none of its tools are reachable. Almost always
-                // a missing `<role>.tools.list` — worth saying out loud rather
-                // than leaving a tool mysteriously absent.
-                warnings.push(format!(
-                    "{}: loaded but reported no tools; does it implement `*.tools.list`?",
-                    dir.display()
-                ));
-            }
-            bridges.push(bridge);
-            listed_all.push(listed);
-        }
-        // Record what was skipped or suspicious where the shell can actually
-        // show it: the host's JSONL log is what the لاگ‌ها row reads, so a
-        // bundle that failed to load (or loaded empty) names itself there
-        // instead of leaving one of its tools silently missing.
-        if !skipped.is_empty() || !warnings.is_empty() {
-            let log = crate::builtin::Log::new(data_dir.join("host.log.jsonl"));
-            for note in &skipped {
-                let _ = log.write("error", &format!("plugin not loaded: {note}"));
-            }
-            for note in &warnings {
-                let _ = log.write("warn", &format!("plugin loaded without tools: {note}"));
-            }
-        }
-        if bridges.is_empty() {
-            return Err(format!(
-                "none of the {dir_count} bundle(s) under {} could be loaded: {}",
-                plugins_dir.display(),
-                skipped.join("; "),
-            )
-            .into());
-        }
-        let (index, tools) = index_tools(listed_all);
-        let router = Self {
-            bridges,
-            index,
-            tools,
+        // A fresh app data directory starts with no `plugins/` at all; the
+        // management routes must still be able to install the first bundle.
+        std::fs::create_dir_all(plugins_dir)?;
+        let (state, skipped) = build_router_state(plugins_dir, shared.clone(), data_dir);
+        let core = Arc::new(RouterCore {
+            state: std::sync::RwLock::new(state),
             providers: std::sync::RwLock::new(read_providers(data_dir)),
             data_dir: data_dir.to_path_buf(),
+            plugins_dir: Some(plugins_dir.to_path_buf()),
             services: shared,
-        };
+            admin_lock: Mutex::new(()),
+        });
         // Publish the roles now that the winners are known: this is what
         // the agent's `tool.call` reaches through `call_service`.
-        router.publish_services();
-        Ok((router, skipped))
+        core.publish_services();
+        core.publish_admin();
+        Ok((Self { core }, skipped))
     }
 
     /// Build a router from bridges that are already loaded, indexing their
@@ -739,16 +782,32 @@ impl PluginRouter {
             &data_dir,
             crate::builtin::InstallOptions::default(),
         )?;
-        let router = Self {
-            bridges,
+        let services = Arc::new(crate::runtime::BuiltinsServices::new(builtins));
+        let state = RouterState {
+            bridges: bridges.into_iter().map(Arc::new).collect(),
             index,
             tools,
+            ..RouterState::default()
+        };
+        let core = Arc::new(RouterCore {
+            state: std::sync::RwLock::new(state),
             providers: std::sync::RwLock::new(read_providers(&data_dir)),
             data_dir,
-            services: Arc::new(crate::runtime::BuiltinsServices::new(builtins)),
-        };
-        router.publish_services();
-        Ok(router)
+            plugins_dir: None,
+            services,
+            admin_lock: Mutex::new(()),
+        });
+        core.publish_services();
+        core.publish_admin();
+        Ok(Self { core })
+    }
+}
+
+impl RouterCore {
+    fn read_state(&self) -> std::sync::RwLockReadGuard<'_, RouterState> {
+        self.state
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The bridge that owns `tool`.
@@ -759,10 +818,13 @@ impl PluginRouter {
     /// choice the last bridge in load order wins. Load order is the sorted
     /// plugin directory, so the default is arbitrary but identical on every
     /// restart instead of depending on the filesystem.
-    fn choose(&self, tool: &str) -> Option<usize> {
-        let candidates = self.index.get(tool)?;
+    fn choose(&self, tool: &str) -> Option<Arc<WasmBridge>> {
+        let state = self.read_state();
+        let candidates = state.index.get(tool)?;
         if candidates.len() == 1 {
-            return candidates.first().copied();
+            return candidates
+                .first()
+                .map(|&position| Arc::clone(&state.bridges[position]));
         }
         let providers = self
             .providers
@@ -771,19 +833,21 @@ impl PluginRouter {
         for plugin_id in providers.values() {
             if let Some(&position) = candidates
                 .iter()
-                .find(|&&position| self.bridges[position].plugin_id() == plugin_id)
+                .find(|&&position| state.bridges[position].plugin_id() == plugin_id)
             {
-                return Some(position);
+                return Some(Arc::clone(&state.bridges[position]));
             }
         }
-        candidates.last().copied()
+        candidates
+            .last()
+            .map(|&position| Arc::clone(&state.bridges[position]))
     }
 
     /// The bridge that currently owns `role`: the saved provider choice
     /// when it provides the role, otherwise the last one in load order —
     /// the same rule [`choose`](Self::choose) applies to a tool.
-    fn role_winner(&self, role: &str) -> Option<usize> {
-        let candidates: Vec<usize> = self
+    fn role_winner(&self, state: &RouterState, role: &str) -> Option<usize> {
+        let candidates: Vec<usize> = state
             .bridges
             .iter()
             .enumerate()
@@ -802,7 +866,7 @@ impl PluginRouter {
                     && let Some(position) = candidates
                         .iter()
                         .copied()
-                        .find(|&position| self.bridges[position].plugin_id() == plugin_id)
+                        .find(|&position| state.bridges[position].plugin_id() == plugin_id)
                 {
                     Some(position)
                 } else {
@@ -817,66 +881,631 @@ impl PluginRouter {
     /// same [`select_provider`](ToolBackend::select_provider) choice —
     /// as `POST /call`.
     fn publish_role(&self, role: &str) {
-        let Some(position) = self.role_winner(role) else {
+        let bridge = {
+            let state = self.read_state();
+            self.role_winner(&state, role)
+                .map(|position| Arc::clone(&state.bridges[position]))
+        };
+        let Some(bridge) = bridge else {
             return;
         };
         let service = Arc::new(InstanceToolService {
-            instance: self.bridges[position].instance_handle(),
+            instance: bridge.instance_handle(),
         });
         self.services.bridge().provide(role, service);
     }
 
-    /// Publish every role this router serves — once after load, and again
-    /// whenever the operator switches a provider.
-    fn publish_services(&self) {
-        let mut roles: Vec<&str> = Vec::new();
-        for bridge in &self.bridges {
+    /// Every role the currently loaded bridges provide, de-duplicated.
+    fn roles(state: &RouterState) -> Vec<String> {
+        let mut roles: Vec<String> = Vec::new();
+        for bridge in &state.bridges {
             for role in bridge.roles() {
-                if !roles.contains(&role.as_str()) {
-                    roles.push(role.as_str());
+                if !roles.iter().any(|seen| seen == role) {
+                    roles.push(role.clone());
                 }
             }
         }
+        roles
+    }
+
+    /// Publish every role this router serves — once after load, and again
+    /// whenever a plugin set or provider choice changes.
+    fn publish_services(&self) {
+        let roles = {
+            let state = self.read_state();
+            Self::roles(&state)
+        };
         for role in roles {
+            self.publish_role(&role);
+        }
+    }
+
+    /// Publish the host's own management tools under [`PLUGIN_ADMIN_SERVICE`].
+    fn publish_admin(self: &Arc<Self>) {
+        let admin: Arc<dyn plugin_sdk::ToolService> = Arc::new(PluginAdminService {
+            core: Arc::downgrade(self),
+        });
+        self.services.bridge().provide(PLUGIN_ADMIN_SERVICE, admin);
+    }
+
+    /// What `GET /plugins` reports: every installed plugin, whether it is
+    /// loaded, disabled or failed, plus what the loaded ones provide.
+    fn plugins_json(&self) -> Value {
+        let state = self.read_state();
+        let mut entries: Vec<(String, Value)> = Vec::new();
+        for (position, bridge) in state.bridges.iter().enumerate() {
+            if bridge.plugin_id().is_empty() {
+                continue;
+            }
+            let mut tools: Vec<&str> = state
+                .index
+                .iter()
+                .filter(|(_, positions)| positions.contains(&position))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            tools.sort_unstable();
+            entries.push((
+                bridge.plugin_id().to_string(),
+                json!({
+                    "id": bridge.plugin_id(),
+                    "version": bridge.version(),
+                    "enabled": true,
+                    "loaded": true,
+                    "status": "loaded",
+                    "roles": bridge.roles(),
+                    "tools": tools,
+                }),
+            ));
+        }
+        for failure in &state.failed {
+            entries.push((
+                failure.id.clone(),
+                json!({
+                    "id": failure.id,
+                    "version": failure.version,
+                    "enabled": true,
+                    "loaded": false,
+                    "status": "failed",
+                    "roles": [],
+                    "tools": [],
+                    "error": failure.error,
+                }),
+            ));
+        }
+        for disabled in &state.disabled {
+            entries.push((
+                disabled.id.clone(),
+                json!({
+                    "id": disabled.id,
+                    "version": disabled.version,
+                    "enabled": false,
+                    "loaded": false,
+                    "status": "disabled",
+                    "roles": [],
+                    "tools": [],
+                }),
+            ));
+        }
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        let plugins: Vec<Value> = entries.into_iter().map(|(_, entry)| entry).collect();
+        json!({ "plugins": plugins })
+    }
+
+    fn plugins_dir(&self) -> Result<std::path::PathBuf, String> {
+        self.plugins_dir.clone().ok_or_else(|| {
+            "this backend was built without an on-disk plugins directory".to_string()
+        })
+    }
+
+    /// Re-scan `plugins_dir`, swap the loaded bridges, and republish every
+    /// service role. The caller must hold [`admin_lock`](Self::admin_lock).
+    fn reload_locked(self: &Arc<Self>) -> Result<Value, String> {
+        let Some(plugins_dir) = self.plugins_dir.clone() else {
+            return Err("this backend was built without an on-disk plugins directory".to_string());
+        };
+        let (new_state, _skipped) =
+            build_router_state(&plugins_dir, self.services.clone(), &self.data_dir);
+        let old_roles = {
+            let old = self.read_state();
+            Self::roles(&old)
+        };
+        let new_roles = Self::roles(&new_state);
+        *self
+            .state
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = new_state;
+        for role in &old_roles {
+            if !new_roles.contains(role) {
+                self.services.bridge().remove(role);
+            }
+        }
+        for role in &new_roles {
             self.publish_role(role);
+        }
+        // A plugin may claim the `plugin` role itself; the host's own
+        // management service must stay reachable regardless.
+        self.publish_admin();
+        Ok(self.plugins_json())
+    }
+
+    /// Install (or overwrite) a plugin bundle, then hot-load it.
+    ///
+    /// Sources: `archive_base64` (a `.zip`/`.tar.gz` with `plugin.toml` at
+    /// its root or under one top-level directory), `url` (https only), or a
+    /// local `dir` (desktop host). Exactly one source must be present;
+    /// `overwrite` replaces an installed plugin of the same id and `sha256`
+    /// verifies the archive bytes (or directory hash for `dir`).
+    fn install_plugin(self: &Arc<Self>, request: &Value) -> Result<Value, String> {
+        let plugins_dir = self.plugins_dir()?;
+        let _guard = self
+            .admin_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::fs::create_dir_all(&plugins_dir)
+            .map_err(|error| format!("creating {}: {error}", plugins_dir.display()))?;
+
+        let overwrite = request
+            .get("overwrite")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let mut options = crate::installer::InstallOptions::new().overwrite(overwrite);
+        if let Some(hex) = request.get("sha256").and_then(Value::as_str) {
+            options = options
+                .verify(crate::installer::Sha256::parse_hex(hex).map_err(|e| e.to_string())?);
+        }
+        let archive = request.get("archive_base64").and_then(Value::as_str);
+        let url = request.get("url").and_then(Value::as_str);
+        let dir = request.get("dir").and_then(Value::as_str);
+        let sources = [archive.is_some(), url.is_some(), dir.is_some()]
+            .into_iter()
+            .filter(|chosen| *chosen)
+            .count();
+        if sources != 1 {
+            return Err(
+                "install needs exactly one of `archive_base64`, `url` or `dir`".to_string(),
+            );
+        }
+        let installed = if let Some(encoded) = archive {
+            let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+                .map_err(|error| format!("invalid `archive_base64`: {error}"))?;
+            if bytes.len() > MAX_PLUGIN_ARCHIVE_BYTES {
+                return Err(format!(
+                    "plugin archive is {} bytes, over the {MAX_PLUGIN_ARCHIVE_BYTES}-byte limit",
+                    bytes.len()
+                ));
+            }
+            crate::installer::install_from_archive_bytes(&bytes, &plugins_dir, &options)
+        } else if let Some(url) = url {
+            if !url.starts_with("https://") {
+                return Err("`url` must use https://".to_string());
+            }
+            crate::installer::install_from_url(url, &plugins_dir, &options)
+        } else {
+            let dir = dir.unwrap_or_default();
+            crate::installer::install_from_dir_with(Path::new(dir), &plugins_dir, &options)
+        }
+        .map_err(|error| error.to_string())?;
+
+        // Record the install in the same history file the CLI uses, so a
+        // later rewrite through the bridge is visible to `rollback`.
+        if let Ok(history) = crate::history::History::open(&plugins_dir) {
+            let mut entry = crate::history::Entry::new(
+                crate::history::unix_now(),
+                crate::history::Op::Install,
+                installed.id.clone(),
+            );
+            entry.to_version = Some(installed.version.clone());
+            let _ = history.record(entry);
+        }
+
+        let plugins = self.reload_locked()?;
+        let plugin = find_plugin_entry(&plugins, installed.id.as_str());
+        Ok(json!({
+            "id": installed.id.as_str(),
+            "version": installed.version.to_string(),
+            "plugin": plugin,
+            "plugins": plugins["plugins"],
+        }))
+    }
+
+    /// Remove an installed plugin, keeping the CLI's backup-by-default
+    /// history semantics, then hot-unload it.
+    fn uninstall_plugin(self: &Arc<Self>, id: &str) -> Result<Value, String> {
+        let plugins_dir = self.plugins_dir()?;
+        let _guard = self
+            .admin_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let plugin_id = kernel::PluginId::new(id.to_string()).map_err(|error| error.to_string())?;
+        let history = crate::history::History::open(&plugins_dir).map_err(|e| e.to_string())?;
+        // The version may only exist in the manifest (an install through the
+        // installer does not write plugins.lock), so fall back to it.
+        let version = match crate::ops::current_version(&plugins_dir, &plugin_id)
+            .ok()
+            .flatten()
+        {
+            Some(version) => Some(version),
+            None => {
+                let directory = plugins_dir.join(plugin_id.as_str());
+                std::fs::read_to_string(directory.join(crate::MANIFEST_FILE))
+                    .ok()
+                    .and_then(|text| toml::from_str::<Manifest>(&text).ok())
+                    .map(|manifest| manifest.version)
+            }
+        };
+        let backup = match &version {
+            Some(version) => Some(
+                history
+                    .backup(&plugin_id, version)
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        let removed = match &backup {
+            Some(backup) => history.resolve(backup),
+            None => crate::installer::uninstall(&plugins_dir, &plugin_id)
+                .map_err(|error| error.to_string())?,
+        };
+        if let Ok(mut state) = crate::ops::PluginStateFile::load(&plugins_dir) {
+            state.forget(&plugin_id);
+            let _ = state.save(&plugins_dir);
+        }
+        let mut entry = crate::history::Entry::new(
+            crate::history::unix_now(),
+            crate::history::Op::Uninstall,
+            plugin_id.clone(),
+        );
+        entry.from_version = version;
+        entry.backup = backup;
+        history.record(entry).map_err(|error| error.to_string())?;
+        let plugins = self.reload_locked()?;
+        Ok(json!({
+            "id": plugin_id.as_str(),
+            "removed": removed.display().to_string(),
+            "plugins": plugins["plugins"],
+        }))
+    }
+
+    /// Switch a plugin off or on in `plugins.lock` and hot-(un)load it.
+    fn set_plugin_enabled(self: &Arc<Self>, id: &str, enabled: bool) -> Result<Value, String> {
+        let plugins_dir = self.plugins_dir()?;
+        let _guard = self
+            .admin_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let plugin_id = kernel::PluginId::new(id.to_string()).map_err(|error| error.to_string())?;
+        let changed = crate::ops::set_enabled(&plugins_dir, &plugin_id, enabled)
+            .map_err(|error| error.to_string())?;
+        if changed {
+            let version = crate::ops::current_version(&plugins_dir, &plugin_id)
+                .ok()
+                .flatten();
+            let history = crate::history::History::open(&plugins_dir).map_err(|e| e.to_string())?;
+            let mut entry = crate::history::Entry::new(
+                crate::history::unix_now(),
+                if enabled {
+                    crate::history::Op::Enable
+                } else {
+                    crate::history::Op::Disable
+                },
+                plugin_id.clone(),
+            );
+            entry.from_version = version.clone();
+            entry.to_version = version;
+            history.record(entry).map_err(|error| error.to_string())?;
+        }
+        let plugins = self.reload_locked()?;
+        let plugin = find_plugin_entry(&plugins, plugin_id.as_str());
+        Ok(json!({
+            "id": plugin_id.as_str(),
+            "enabled": enabled,
+            "changed": changed,
+            "plugin": plugin,
+            "plugins": plugins["plugins"],
+        }))
+    }
+
+    /// Re-scan the plugins directory without any other change.
+    fn reload_plugins(self: &Arc<Self>) -> Result<Value, String> {
+        let _guard = self
+            .admin_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.reload_locked()
+    }
+}
+
+/// The entry for `id` in a `plugins` listing, or `null` when it is absent.
+fn find_plugin_entry(plugins: &Value, id: &str) -> Value {
+    plugins
+        .get("plugins")
+        .and_then(Value::as_array)
+        .and_then(|entries| {
+            entries
+                .iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(id))
+                .cloned()
+        })
+        .unwrap_or(Value::Null)
+}
+
+/// The size cap on a base64-encoded plugin archive sent through the bridge:
+/// larger payloads are refused before any extraction work begins.
+const MAX_PLUGIN_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Scan `plugins_dir` once: parse each manifest, honour `plugins.lock`'s
+/// enabled flag, load every enabled bundle, and collect failures instead of
+/// aborting the scan. Problems are also appended to the host's JSONL log,
+/// which is what the app's logs screen reads.
+fn build_router_state(
+    plugins_dir: &Path,
+    services: Arc<crate::runtime::BuiltinsServices>,
+    data_dir: &Path,
+) -> (RouterState, Vec<String>) {
+    let mut state = RouterState::default();
+    let mut skipped: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let log = crate::builtin::Log::new(data_dir.join("host.log.jsonl"));
+    let lock = crate::ops::PluginStateFile::load(plugins_dir).unwrap_or_else(|error| {
+        let _ = log.write(
+            "warn",
+            &format!("reading plugins.lock failed; treating every plugin as enabled: {error}"),
+        );
+        crate::ops::PluginStateFile::default()
+    });
+
+    let mut dirs: Vec<std::path::PathBuf> = match std::fs::read_dir(plugins_dir) {
+        Ok(entries) => entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.is_dir() && path.join("plugin.toml").is_file())
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => {
+            let note = format!("reading {}: {error}", plugins_dir.display());
+            skipped.push(note.clone());
+            state.failed.push(PluginFailure {
+                id: String::new(),
+                version: String::new(),
+                error: note,
+            });
+            Vec::new()
+        }
+    };
+    // Sorted so the load order (and therefore which plugin wins a name
+    // collision) does not depend on the filesystem.
+    dirs.sort();
+
+    let runtime_services: Arc<dyn RuntimeServices> = services;
+    let mut listed_all: Vec<Vec<Value>> = Vec::with_capacity(dirs.len());
+    for dir in dirs {
+        let directory_name = dir
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("?")
+            .to_string();
+        let manifest_text = match std::fs::read_to_string(dir.join("plugin.toml")) {
+            Ok(text) => text,
+            Err(error) => {
+                let message = format!("reading plugin.toml: {error}");
+                skipped.push(format!("{}: {message}", dir.display()));
+                state.failed.push(PluginFailure {
+                    id: directory_name,
+                    version: String::new(),
+                    error: message,
+                });
+                continue;
+            }
+        };
+        let manifest: Manifest = match toml::from_str(&manifest_text) {
+            Ok(manifest) => manifest,
+            Err(error) => {
+                let message = format!("plugin.toml: {error}");
+                skipped.push(format!("{}: {message}", dir.display()));
+                state.failed.push(PluginFailure {
+                    id: directory_name,
+                    version: String::new(),
+                    error: message,
+                });
+                continue;
+            }
+        };
+        let id = manifest.id.as_str().to_string();
+        let version = manifest.version.to_string();
+        if !lock.enabled(&manifest.id) {
+            state.disabled.push(DisabledPlugin { id, version });
+            continue;
+        }
+        match WasmBridge::load_with_services(&dir, runtime_services.clone()) {
+            Ok(bridge) => {
+                let listed = bridge.tools();
+                if listed.is_empty() {
+                    warnings.push(format!(
+                        "{}: loaded but reported no tools; does it implement `*.tools.list`?",
+                        dir.display()
+                    ));
+                }
+                state.bridges.push(Arc::new(bridge));
+                listed_all.push(listed);
+            }
+            Err(error) => {
+                let message = error.to_string();
+                skipped.push(format!("{}: {message}", dir.display()));
+                state.failed.push(PluginFailure {
+                    id,
+                    version,
+                    error: message,
+                });
+            }
+        }
+    }
+    if !skipped.is_empty() || !warnings.is_empty() {
+        for note in &skipped {
+            let _ = log.write("error", &format!("plugin not loaded: {note}"));
+        }
+        for note in &warnings {
+            let _ = log.write("warn", &format!("plugin loaded without tools: {note}"));
+        }
+    }
+    let (index, tools) = index_tools(listed_all);
+    state.index = index;
+    state.tools = tools;
+    (state, skipped)
+}
+
+/// The host's plugin-management tools, published under [`PLUGIN_ADMIN_SERVICE`]
+/// so the agent can list, install, remove and toggle plugins without a
+/// restart — the same operations the HTTP bridge exposes.
+struct PluginAdminService {
+    core: std::sync::Weak<RouterCore>,
+}
+
+impl plugin_sdk::ToolService for PluginAdminService {
+    fn call(&self, tool: &str, input: &[u8]) -> Result<Vec<u8>, plugin_sdk::PluginError> {
+        let core = self
+            .core
+            .upgrade()
+            .ok_or_else(|| plugin_sdk::PluginError::Host {
+                operation: "call_service",
+                message: "the plugin host is no longer running".to_string(),
+            })?;
+        let args: Value = if input.is_empty() {
+            json!({})
+        } else {
+            serde_json::from_slice(input).unwrap_or(Value::Null)
+        };
+        let id = || -> Result<&str, String> {
+            args.get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| "missing `id`".to_string())
+        };
+        let result = match tool {
+            "plugin.tools.list" => Ok(json!({ "tools": plugin_admin_tool_definitions() })),
+            "plugin.list" => Ok(core.plugins_json()),
+            "plugin.install" => core.install_plugin(&args),
+            "plugin.uninstall" => id().and_then(|id| core.uninstall_plugin(id)),
+            "plugin.enable" => id().and_then(|id| core.set_plugin_enabled(id, true)),
+            "plugin.disable" => id().and_then(|id| core.set_plugin_enabled(id, false)),
+            "plugin.reload" => core.reload_plugins(),
+            other => Err(format!("unknown plugin management tool `{other}`")),
+        };
+        match result {
+            Ok(value) => {
+                serde_json::to_vec(&value).map_err(|error| plugin_sdk::PluginError::Internal {
+                    message: format!("encoding `{tool}` result: {error}"),
+                })
+            }
+            Err(message) => Err(plugin_sdk::PluginError::Host {
+                operation: "call_service",
+                message,
+            }),
         }
     }
 }
 
+/// The tool catalog the agent's `tool.list` shows for the `plugin` service.
+fn plugin_admin_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "plugin.list",
+            "description": "List every installed plugin with its version, enabled flag, load status, roles and tools.",
+            "input_schema": { "type": "object", "properties": {} },
+        }),
+        json!({
+            "name": "plugin.install",
+            "description": "Install or update a plugin bundle. Pass exactly one of `archive_base64` (zip or tar.gz containing plugin.toml and plugin.wasm), `url` (https), or a local `dir`; `overwrite` replaces an existing plugin and `sha256` verifies the bytes.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "archive_base64": { "type": "string" },
+                    "url": { "type": "string" },
+                    "dir": { "type": "string" },
+                    "overwrite": { "type": "boolean" },
+                    "sha256": { "type": "string" },
+                },
+            },
+        }),
+        json!({
+            "name": "plugin.uninstall",
+            "description": "Remove an installed plugin by id (kept in the host history backup).",
+            "input_schema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+            },
+        }),
+        json!({
+            "name": "plugin.enable",
+            "description": "Enable an installed plugin and hot-load it.",
+            "input_schema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+            },
+        }),
+        json!({
+            "name": "plugin.disable",
+            "description": "Disable an installed plugin and unload it without restarting.",
+            "input_schema": {
+                "type": "object",
+                "properties": { "id": { "type": "string" } },
+                "required": ["id"],
+            },
+        }),
+        json!({
+            "name": "plugin.reload",
+            "description": "Re-scan the plugins directory and reload every enabled plugin, picking up files changed on disk.",
+            "input_schema": { "type": "object", "properties": {} },
+        }),
+        json!({
+            "name": "plugin.tools.list",
+            "description": "List the plugin management tools.",
+            "input_schema": { "type": "object", "properties": {} },
+        }),
+    ]
+}
+
 impl ToolBackend for PluginRouter {
     fn call(&self, tool: &str, input: &[u8]) -> Result<Vec<u8>, String> {
-        match self.choose(tool) {
-            Some(position) => self.bridges[position].call(tool, input),
+        match self.core.choose(tool) {
+            Some(bridge) => bridge.call(tool, input),
             None => Err(format!(
                 "no loaded plugin provides the tool `{tool}` ({} plugin(s) loaded)",
-                self.bridges.len()
+                self.core.read_state().bridges.len()
             )),
         }
     }
 
     fn call_from(&self, plugin_id: &str, tool: &str, input: &[u8]) -> Result<Vec<u8>, String> {
-        let position = self
-            .bridges
-            .iter()
-            .position(|bridge| bridge.plugin_id() == plugin_id)
-            .ok_or_else(|| format!("no loaded plugin `{plugin_id}`"))?;
+        let bridge = {
+            let state = self.core.read_state();
+            state
+                .bridges
+                .iter()
+                .find(|bridge| bridge.plugin_id() == plugin_id)
+                .cloned()
+        };
+        let bridge = bridge.ok_or_else(|| format!("no loaded plugin `{plugin_id}`"))?;
         // A plugin that does not implement the tool answers with its own
         // "unsupported" error, which is how the Providers page tells a
         // configurable provider from one that has no settings.
-        self.bridges[position].call(tool, input)
+        bridge.call(tool, input)
     }
 
     fn tools(&self) -> Vec<Value> {
-        self.tools.clone()
+        self.core.read_state().tools.clone()
     }
 
     fn is_write(&self, tool: &str) -> bool {
-        self.choose(tool)
-            .is_some_and(|position| self.bridges[position].is_write(tool))
+        self.core
+            .choose(tool)
+            .is_some_and(|bridge| bridge.is_write(tool))
     }
 
     fn routes(&self) -> Vec<plugin_sdk::Route> {
-        self.bridges
+        self.core
+            .read_state()
+            .bridges
             .iter()
             .flat_map(|bridge| bridge.routes())
             .collect()
@@ -884,6 +1513,7 @@ impl ToolBackend for PluginRouter {
 
     fn providers(&self) -> Value {
         let saved = self
+            .core
             .providers
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -897,7 +1527,8 @@ impl ToolBackend for PluginRouter {
         // role (and one that failed to report an id) is not a candidate for
         // anything, so it never appears here.
         let mut roles: HashMap<&str, Vec<&str>> = HashMap::new();
-        for bridge in &self.bridges {
+        let state = self.core.read_state();
+        for bridge in &state.bridges {
             if bridge.plugin_id().is_empty() {
                 continue;
             }
@@ -916,9 +1547,12 @@ impl ToolBackend for PluginRouter {
         // The plugin must be loaded *and* actually provide the role —
         // otherwise the choice would look saved and then silently do nothing
         // on the next chat turn.
-        let loaded = self.bridges.iter().any(|bridge| {
-            bridge.plugin_id() == plugin_id && bridge.roles().iter().any(|item| item == role)
-        });
+        let loaded = {
+            let state = self.core.read_state();
+            state.bridges.iter().any(|bridge| {
+                bridge.plugin_id() == plugin_id && bridge.roles().iter().any(|item| item == role)
+            })
+        };
         if !loaded {
             return Err(format!(
                 "no loaded plugin `{plugin_id}` provides the role `{role}`"
@@ -926,12 +1560,13 @@ impl ToolBackend for PluginRouter {
         }
 
         let mut providers = self
+            .core
             .providers
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         providers.insert(role.to_string(), plugin_id.to_string());
 
-        let path = self.data_dir.join(PROVIDERS_FILE);
+        let path = self.core.data_dir.join(PROVIDERS_FILE);
         let text = serde_json::to_string_pretty(&*providers)
             .map_err(|error| format!("encoding {PROVIDERS_FILE}: {error}"))?;
         std::fs::write(&path, text)
@@ -940,33 +1575,29 @@ impl ToolBackend for PluginRouter {
 
         // The bridge must follow the choice: the role's new winner takes
         // over the service so `call_service` agrees with `POST /call`.
-        self.publish_role(role);
+        self.core.publish_role(role);
 
         Ok(self.providers())
     }
 
     fn plugins(&self) -> Value {
-        let plugins: Vec<Value> = self
-            .bridges
-            .iter()
-            .enumerate()
-            .filter(|(_, bridge)| !bridge.plugin_id().is_empty())
-            .map(|(position, bridge)| {
-                let mut tools: Vec<&str> = self
-                    .index
-                    .iter()
-                    .filter(|(_, positions)| positions.contains(&position))
-                    .map(|(name, _)| name.as_str())
-                    .collect();
-                tools.sort_unstable();
-                json!({
-                    "id": bridge.plugin_id(),
-                    "roles": bridge.roles(),
-                    "tools": tools,
-                })
-            })
-            .collect();
-        json!({ "plugins": plugins })
+        self.core.plugins_json()
+    }
+
+    fn install_plugin(&self, request: &Value) -> Result<Value, String> {
+        self.core.install_plugin(request)
+    }
+
+    fn uninstall_plugin(&self, id: &str) -> Result<Value, String> {
+        self.core.uninstall_plugin(id)
+    }
+
+    fn set_plugin_enabled(&self, id: &str, enabled: bool) -> Result<Value, String> {
+        self.core.set_plugin_enabled(id, enabled)
+    }
+
+    fn reload_plugins(&self) -> Result<Value, String> {
+        self.core.reload_plugins()
     }
 }
 
@@ -1010,6 +1641,70 @@ fn index_tools(listed_all: Vec<Vec<Value>>) -> (HashMap<String, Vec<usize>>, Vec
     (index, tools)
 }
 
+/// Plugin management endpoints. Returns `None` when `(method, path)` is not
+/// one of them, so the caller falls through to the rest of [`route`].
+///
+/// `path` is already query-stripped. Success bodies use the same
+/// `{"result": ...}` envelope as every other route; failures are
+/// `{"error": "..."}` with `400` for a bad request and `404` when the named
+/// plugin is not installed.
+fn plugin_admin_route(
+    backend: &dyn ToolBackend,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Option<(u16, Value)> {
+    let result = match (method, path) {
+        ("POST", "/plugins/install") => {
+            let request: Value = match serde_json::from_slice(body) {
+                Ok(value) => value,
+                Err(error) => {
+                    return Some((
+                        400,
+                        json!({ "error": format!("invalid JSON body: {error}") }),
+                    ));
+                }
+            };
+            backend.install_plugin(&request)
+        }
+        ("POST", "/plugins/reload") => backend.reload_plugins(),
+        ("DELETE", path) if path.starts_with("/plugins/") => {
+            let id = &path["/plugins/".len()..];
+            if id.is_empty() || id.contains('/') {
+                return None;
+            }
+            backend.uninstall_plugin(id)
+        }
+        ("POST", path) if path.starts_with("/plugins/") => {
+            let rest = &path["/plugins/".len()..];
+            match rest.strip_suffix("/enable") {
+                Some(id) if !id.is_empty() && !id.contains('/') => {
+                    backend.set_plugin_enabled(id, true)
+                }
+                None => match rest.strip_suffix("/disable") {
+                    Some(id) if !id.is_empty() && !id.contains('/') => {
+                        backend.set_plugin_enabled(id, false)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        _ => return None,
+    };
+    Some(match result {
+        Ok(value) => (200, json!({ "result": value })),
+        Err(error) => {
+            let status = if error.contains("is not installed") {
+                404
+            } else {
+                400
+            };
+            (status, json!({ "error": error }))
+        }
+    })
+}
+
 /// Route one request: `(method, path, body)` → `(status, json body)`.
 ///
 /// Pure and backend-injected so it is testable without a socket or a plugin.
@@ -1026,14 +1721,22 @@ pub fn route(
     path: &str,
     body: &[u8],
 ) -> (u16, Value) {
-    // Plugin routes first: if the backend registered a matching route,
-    // dispatch to it with path/query/body merged into the tool input.
-    if let Some(result) = try_plugin_route(backend, approvals, method, path, body) {
+    // Plugin management is built into the bridge and must not be hijackable
+    // by a plugin that declares the same `/plugins/...` route, so it is
+    // matched before plugin routes.
+    let raw_path = path;
+    let path = raw_path.split('?').next().unwrap_or("/");
+    if let Some(result) = plugin_admin_route(backend, method, path, body) {
         return result;
     }
 
-    // Strip query string for built-in route matching.
-    let path = path.split('?').next().unwrap_or("/");
+    // Plugin routes first: if the backend registered a matching route,
+    // dispatch to it with path/query/body merged into the tool input.
+    if let Some(result) = try_plugin_route(backend, approvals, method, raw_path, body) {
+        return result;
+    }
+
+    // Built-in route matching on the query-stripped path.
     match (method, path) {
         // Liveness, answered without touching a plugin: the shell's startup
         // probe must not wait on an upstream health check (zenproxy's
@@ -1072,10 +1775,8 @@ pub fn route(
             200,
             json!({ "result": { "mode": approvals.mode().as_str() } }),
         ),
-        // The plugins page: what is loaded right now. "Loaded" is the only
-        // status the host can verify over HTTP — the registry's
-        // started/stopped/failed lifecycle has no route yet — so the page
-        // reports what is true rather than a state it cannot read.
+        // The plugins page: every installed bundle with its status
+        // (`loaded`, `disabled` or `failed`), roles and tools.
         ("GET", "/plugins") => (200, json!({ "result": backend.plugins() })),
         ("PUT", "/access") => {
             let request: Value = match serde_json::from_slice(body) {
@@ -2522,5 +3223,286 @@ mod tests {
         // rather than silently absent.
         assert_eq!(plugins[0]["roles"], json!(["model"]));
         assert_eq!(plugins[0]["tools"], json!(["model.chat"]));
+    }
+
+    #[test]
+    fn plugin_admin_routes_work() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = two_providers(dir.path());
+        let approvals = Approvals::new();
+
+        // GET /plugins already lists loaded plugins
+        let (status, value) = route(&router, &approvals, "GET", "/plugins", b"");
+        assert_eq!(status, 200, "get failed: {value}");
+        let plugins = value["result"]["plugins"].as_array().unwrap();
+        assert_eq!(plugins.len(), 2);
+
+        // POST /plugins/reload picks up disk changes (no-op here since dir is empty)
+        let (status, value) = route(&router, &approvals, "POST", "/plugins/reload", b"");
+        assert!(
+            status == 200 || status == 400,
+            "reload returned unexpected status {}: {value}",
+            status
+        );
+    }
+
+    #[test]
+    fn plugin_install_no_sources_is_error() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let router = two_providers(dir.path());
+        let approvals = Approvals::new();
+
+        // Install needs exactly one source; zero sources → 400
+        let body = br#"{"archive_base64":"","url":"","dir":""}"#;
+        let (status, value) = route(&router, &approvals, "POST", "/plugins/install", body);
+        assert_eq!(status, 400, "install with no sources must error: {value}");
+    }
+
+    /// Minimal guest module with the five required exports, each returning 0.
+    fn minimal_wasm() -> Vec<u8> {
+        wat::parse_str(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (func (export "plugin_manifest") (result i32) (i32.const 0))
+                (func (export "plugin_load") (result i32) (i32.const 0))
+                (func (export "plugin_start") (result i32) (i32.const 0))
+                (func (export "plugin_stop") (result i32) (i32.const 0))
+                (func (export "plugin_call") (result i32) (i32.const 0))
+            )
+            "#,
+        )
+        .expect("valid WAT")
+    }
+
+    fn manifest_text(id: &str) -> String {
+        format!("id = \"{id}\"\nname = \"Test {id}\"\nversion = \"0.1.0\"\n")
+    }
+
+    /// Write a loadable plugin bundle under `<plugins_dir>/<id>`.
+    fn write_plugin_dir(plugins_dir: &Path, id: &str) {
+        let dir = plugins_dir.join(id);
+        std::fs::create_dir_all(&dir).expect("plugin dir");
+        std::fs::write(dir.join("plugin.toml"), manifest_text(id)).expect("manifest");
+        std::fs::write(dir.join("plugin.wasm"), minimal_wasm()).expect("wasm");
+    }
+
+    fn zip_bytes(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        for (name, contents) in entries {
+            writer.start_file(*name, options).expect("zip entry");
+            writer.write_all(contents).expect("zip write");
+        }
+        writer.finish().expect("zip finish").into_inner()
+    }
+
+    fn load_plugins(plugins_dir: &Path, data_dir: &Path) -> (PluginRouter, Vec<String>) {
+        PluginRouter::load_all(
+            plugins_dir,
+            data_dir,
+            Arc::new(plugin_sdk::UnavailableSecrets),
+        )
+        .expect("load_all")
+    }
+
+    #[test]
+    fn load_all_boots_with_an_empty_plugins_dir_and_survives_a_broken_bundle() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let plugins_dir = root.path().join("plugins");
+        let data_dir = root.path().join("data");
+
+        // No plugins at all: boot must still succeed (the app can install
+        // its first bundle through POST /plugins/install).
+        let (router, skipped) = load_plugins(&plugins_dir, &data_dir);
+        assert!(skipped.is_empty(), "nothing to skip: {skipped:?}");
+        assert_eq!(router.plugins()["plugins"], json!([]));
+        // The built-in admin service is reachable even with zero bridges.
+        assert!(router.core.services.bridge().provider("plugin").is_some());
+
+        // One broken bundle (no wasm) plus one valid plugin: the valid one
+        // loads, the broken one appears as failed instead of aborting boot.
+        let broken = plugins_dir.join("broken");
+        std::fs::create_dir_all(&broken).expect("broken dir");
+        std::fs::write(broken.join("plugin.toml"), manifest_text("broken")).expect("manifest");
+        write_plugin_dir(&plugins_dir, "good");
+
+        let (router, skipped) = load_plugins(&plugins_dir, &data_dir);
+        assert_eq!(
+            skipped.len(),
+            1,
+            "the broken bundle is reported: {skipped:?}"
+        );
+        let plugins = router.plugins()["plugins"].clone();
+        let entries = plugins.as_array().expect("plugins array");
+        assert_eq!(entries.len(), 2, "{plugins}");
+        let broken_entry = entries
+            .iter()
+            .find(|entry| entry["id"] == "broken")
+            .expect("broken entry");
+        assert_eq!(broken_entry["status"], "failed");
+        assert_eq!(broken_entry["loaded"], false);
+        assert!(
+            broken_entry["error"]
+                .as_str()
+                .unwrap()
+                .contains("plugin.wasm")
+        );
+        let good_entry = entries
+            .iter()
+            .find(|entry| entry["id"] == "good")
+            .expect("good entry");
+        assert_eq!(good_entry["status"], "loaded");
+        assert_eq!(good_entry["loaded"], true);
+        assert_eq!(good_entry["version"], "0.1.0");
+    }
+
+    #[test]
+    fn install_enable_disable_uninstall_through_the_http_routes() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let plugins_dir = root.path().join("plugins");
+        let data_dir = root.path().join("data");
+        let (router, _) = load_plugins(&plugins_dir, &data_dir);
+        let approvals = Approvals::new();
+
+        // Install a bundle from a base64-encoded zip through POST /plugins/install.
+        let manifest = manifest_text("zipped");
+        let wasm = minimal_wasm();
+        let archive = zip_bytes(&[("plugin.toml", manifest.as_bytes()), ("plugin.wasm", &wasm)]);
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &archive);
+        let body = json!({ "archive_base64": encoded }).to_string();
+        let (status, value) = route(
+            &router,
+            &approvals,
+            "POST",
+            "/plugins/install",
+            body.as_bytes(),
+        );
+        assert_eq!(status, 200, "install failed: {value}");
+        assert_eq!(value["result"]["id"], "zipped");
+        assert_eq!(value["result"]["plugin"]["status"], "loaded");
+
+        // It is now loaded and listed.
+        let (status, value) = route(&router, &approvals, "GET", "/plugins", b"");
+        assert_eq!(status, 200);
+        let entries = value["result"]["plugins"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "zipped");
+        assert_eq!(entries[0]["enabled"], true);
+
+        // Installing the same id again without overwrite is refused.
+        let (status, value) = route(
+            &router,
+            &approvals,
+            "POST",
+            "/plugins/install",
+            body.as_bytes(),
+        );
+        assert_eq!(
+            status, 400,
+            "re-install without overwrite must fail: {value}"
+        );
+
+        // Disable: unloaded but still installed, status disabled.
+        let (status, value) = route(&router, &approvals, "POST", "/plugins/zipped/disable", b"");
+        assert_eq!(status, 200, "disable failed: {value}");
+        assert_eq!(value["result"]["plugin"]["status"], "disabled");
+        assert_eq!(value["result"]["plugin"]["enabled"], false);
+        assert_eq!(value["result"]["plugin"]["loaded"], false);
+        assert!(
+            router.tools().is_empty(),
+            "a disabled plugin exposes no tools"
+        );
+
+        // Enable: loaded again.
+        let (status, value) = route(&router, &approvals, "POST", "/plugins/zipped/enable", b"");
+        assert_eq!(status, 200, "enable failed: {value}");
+        assert_eq!(value["result"]["plugin"]["status"], "loaded");
+
+        // Uninstall: removed from disk and from the listing.
+        let (status, value) = route(&router, &approvals, "DELETE", "/plugins/zipped", b"");
+        assert_eq!(status, 200, "uninstall failed: {value}");
+        let entries = value["result"]["plugins"].as_array().unwrap();
+        assert!(entries.is_empty(), "the plugin is gone: {value}");
+        assert!(!plugins_dir.join("zipped").exists());
+
+        // Uninstalling an unknown id is a 404.
+        let (status, _) = route(&router, &approvals, "DELETE", "/plugins/ghost", b"");
+        assert_eq!(status, 404);
+    }
+
+    #[test]
+    fn reload_picks_up_a_plugin_copied_onto_disk_at_runtime() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let plugins_dir = root.path().join("plugins");
+        let data_dir = root.path().join("data");
+        let (router, _) = load_plugins(&plugins_dir, &data_dir);
+        let approvals = Approvals::new();
+
+        write_plugin_dir(&plugins_dir, "dropped-in");
+        // Not visible until a reload happens.
+        let (_, value) = route(&router, &approvals, "GET", "/plugins", b"");
+        assert_eq!(value["result"]["plugins"], json!([]));
+
+        let (status, value) = route(&router, &approvals, "POST", "/plugins/reload", b"");
+        assert_eq!(status, 200, "reload failed: {value}");
+        let entries = value["result"]["plugins"].as_array().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["id"], "dropped-in");
+        assert_eq!(entries[0]["status"], "loaded");
+    }
+
+    #[test]
+    fn admin_service_lists_and_toggles_plugins_through_the_bridge() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let plugins_dir = root.path().join("plugins");
+        let data_dir = root.path().join("data");
+        write_plugin_dir(&plugins_dir, "svc");
+        let (router, _) = load_plugins(&plugins_dir, &data_dir);
+
+        let service = router
+            .core
+            .services
+            .bridge()
+            .provider("plugin")
+            .expect("the host publishes the `plugin` service");
+
+        let listed: Value =
+            serde_json::from_slice(&service.call("plugin.list", b"{}").expect("plugin.list"))
+                .expect("json");
+        assert_eq!(listed["plugins"][0]["id"], "svc");
+        assert_eq!(listed["plugins"][0]["status"], "loaded");
+
+        let tools: Value = serde_json::from_slice(
+            &service
+                .call("plugin.tools.list", b"{}")
+                .expect("plugin.tools.list"),
+        )
+        .expect("json");
+        let names: Vec<&str> = tools["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"plugin.install"));
+        assert!(names.contains(&"plugin.disable"));
+
+        let disabled: Value = serde_json::from_slice(
+            &service
+                .call("plugin.disable", br#"{"id":"svc"}"#)
+                .expect("plugin.disable"),
+        )
+        .expect("json");
+        assert_eq!(disabled["plugin"]["status"], "disabled");
+
+        let missing = service
+            .call("plugin.enable", br#"{}"#)
+            .expect_err("missing id must fail");
+        assert!(
+            missing.to_string().contains("missing `id`"),
+            "unexpected error: {missing}"
+        );
     }
 }

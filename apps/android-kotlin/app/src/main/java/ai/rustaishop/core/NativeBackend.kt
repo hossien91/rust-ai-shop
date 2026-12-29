@@ -15,12 +15,19 @@ import java.util.UUID
 /**
  * JNI host for the Rust HTTP bridge (`crates/host-android`).
  *
- * [start] extracts the shipped `plugin.wasm` + `plugin.toml` bundles from
- * `assets/plugins/` into app-private storage, then boots `host::serve::Server`
- * in-process on `127.0.0.1`. [ai.rustaishop.core.ApiClient] therefore reaches
- * `/health`, `/tools`, `/call`, `/v1/chat/completions` and the plugins' own
- * routes with no external backend binary on the device. Every extracted bundle
- * is loaded, so the store plugin and the model provider share one socket.
+ * [start] seeds each shipped `plugin.wasm` + `plugin.toml` bundle from
+ * `assets/plugins/` into app-private storage once, then boots
+ * `host::serve::Server` in-process on `127.0.0.1`. [ai.rustaishop.core.ApiClient]
+ * therefore reaches `/health`, `/tools`, `/call`, `/v1/chat/completions` and the
+ * plugins' own routes with no external backend binary on the device. Every
+ * extracted bundle is loaded, so the store plugin and the model provider share
+ * one socket.
+ *
+ * Seeding is recorded per bundle id in `<filesDir>/plugins/.shipped`: a bundle
+ * that is already on disk is never overwritten again, so a plugin installed or
+ * updated through `POST /plugins/install` (or removed through
+ * `DELETE /plugins/{id}`) keeps that state across app restarts. A bundle newly
+ * added to the APK's assets is still extracted on the next launch.
  *
  * On failure the native side returns a diagnostic string (which step failed);
  * it is logged under the `NativeBackend` tag and returned to the caller as
@@ -83,13 +90,22 @@ object NativeBackend {
             }
 
             withContext(Dispatchers.IO) {
-                val root = File(context.filesDir, "plugins")
+                val root = File(context.filesDir, "plugins").apply { mkdirs() }
                 val shipped = context.assets.list("plugins").orEmpty()
-                // Re-extract only when a shipped bundle is missing: the check
-                // is per bundle so adding a plugin to assets never requires
-                // clearing app data to pick it up.
-                if (shipped.any { id -> !File(root, "$id/plugin.wasm").exists() }) {
-                    for (id in shipped) {
+                // Seed each shipped bundle exactly once. The marker records the
+                // ids already extracted, so a runtime install/update/uninstall
+                // is never undone by the next launch while a bundle added to
+                // the APK in an app update is still picked up.
+                val marker = File(root, ".shipped")
+                val seeded: MutableSet<String> = mutableSetOf()
+                if (marker.isFile) {
+                    runCatching {
+                        marker.readLines().filter { it.isNotBlank() }.forEach { seeded.add(it) }
+                    }.onFailure { e -> Log.w(TAG, "could not read plugin seed marker: ${e.message}") }
+                }
+                val toSeed = shipped.filter { it !in seeded }
+                if (toSeed.isNotEmpty()) {
+                    for (id in toSeed) {
                         val dir = File(root, id).apply { mkdirs() }
                         for (name in arrayOf("plugin.toml", "plugin.wasm")) {
                             // A missing asset is reported by the bridge load step below.
@@ -99,7 +115,12 @@ object NativeBackend {
                                 }
                             }.onFailure { e -> Log.w(TAG, "could not extract $id/$name: ${e.message}") }
                         }
+                        if (File(dir, "plugin.toml").isFile && File(dir, "plugin.wasm").isFile) {
+                            seeded.add(id)
+                        }
                     }
+                    runCatching { marker.writeText(seeded.sorted().joinToString("\n")) }
+                        .onFailure { e -> Log.w(TAG, "could not write plugin seed marker: ${e.message}") }
                 }
 
                 val data = File(context.filesDir, "bridge-data").apply { mkdirs() }

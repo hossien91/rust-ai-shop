@@ -556,6 +556,17 @@ impl ServiceBridge {
             .insert(service.to_owned(), provider);
     }
 
+    /// Stop publishing `service` (a plugin was disabled or removed, or no
+    /// loaded plugin provides the role any more). Returns whether a
+    /// provider was actually registered under that name.
+    pub fn remove(&self, service: &str) -> bool {
+        self.0
+            .write()
+            .expect("service bridge lock")
+            .remove(service)
+            .is_some()
+    }
+
     /// The provider published under `service`, if one is running.
     pub fn provider(&self, service: &str) -> Option<Arc<dyn ToolService>> {
         self.0

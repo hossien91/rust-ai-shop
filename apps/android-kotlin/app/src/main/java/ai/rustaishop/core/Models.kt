@@ -348,20 +348,26 @@ data class ProvidersState(
 )
 
 /**
- * One loaded plugin, as `GET /plugins` reports it.
+ * One installed plugin, as `GET /plugins` reports it.
  *
- * [roles] is what it provides (from `plugin.toml`'s `provides`) and [tools]
- * is what it actually answers to — so a bundle that loaded but exposes no
- * tools is visible on the page instead of silently missing.
+ * [status] is `loaded`, `disabled` or `failed`; [roles] is what it provides
+ * (from `plugin.toml`'s `provides`) and [tools] is what it actually answers
+ * to — so a bundle that loaded but exposes no tools is visible on the page
+ * instead of silently missing, and a broken bundle carries [error].
  */
 @Serializable
 data class PluginInfoDto(
     val id: String = "",
+    val version: String = "",
+    val enabled: Boolean = false,
+    val loaded: Boolean = false,
+    val status: String = "",
     val roles: List<String> = emptyList(),
     val tools: List<String> = emptyList(),
+    val error: String? = null,
 )
 
-/** `GET /plugins`: every plugin the host loaded at startup. */
+/** `GET /plugins`: every installed plugin, loaded, disabled or failed. */
 @Serializable
 data class PluginsState(
     val plugins: List<PluginInfoDto> = emptyList(),

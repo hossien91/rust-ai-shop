@@ -210,9 +210,15 @@ pub extern "system" fn JNI_OnLoad(
 /// Returns `null` once the accept loop is spawned. On failure it returns a
 /// diagnostic string instead of staying silent — which step failed, with the
 /// underlying error — so the shell can show it rather than the client timing
-/// out later with a bare `ConnectException`. The plugins are loaded on the
-/// calling thread: a broken bundle fails this call instead of dying inside
-/// the accept loop where the shell cannot see it.
+/// out later with a bare `ConnectException`.
+///
+/// The plugins are loaded on the calling thread, but a broken bundle only
+/// costs the app that plugin: [`host::serve::PluginRouter::load_all`] records
+/// it as failed (visible on `GET /plugins` and in `host.log.jsonl`) and keeps
+/// every healthy bundle. The server also comes up with zero bridges, so the
+/// shell can install or repair plugins through the bridge's `/plugins/...`
+/// routes without a restart. Only a data directory or builtins failure — where
+/// no plugin could ever run — is an error from this call.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
