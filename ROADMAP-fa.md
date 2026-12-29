@@ -194,6 +194,18 @@ filesDir/
   ui-state.json (نسخهٔ تأییدشده/سلامت UI)
 ```
 
+**مرزبندی دقیق `core.wasm` و native:**
+
+| جزء | کجا | توضیح |
+|---|---|---|
+| `kernel` (رجیستری، traitها، capabilityها، رویدادها) | داخل `core.wasm` (کتابخانهٔ Rust) | بدون I/O؛ ماژول جداگانه نیست |
+| منطق فعلی `crates/host`: `serve.rs`، روتر HTTP، مدیر پلاگین، کاتالوگ/نصب/reload/حذف، routeها | داخل `core.wasm` | core تابع `handle_http` را export می‌کند و منطق مسیرها را دارد |
+| مدیریت پلاگین (سیاست/تصمیم/وضعیت/rollback) | داخل `core.wasm` | اجرای واقعی ماژول و ساخت Instance در موتور native انجام می‌شود |
+| `storage` (SQLite) | **native** (host function) | دیتابیس و دسترسی واقعی در موتور native با `rusqlite`؛ core/پلاگین‌ها از طریق capability `storage`/`kv` صدایش می‌زنند |
+| موتور `wasmtime`، listener HTTP، JNI/Keystore، host functionهای `http`/`fs`/`secrets`/`log`/`clock`/`ui.reload` | **native** | «Debian» ثابت؛ فقط با APK عوض می‌شود |
+| بوت/health/A-B خود `core` | **native** (bootstrap) | چون core خراب نمی‌تواند خودش را برگرداند؛ core فقط بستهٔ جدید را در slot دیگر نصب و درخواست restart می‌دهد |
+| پلاگین‌ها (`agent`، `store-woo`، `tool-fs`، ...) | هر کدام یک `plugin.wasm` جدا | core آن‌ها را load و مدیریت می‌کند |
+
 ### جریان‌ها
 
 - **بوت:** موتور native بالا می‌آید → اگر `core` نیست یا هر دو slot خراب است، `boot.html` صفحهٔ نصب/تعمیر را نشان می‌دهد (دریافت کاتالوگ v2 و نصب `core`/`ui`) → `core` فعلی اجرا می‌شود → `handle_http` روتر و مدیر پلاگین را می‌سازد → پلاگین‌های `filesDir/plugins` را load می‌کند → `GET /ui/*` را از `filesDir/ui` سرو می‌کند.
