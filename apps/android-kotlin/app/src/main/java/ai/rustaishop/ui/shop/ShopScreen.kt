@@ -519,7 +519,6 @@ private fun InventoryRow(
                     textStyle = MaterialTheme.typography.labelSmall,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Name (editable)
                 OutlinedTextField(
@@ -530,7 +529,6 @@ private fun InventoryRow(
                     textStyle = MaterialTheme.typography.labelSmall,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Text),
                     modifier = Modifier.weight(2f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Price (editable)
                 OutlinedTextField(
@@ -541,7 +539,6 @@ private fun InventoryRow(
                     textStyle = MaterialTheme.typography.labelSmall,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1.5f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Discount price (editable)
                 OutlinedTextField(
@@ -552,7 +549,6 @@ private fun InventoryRow(
                     textStyle = MaterialTheme.typography.labelSmall,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1.5f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Quantity (editable)
                 OutlinedTextField(
@@ -563,7 +559,6 @@ private fun InventoryRow(
                     textStyle = MaterialTheme.typography.labelSmall,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Save button
                 Button(
@@ -1068,7 +1063,6 @@ private fun VariationInventoryRow(
                     textStyle = MaterialTheme.typography.labelSmall,
                     enabled = enabled,
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Name (variation name like "Red | XL")
                 OutlinedTextField(
@@ -1079,7 +1073,6 @@ private fun VariationInventoryRow(
                     textStyle = MaterialTheme.typography.labelSmall,
                     enabled = enabled,
                     modifier = Modifier.weight(2f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Price
                 OutlinedTextField(
@@ -1091,7 +1084,6 @@ private fun VariationInventoryRow(
                     enabled = enabled,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1.5f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Discount
                 OutlinedTextField(
@@ -1103,7 +1095,6 @@ private fun VariationInventoryRow(
                     enabled = enabled,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1.5f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Qty
                 OutlinedTextField(
@@ -1115,7 +1106,6 @@ private fun VariationInventoryRow(
                     enabled = enabled,
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 4.dp),
                 )
                 // Save
                 Button(

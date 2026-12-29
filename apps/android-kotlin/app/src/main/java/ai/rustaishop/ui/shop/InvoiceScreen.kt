@@ -10,6 +10,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -211,7 +212,7 @@ private fun InvoiceKV(label: String, value: String) {
 }
 
 @Composable
-private fun InvoiceHead(text: String, weight: Float) {
+private fun RowScope.InvoiceHead(text: String, weight: Float) {
     Text(
         text,
         style = MaterialTheme.typography.labelSmall,
@@ -223,7 +224,7 @@ private fun InvoiceHead(text: String, weight: Float) {
 }
 
 @Composable
-private fun InvoiceCell(text: String, weight: Float, bold: Boolean = false) {
+private fun RowScope.InvoiceCell(text: String, weight: Float, bold: Boolean = false) {
     Text(
         text,
         style = MaterialTheme.typography.labelSmall,
@@ -276,7 +277,7 @@ private fun writeInvoicePdf(context: Context, order: Order, lines: List<InvoiceL
     }
 
     val pdf = PdfDocument()
-    val page = pdf.startPage(PdfDocument.PageInfo(pageWidth, pageHeight, 1))
+    val page = pdf.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, 1).create())
     val canvas = page.canvas
 
     // Column right edges: sku | name | qty | unit | total (sums to content width).
