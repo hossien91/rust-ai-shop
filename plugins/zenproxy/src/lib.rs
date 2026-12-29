@@ -272,6 +272,63 @@ pub const SESSION_MAX_AGE_MS: u64 = 30 * 60_000;
 /// instead of "rotate the model".
 pub const FREE_LIMIT_HINT: &str = "freeusagelimit";
 
+/// Seconds upstream asks the caller to wait before repeating the attempt,
+/// from the response `Retry-After` header (seconds form only); `None` when
+/// the header is absent or not a plain number. The spent-allowance verdict
+/// carries a long window (an hour-scale refill), and naming it in the error
+/// is the difference between "try again in an hour" and a second guessing
+/// game through the chat UI.
+fn retry_after_secs(response: &HttpResponse) -> Option<u64> {
+    response
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|(_, value)| value.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+}
+
+/// One failed chat attempt, for the exhausted chain to report. Carries the
+/// answered status and body snippet when the upstream answered (plus its
+/// `Retry-After`), or the host error string for a transport failure. `chat`
+/// only ever talks to the direct route, so this is always the direct
+/// route's verdict — never a local gateway error.
+#[derive(Debug, Clone)]
+struct AttemptFailure {
+    /// The host error rendered as the plugin reported it, or the upstream's
+    /// status rendered `status NNN`.
+    pub label: String,
+    /// The upstream status when it answered; none for a transport failure.
+    pub status: Option<u16>,
+    /// A one-line snippet of the answered body, empty for a transport
+    /// failure.
+    pub snippet: String,
+    /// Seconds from the answered response's `Retry-After`, when present.
+    pub retry_after_secs: Option<u64>,
+}
+
+impl AttemptFailure {
+    fn from_error(error: &PluginError) -> Self {
+        Self {
+            label: error.to_string(),
+            status: None,
+            snippet: String::new(),
+            retry_after_secs: None,
+        }
+    }
+
+    fn from_response(response: &HttpResponse) -> Self {
+        Self {
+            label: format!("status {}", response.status),
+            status: Some(response.status),
+            snippet: String::from_utf8_lossy(&response.body)
+                .chars()
+                .take(200)
+                .collect(),
+            retry_after_secs: retry_after_secs(response),
+        }
+    }
+}
+
 /// How many chat completions to try before giving up: the requested (or
 /// default) model plus free-model fallbacks.
 pub const MAX_CHAT_ATTEMPTS: usize = 3;
@@ -914,13 +971,14 @@ impl<C: Context> ZenProxyPlugin<C> {
     /// Parse `input` as a [`ChatRequest`], POST it to the direct route and
     /// serialise the assistant reply as [`ChatOutput`].
     ///
-    /// Order of events: the direct route first; a spent-allowance `429`
-    /// rotates the session identity and repeats the same attempt (once per
-    /// call, mirroring the gateway's "rotated identity" move); any other
-    /// retryable failure hands the attempt to the local gateway once; then
-    /// the next free model (up to [`MAX_CHAT_ATTEMPTS`] attempts). A
-    /// transport failure costs no attempt — the same try continues on the
-    /// other route. Malformed input is [`PluginError::InvalidInput`]; a
+    /// Order of events: the direct route only. A spent-allowance `429`
+    /// rotates the session identity and repeats the same attempt once
+    /// (mirroring the gateway's "rotated identity" move); a retryable
+    /// failure hands the attempt to the next free model (up to
+    /// [`MAX_CHAT_ATTEMPTS`] attempts). The local gateway (`127.0.0.1:8888`)
+    /// is never probed from here: on the device it is always down, and a
+    /// dead-gateway probe used to mask the direct route's real `429`.
+    /// Malformed input is [`PluginError::InvalidInput`]; a
     /// non-retryable or exhausted failure is [`PluginError::Host`] carrying
     /// the status and a snippet of the body. Missing capabilities surface as
     /// [`PluginError::PermissionDenied`] from the context's guards. This
@@ -940,12 +998,7 @@ impl<C: Context> ZenProxyPlugin<C> {
             .unwrap_or_else(|| DEFAULT_MODEL.to_string());
         let mut tried: Vec<String> = Vec::new();
         let mut attempts = 0;
-        let mut upstream = Upstream::Direct;
-        let mut gateway_probed = false;
         let mut identity_rotated = false;
-        // The direct route's verdict, held while the gateway is probed so
-        // that a dead gateway still leaves this attempt with an answer.
-        let mut stash: Option<HttpResponse> = None;
         let now = now_ms();
         if self
             .identity
@@ -955,44 +1008,39 @@ impl<C: Context> ZenProxyPlugin<C> {
             self.identity = Some(ZenIdentity::mint(now));
         }
         loop {
-            // The gateway injects the opencode preamble and tool manifest
-            // itself, so its route carries the client's messages
-            // untouched; only the direct route shapes them like agent
-            // traffic.
-            let messages = match upstream {
-                Upstream::Direct => inject_preamble(&request.messages),
-                Upstream::Gateway => request.messages.clone(),
-            };
-            let body =
-                self.wire_body(&request, &current, &messages, upstream == Upstream::Direct)?;
-            let response = match self.send_chat(upstream, &authorization, &body) {
+            // Only the direct route shapes messages like agent traffic (the
+            // gateway used to inject its own preamble + manifest; it is no
+            // longer probed from `chat` — see [`Upstream::Gateway`]).
+            let messages = inject_preamble(&request.messages);
+            let body = self.wire_body(&request, &current, &messages, true)?;
+            let response = match self.send_chat(Upstream::Direct, &authorization, &body) {
                 Ok(response) => response,
-                // Only a transport failure moves on: an answered request
-                // (any status) is the upstream's verdict. Switching routes
-                // costs no attempt — the same try is repeated there.
-                Err(error) => match upstream {
-                    Upstream::Direct if !gateway_probed => {
-                        gateway_probed = true;
-                        upstream = Upstream::Gateway;
-                        self.context.log(
-                            LogLevel::Warn,
-                            &format!(
-                                "direct route unreachable ({error}); trying the local \
-                                 zen-proxy gateway"
+                Err(error) => {
+                    // A transport failure on the direct route (DNS refused,
+                    // socket reset): the gateway is dead on this device by
+                    // construction, so there is no other route to probe —
+                    // count it as a spent attempt and try the next model,
+                    // mirroring how an answered retryable status falls
+                    // through below.
+                    self.context.log(
+                        LogLevel::Warn,
+                        &format!("direct route unreachable for `{current}`: {error}"),
+                    )?;
+                    attempts += 1;
+                    tried.push(current.clone());
+                    if attempts >= MAX_CHAT_ATTEMPTS {
+                        return Err(PluginError::Host {
+                            operation: "http",
+                            message: format!(
+                                "chat completions failed: {}",
+                                AttemptFailure::from_error(&error).label,
                             ),
-                        )?;
-                        continue;
+                        });
                     }
-                    Upstream::Gateway => match stash.take() {
-                        Some(stashed) => stashed,
-                        None => return Err(error),
-                    },
-                    Upstream::Direct => return Err(error),
-                },
+                    current = self.next_model(&current, &tried);
+                    continue;
+                }
             };
-            if upstream == Upstream::Gateway {
-                stash = None;
-            }
             if (200..300).contains(&response.status) {
                 let output = decode_chat(&response.body, &current)?;
                 return serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
@@ -1002,13 +1050,15 @@ impl<C: Context> ZenProxyPlugin<C> {
 
             let body_hint = String::from_utf8_lossy(&response.body).to_lowercase();
             // The allowance belongs to the minted identity: when the
-            // direct route reports it spent, mint the next identity and
-            // repeat this same attempt — the gateway's rotation, in place.
-            if upstream == Upstream::Direct
-                && response.status == 429
-                && body_hint.contains(FREE_LIMIT_HINT)
-                && !identity_rotated
-            {
+            // upstream reports it spent, mint the next identity and repeat
+            // this same attempt (once per call). The rotation has no effect
+            // when the window is an IP/account refill (measured 2026-12-29:
+            // fresh identities, fresh projects, every free model answer
+            // `429 FreeUsageLimitError` for over an hour) — the chain then
+            // falls through to the next model and, exhausted, reports the
+            // upstream's own verdict with its `Retry-After`, never a local
+            // gateway error.
+            if response.status == 429 && body_hint.contains(FREE_LIMIT_HINT) && !identity_rotated {
                 identity_rotated = true;
                 if let Some(spent) = self.identity.as_ref() {
                     let spent_session: String = spent.session.chars().take(12).collect();
@@ -1032,25 +1082,26 @@ impl<C: Context> ZenProxyPlugin<C> {
             let retryable = response.status == 429
                 || response.status >= 500
                 || (response.status == 400 && body_hint.contains("unavailable"));
+            let failure = AttemptFailure::from_response(&response);
             if !retryable || attempts >= MAX_CHAT_ATTEMPTS {
-                let snippet: String = String::from_utf8_lossy(&response.body)
-                    .chars()
-                    .take(200)
-                    .collect();
-                let status = response.status;
+                // The upstream answered and this was the last try (or the
+                // failure is not retryable): its verdict is the answer.
+                // Surface it with the `Retry-After` when upstream sent one
+                // — on the device the window is account/IP-scale, so the
+                // honest message is "retry in N seconds", not a guess.
+
+                let mut message = format!(
+                    "chat completions failed with status {}: {}",
+                    failure.status.unwrap_or(response.status),
+                    failure.snippet,
+                );
+                if let Some(secs) = failure.retry_after_secs {
+                    message.push_str(&format!(" (retry after {secs}s)"));
+                }
                 return Err(PluginError::Host {
                     operation: "http",
-                    message: format!("chat completions failed with status {status}: {snippet}"),
+                    message,
                 });
-            }
-            // A refused direct route hands this attempt to the gateway
-            // once; the gateway's verdict — or its death, back on the
-            // stashed direct response — decides the model fallback.
-            if upstream == Upstream::Direct && !gateway_probed {
-                gateway_probed = true;
-                stash = Some(response);
-                upstream = Upstream::Gateway;
-                continue;
             }
             let next = self.next_model(&current, &tried);
             self.context.log(
@@ -1518,16 +1569,23 @@ mod tests {
         ZenProxyPlugin::new(granted_context().with_gateway_down())
     }
 
-    /// A context whose direct route is down, so chat requests fall back to
-    /// the gateway — the only route left.
-    fn gateway_plugin() -> ZenProxyPlugin<RecordingContext> {
-        ZenProxyPlugin::new(granted_context().with_direct_down())
-    }
-
     fn response(status: u16, body: &[u8]) -> HttpResponse {
         HttpResponse {
             status,
             headers: Vec::new(),
+            body: body.to_vec(),
+        }
+    }
+
+    /// A canned response carrying headers (e.g. `Retry-After`).
+    fn response_with_headers(
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: &[u8],
+    ) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers,
             body: body.to_vec(),
         }
     }
@@ -1645,36 +1703,56 @@ mod tests {
     }
 
     #[test]
-    fn the_gateway_route_leaves_the_messages_untouched() {
-        // The gateway injects the opencode preamble and tool manifest itself,
-        // so its route carries the client's messages untouched. It is only
-        // reached when the direct route is down.
-        let mut plugin = gateway_plugin();
+    fn a_successful_chat_shapes_the_messages_like_agent_traffic() {
+        // `chat` talks only to the direct route (the gateway is dead on the
+        // device; probing it masked the real upstream verdict — see
+        // [`ZenProxyPlugin::chat`]), so this asserts the direct wire shape:
+        // preamble prepended, streaming on.
+        let mut plugin = direct_plugin();
         let input = br#"{"messages":[{"role":"user","content":"hi"}]}"#;
         plugin.call("model.chat", input).unwrap();
         let request = &plugin.context.requests[0];
-        assert_eq!(request.url, GATEWAY_CHAT_URL);
+        assert_eq!(request.url, CHAT_COMPLETIONS_URL);
         let body: Value = serde_json::from_slice(&request.body).unwrap();
-        assert_eq!(body["messages"], json!([{"role": "user", "content": "hi"}]));
-        assert_eq!(body["stream"], json!(false));
+        assert_eq!(body["messages"][0]["role"], json!("system"));
+        assert!(
+            body["messages"][0]["content"]
+                .as_str()
+                .is_some_and(|content| content.contains(PREAMBLE_MARKER))
+        );
+        assert_eq!(body["messages"][1]["content"], json!("hi"));
+        assert_eq!(body["stream"], json!(true));
     }
 
     #[test]
-    fn chat_falls_back_to_the_gateway_route_when_the_direct_route_fails() {
-        let mut plugin = gateway_plugin();
-        plugin.call("model.chat", chat_input()).unwrap();
-        // The direct attempt never reaches the wire (it is down), so the
-        // only recorded request is the gateway one.
-        assert_eq!(plugin.context.requests.len(), 1);
-        let request = &plugin.context.requests[0];
-        assert_eq!(request.url, GATEWAY_CHAT_URL);
+    fn a_transport_failure_on_the_direct_route_advances_to_the_next_model_never_the_gateway() {
+        // Regression for the device bug: when the direct route answered
+        // `429` the chat probed the dead `127.0.0.1:8888` gateway and
+        // returned its `Connection refused` instead of the upstream verdict.
+        // `chat` must never touch the gateway now, and a transport failure
+        // must land on the next model with the error intact.
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_direct_down());
+        let error = plugin.call("model.chat", chat_input()).unwrap_err();
+        assert!(
+            plugin.context.requests.is_empty(),
+            "the gateway was never probed: {:?}",
+            plugin.context.requests
+        );
+        assert!(
+            error.to_string().contains("chat completions failed:"),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("direct route is not running"),
+            "{error}"
+        );
         assert!(
             plugin
                 .context
                 .logs
                 .iter()
                 .any(|(_, message)| message.contains("direct route unreachable")),
-            "the fallback is logged: {:?}",
+            "the failure is logged: {:?}",
             plugin.context.logs
         );
     }
@@ -1767,22 +1845,30 @@ mod tests {
 
     #[test]
     fn a_429_falls_back_to_the_next_free_model() {
-        // A plain 429 (no spent-allowance verdict) with the direct route
-        // down: the gateway carries the attempt, and when it echoes the
-        // rate limit the model rotates.
-        let mut plugin =
-            ZenProxyPlugin::new(granted_context().with_direct_down().with_responses(vec![
-                response(
-                    429,
-                    br#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
-                ),
-                response(
-                    200,
-                    br#"{"choices":[{"message":{"content":"ok"}}],"model":"big-pickle"}"#,
-                ),
-            ]));
+        // A plain 429 (no spent-allowance verdict): the model rotates on the
+        // direct route itself. The gateway is never probed from `chat` — on
+        // the device it does not exist.
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
+            response(
+                429,
+                br#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            ),
+            response(
+                200,
+                br#"{"choices":[{"message":{"content":"ok"}}],"model":"big-pickle"}"#,
+            ),
+        ]));
         let output = plugin.call("model.chat", chat_input()).unwrap();
         assert_eq!(plugin.context.requests.len(), 2);
+        assert!(
+            plugin
+                .context
+                .requests
+                .iter()
+                .all(|request| request.url == CHAT_COMPLETIONS_URL),
+            "every attempt stayed on the direct route: {:?}",
+            plugin.context.requests
+        );
         let first: Value = serde_json::from_slice(&plugin.context.requests[0].body).unwrap();
         let second: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
         assert_eq!(first["model"], json!(DEFAULT_MODEL));
@@ -1839,13 +1925,8 @@ mod tests {
     #[test]
     fn a_400_unavailable_model_falls_back() {
         // "Model is unavailable" is upstream's fallback vocabulary: the
-        // attempt goes to the gateway once, and when the gateway echoes the
-        // verdict the model rotates.
+        // attempt rotates to the next model on the direct route.
         let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
-            response(
-                400,
-                br#"{"error":{"type":"server_error","message":"Upstream request failed: Model is unavailable."}}"#,
-            ),
             response(
                 400,
                 br#"{"error":{"type":"server_error","message":"Upstream request failed: Model is unavailable."}}"#,
@@ -1853,19 +1934,65 @@ mod tests {
             response(200, br#"{"choices":[{"message":{"content":"ok"}}]}"#),
         ]));
         let output = plugin.call("model.chat", chat_input()).unwrap();
-        assert_eq!(plugin.context.requests.len(), 3);
-        assert_eq!(
-            plugin.context.requests[0].url, CHAT_COMPLETIONS_URL,
-            "direct first"
+        assert_eq!(plugin.context.requests.len(), 2);
+        assert!(
+            plugin
+                .context
+                .requests
+                .iter()
+                .all(|request| request.url == CHAT_COMPLETIONS_URL),
+            "every attempt stayed on the direct route: {:?}",
+            plugin.context.requests
         );
-        assert_eq!(
-            plugin.context.requests[1].url, GATEWAY_CHAT_URL,
-            "the gateway carries the refused attempt"
-        );
-        let third: Value = serde_json::from_slice(&plugin.context.requests[2].body).unwrap();
-        assert_eq!(third["model"], json!(BAKED_MODELS[1]));
+        let second: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
+        assert_eq!(second["model"], json!(BAKED_MODELS[1]));
         let value: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["content"], json!("ok"));
+    }
+
+    #[test]
+    fn an_exhausted_429_surfaces_the_retry_after_without_touching_the_gateway() {
+        // The device bug, end to end: every free model answers the
+        // spent-allowance `429` (rotation spends once, then the model chain
+        // burns the remaining attempts). The exhausted error must carry the
+        // upstream's own verdict and its `Retry-After` — never a reference
+        // to the dead local gateway.
+        let spent = || {
+            response_with_headers(
+                429,
+                vec![("retry-after".to_owned(), "3700".to_owned())],
+                br#"{"error":{"type":"FreeUsageLimitError","message":"Free usage limit reached."}}"#,
+            )
+        };
+        let mut plugin =
+            ZenProxyPlugin::new(granted_context().with_gateway_down().with_responses(vec![
+                spent(),
+                spent(),
+                spent(),
+            ]));
+        let error = plugin.call("model.chat", chat_input()).unwrap_err();
+        assert_eq!(
+            plugin.context.requests.len(),
+            4,
+            "one rotation + three model tries"
+        );
+        assert!(
+            plugin
+                .context
+                .requests
+                .iter()
+                .all(|request| request.url == CHAT_COMPLETIONS_URL),
+            "every attempt stayed on the direct route: {:?}",
+            plugin.context.requests
+        );
+        let message = error.to_string();
+        assert!(message.contains("429"), "{message}");
+        assert!(message.contains("FreeUsageLimitError"), "{message}");
+        assert!(message.contains("retry after 3700s"), "{message}");
+        assert!(
+            !message.contains(GATEWAY_CHAT_URL),
+            "the error names the local gateway: {message}"
+        );
     }
 
     #[test]
