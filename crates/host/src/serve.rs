@@ -299,7 +299,10 @@ impl WasmBridge {
                     .collect()
             })
             .unwrap_or_default();
-        let config = PluginConfig::from_manifest_text(&manifest_text)?;
+        // The settings block is presentation metadata for the editable UI: a
+        // malformed one must never stop the plugin itself from loading.
+        // Unknown `kind`s and extra attributes already pass through unchanged.
+        let config = PluginConfig::from_manifest_text(&manifest_text).unwrap_or_default();
 
         // The WASM module: the shipped `plugin.wasm`, or the cargo artifact.
         let artifact = format!("{}.wasm", manifest.id.as_str().replace('-', "_"));
@@ -1424,9 +1427,8 @@ fn build_router_state(
         };
         let id = manifest.id.as_str().to_string();
         let version = manifest.version.to_string();
-        // Best-effort here: a malformed `[[config]]` block makes an enabled
-        // plugin fail to load in `WasmBridge::load`, while disabled and
-        // failed entries still list without a form.
+        // Best-effort here too, matching `WasmBridge::load`: a broken form
+        // schema leaves that plugin without a settings form, never unloaded.
         let config = PluginConfig::from_manifest_text(&manifest_text).unwrap_or_default();
         if manifest.sidecar.is_some() {
             let message =
@@ -3559,6 +3561,16 @@ default = "https://api.example.com/v1"
 key = "demo_api_key"
 label = "API key"
 kind = "secret"
+
+[[config]]
+key = "mode"
+label = "Mode"
+kind = "select"
+default = "fast"
+options = [
+    { value = "fast", label = "Fast" },
+    { value = "accurate", label = "Accurate" },
+]
 "#,
         )
         .expect("manifest");
@@ -3588,9 +3600,54 @@ kind = "secret"
                     "label": "API key",
                     "kind": "secret",
                     "required": false
+                },
+                {
+                    "key": "mode",
+                    "label": "Mode",
+                    "kind": "select",
+                    "required": false,
+                    "default": "fast",
+                    "options": [
+                        { "value": "fast", "label": "Fast" },
+                        { "value": "accurate", "label": "Accurate" }
+                    ]
                 }
             ])
         );
+    }
+
+    #[test]
+    fn a_broken_settings_block_never_blocks_loading_the_plugin() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let plugins_dir = root.path().join("plugins");
+        let data_dir = root.path().join("data");
+        let dir = plugins_dir.join("broken-form");
+        std::fs::create_dir_all(&dir).expect("plugin dir");
+        std::fs::write(
+            dir.join("plugin.toml"),
+            r#"
+id = "broken-form"
+name = "Broken form"
+version = "0.1.0"
+
+[[config]]
+key = ""
+label = "No key"
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(dir.join("plugin.wasm"), minimal_wasm()).expect("wasm");
+
+        let (router, _) = load_plugins(&plugins_dir, &data_dir);
+        let h = Harness::new(Arc::new(router));
+
+        let (status, value) = h.json("GET", "/plugins", b"");
+        assert_eq!(status, 200, "get failed: {value}");
+        let plugin = &value["result"]["plugins"][0];
+        assert_eq!(plugin["id"], "broken-form");
+        assert_eq!(plugin["loaded"], true);
+        assert_eq!(plugin["status"], "loaded");
+        assert!(plugin["config"].get("fields").is_none(), "{value}");
     }
 
     #[test]

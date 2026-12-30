@@ -305,7 +305,7 @@ config_read_tool = "store.settings"   # اختیاری: ابزار خواندن 
 [[config]]
 key = "base_url"                      # کلید ورودی ابزار configure
 label = "آدرس فروشگاه"
-kind = "text"                         # text | number | boolean | secret
+kind = "text"                         # رشتهٔ باز؛ تفسیرش با UI است
 required = true
 default = "https://shop.example.com"
 hint = "فقط HTTPS"
@@ -320,6 +320,14 @@ kind = "secret"
 `window.android.secretSet(key, value)` در Keystore می‌نویسد و پلاگین همان را
 با نام `key` می‌خواند. فیلدهای دیگر یک‌جا به `config_tool` می‌روند و
 `config_read_tool` (اگر باشد) مقادیر فعلی را برای پر کردن فرم برمی‌گرداند.
+
+host عمداً فقط ناقل است: `kind` یک رشتهٔ باز است، `default` می‌تواند هر مقدار
+TOML باشد و هر ویژگی ناشناختهٔ `[[config]]` (مثل `options` یا `placeholder`)
+بدون تغییر در `GET /plugins` عبور می‌کند. بنابراین افزودن ویجت جدید (مثلاً
+`select`) فقط به `plugin.toml` و `ui/app.js` نیاز دارد و APK جدید نمی‌خواهد؛
+UI فعلی نوع‌های `text`، `number`، `boolean` و `secret` را می‌شناسد و نوع
+ناشناخته را با هشدار به‌صورت کادر متنی نشان می‌دهد. خطای اسکیمای تنظیمات هم
+باعث unload شدن پلاگین نمی‌شود؛ فقط آن پلاگین فرم تنظیماتش را از دست می‌دهد.
 
 ## ۸. حل وابستگی و ترتیب راه‌اندازی
 

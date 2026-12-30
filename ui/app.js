@@ -898,10 +898,58 @@ function StorePage({ run, onStatus }) {
 /* Plugins                                                             */
 /* ------------------------------------------------------------------ */
 
+const BUILTIN_CONFIG_KINDS = ["text", "number", "boolean", "secret"];
+
+// The host forwards the schema verbatim, so the UI is the side that decides
+// which widgets exist. Unknown kinds fall back to a plain text input, which
+// keeps a plugin written for a newer UI usable on an older one.
+function fieldKind(field) {
+  return BUILTIN_CONFIG_KINDS.includes(field && field.kind)
+    ? field.kind
+    : "text";
+}
+
+function fieldBoolean(value) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  if (typeof value === "string") {
+    const normalized = value.trim().toLowerCase();
+    return (
+      normalized === "true" ||
+      normalized === "1" ||
+      normalized === "yes" ||
+      normalized === "on"
+    );
+  }
+  return Boolean(value);
+}
+
+function fieldDefaultValue(field) {
+  if (fieldKind(field) === "boolean") return fieldBoolean(field.default);
+  if (field.default === undefined || field.default === null) return "";
+  if (typeof field.default === "object") return "";
+  return String(field.default);
+}
+
 function pluginConfigFields(plugin) {
   const config = plugin && plugin.config;
   if (!config || !Array.isArray(config.fields)) return [];
-  return config.fields;
+  const seen = new Set();
+  const fields = [];
+  for (const raw of config.fields) {
+    if (!raw || typeof raw !== "object") continue;
+    const key = typeof raw.key === "string" ? raw.key.trim() : "";
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    const label =
+      typeof raw.label === "string" && raw.label.trim() ? raw.label : key;
+    const kind =
+      typeof raw.kind === "string" && raw.kind.trim()
+        ? raw.kind.trim()
+        : "text";
+    fields.push({ ...raw, key, label, kind });
+  }
+  return fields;
 }
 
 /*
@@ -940,10 +988,7 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
     const defaults = {};
     for (const field of fields) {
       if (field.kind === "secret") continue;
-      defaults[field.key] =
-        field.default === undefined || field.default === null
-          ? ""
-          : String(field.default);
+      defaults[field.key] = fieldDefaultValue(field);
     }
     setValues(defaults);
     refreshPresence();
@@ -962,7 +1007,12 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
           for (const field of fields) {
             if (field.kind === "secret") continue;
             const value = data[field.key];
-            if (value !== undefined && value !== null) {
+            if (value === undefined || value === null) continue;
+            if (fieldKind(field) === "boolean") {
+              next[field.key] = fieldBoolean(value);
+            } else if (typeof value === "object") {
+              continue;
+            } else {
               next[field.key] = String(value);
             }
           }
@@ -992,7 +1042,8 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
       const secrets = [];
       for (const field of fields) {
         const raw = values[field.key];
-        if (field.kind === "secret") {
+        const kind = fieldKind(field);
+        if (kind === "secret") {
           const secret = (raw || "").trim();
           if (secret) {
             secrets.push([field.key, secret]);
@@ -1001,8 +1052,8 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
           }
           continue;
         }
-        if (field.kind === "boolean") {
-          input[field.key] = Boolean(raw);
+        if (kind === "boolean") {
+          input[field.key] = fieldBoolean(raw);
           continue;
         }
         const text =
@@ -1013,7 +1064,7 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
           }
           continue;
         }
-        if (field.kind === "number") {
+        if (kind === "number") {
           const number = Number(text);
           if (!Number.isFinite(number)) {
             throw new Error("«" + field.label + "» باید عدد باشد.");
@@ -1124,13 +1175,15 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
                   : null}
                 ${fields.map((field) => {
                   const id = "cfg-" + plugin.id + "-" + field.key;
-                  const isSecret = field.kind === "secret";
+                  const kind = fieldKind(field);
+                  const isSecret = kind === "secret";
+                  const isUnknownKind = field.kind !== kind;
                   return html`
                     <div class="field" key=${field.key}>
                       <label for=${id}>
                         ${field.label}${field.required ? " *" : ""}
                       </label>
-                      ${field.kind === "boolean"
+                      ${kind === "boolean"
                         ? html`<input
                             id=${id}
                             type="checkbox"
@@ -1145,16 +1198,20 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
                             id=${id}
                             class="input"
                             dir="ltr"
-                            type=${field.kind === "secret"
+                            type=${kind === "secret"
                               ? "password"
-                              : field.kind === "number"
+                              : kind === "number"
                                 ? "number"
                                 : "text"}
                             autocomplete="off"
                             value=${values[field.key] ?? ""}
                             placeholder=${isSecret && presence[field.key]
                               ? "ذخیره شده — برای تغییر مقدار جدید وارد کنید"
-                              : field.default || ""}
+                              : field.default === undefined ||
+                                  field.default === null ||
+                                  typeof field.default === "object"
+                                ? ""
+                                : String(field.default)}
                             onInput=${(event) =>
                               setValue(
                                 field.key,
@@ -1163,6 +1220,12 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
                           />`}
                       ${field.hint
                         ? html`<span class="hint">${field.hint}</span>`
+                        : null}
+                      ${isUnknownKind
+                        ? html`<span class="hint">
+                            نوع فیلد «${field.kind}» در این نسخهٔ رابط کاربری
+                            پشتیبانی نمی‌شود؛ به‌صورت متن نمایش داده شد.
+                          </span>`
                         : null}
                       ${isSecret
                         ? html`<span class="hint">
