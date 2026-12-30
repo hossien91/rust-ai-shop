@@ -16,6 +16,7 @@ members = [
     "plugins/tool-logs",
     "plugins/tool-system",
     "plugins/zenproxy",
+    "plugins/ui",
     "apps/android-probe",
 ]
 

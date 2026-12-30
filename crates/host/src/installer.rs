@@ -274,7 +274,7 @@ pub fn uninstall(plugins_dir: &Path, id: &PluginId) -> Result<PathBuf, HostError
     Ok(target)
 }
 
-fn download(url: &str) -> Result<Vec<u8>, HostError> {
+pub(crate) fn download(url: &str) -> Result<Vec<u8>, HostError> {
     // Ring is the only provider this crate builds against; installing it as
     // the process default is what ureq's rustls integration needs for HTTPS.
     // The constructor is marked deprecated only because it lacks post-quantum
@@ -355,7 +355,7 @@ fn extract_archive(bytes: &[u8], destination: &Path) -> Result<(), HostError> {
     }
 }
 
-fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), HostError> {
+pub(crate) fn extract_zip(bytes: &[u8], destination: &Path) -> Result<(), HostError> {
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| HostError::Archive(format!("zip: {error}")))?;
     for index in 0..archive.len() {

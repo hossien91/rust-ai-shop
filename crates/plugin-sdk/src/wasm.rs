@@ -15,21 +15,28 @@
 //!   plugin_stop()     -> i32
 //!   plugin_call()     -> i32        reads the tool name and input, writes output
 //!
-//! imports the plugin calls (host functions, provided by the host)
-//!   host_log(level: u32, ptr: u32, len: u32) -> u32
-//!   host_kv_get(key_ptr: u32, key_len: u32, out: u32) -> u32
-//!   host_kv_set(key_ptr: u32, key_len: u32, val_ptr: u32, val_len: u32) -> u32
-//!   host_http(req_ptr: u32, req_len: u32, out: u32) -> u32
-//!   host_secret(name_ptr: u32, name_len: u32, out: u32) -> u32
-//!   host_spawn(req_ptr: u32, req_len: u32, out: u32) -> u32
-//!   host_require(cap_ptr: u32, cap_len: u32) -> u32
-//!   host_call_service(req_ptr: u32, req_len: u32, out: u32) -> u32
-//!   host_fs(req_ptr: u32, req_len: u32, out: u32) -> u32
+//! imports the plugin may call (host functions in `extism:host/user`)
+//!   host_log(level, ptr, len) -> i64
+//!   host_kv_get(req_ptr, req_len, out, cap) -> i64
+//!   host_kv_set(req_ptr, req_len, out, cap) -> i64
+//!   host_http(req_ptr, req_len, out, cap) -> i64
+//!   host_secret(req_ptr, req_len, out, cap) -> i64
+//!   host_spawn(req_ptr, req_len, out, cap) -> i64
+//!   host_require(cap_ptr, cap_len) -> i64
+//!   host_call_service(req_ptr, req_len, out, cap) -> i64
+//!   host_fs(req_ptr, req_len, out, cap) -> i64
+//!   host_exec(req_ptr, req_len, out, cap) -> i64
+//!   host_log_read(req_ptr, req_len, out, cap) -> i64
+//!   host_system(req_ptr, req_len, out, cap) -> i64
+//!   host_list_services(req_ptr, req_len, out, cap) -> i64
+//!   host_ui(req_ptr, req_len, out, cap) -> i64
 //! ```
 //!
-//! Pointers are offsets in the module's linear memory. Every `out` parameter
-//! is a pair of `u32`s (pointer, capacity) that the host fills and returns the
-//! written length in, or a negative error code. The host function set is the
+//! Pointers are offsets in the module's linear memory. `host_log` takes three
+//! `i32`s; `host_require` takes two `i64`s; every other import takes a request
+//! pair `(ptr, len)` and an output pair `(out, cap)` as `i64`s. The host writes
+//! the result into linear memory and returns its offset, or a negative error
+//! code (or `0`/`1` for `host_require`). The host function set is the
 //! [`Context`](crate::Context) trait, one import per method, so a WASM plugin
 //! and a native plugin observe the same capabilities.
 //!
@@ -83,6 +90,7 @@ pub const IMPORTS: &[&str] = &[
     "host_log_read",
     "host_system",
     "host_list_services",
+    "host_ui",
 ];
 
 /// Status codes shared by exports and imports.
@@ -196,7 +204,7 @@ mod tests {
     fn abi_names_are_stable() {
         assert_eq!(super::ABI_VERSION, 1);
         assert_eq!(super::EXPORTS.len(), 5);
-        assert_eq!(super::IMPORTS.len(), 13);
+        assert_eq!(super::IMPORTS.len(), 14);
         assert_eq!(Status::PermissionDenied as i32, 2);
     }
 }

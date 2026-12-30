@@ -37,6 +37,7 @@ jobs:
           (cd plugins/mcp && cargo build -p mcp --release --target wasm32-wasip1)
           (cd plugins/store-woo && cargo build -p store-woo --release --target wasm32-wasip1)
           (cd plugins/zenproxy && cargo build -p zenproxy --release --target wasm32-wasip1)
+          (cd plugins/ui && cargo build -p ui --release --target wasm32-wasip1)
       - name: Server smoke test (HTTP bridge + store-woo plugin)
         run: |
           cargo build -p host
@@ -210,13 +211,13 @@ jobs:
         with:
           key: wasm-plugins
       - name: Build every plugin for wasm32-wasip1
-        # Each plugin carries its own .cargo/config.toml with target-dir =
-        # "target", so the build has to run from inside the plugin directory —
-        # that is where the host's WasmBridge::load looks for plugin.wasm too.
+        # Plugins with their own .cargo/config.toml build into <plugin>/target; the
+        # rest land in the workspace target. The build still runs from inside the
+        # plugin directory, matching how the host lays out plugin.wasm.
         run: |
           set -euo pipefail
           for p in hello-tool model-openai agent tool-fs tool-shell tool-logs \
-                   tool-system mcp store-woo zenproxy; do
+                   tool-system mcp store-woo zenproxy ui; do
             echo "::group::plugins/$p"
             (cd "plugins/$p" && cargo build -p "$p" --release --target wasm32-wasip1)
             echo "::endgroup::"
@@ -230,7 +231,7 @@ jobs:
           set -euo pipefail
           mkdir -p plugin-pack
           for p in hello-tool model-openai agent tool-fs tool-shell tool-logs \
-                   tool-system mcp store-woo zenproxy; do
+                   tool-system mcp store-woo zenproxy ui; do
             id=$(sed -n 's/^id *= *"\(.*\)".*/\1/p' "plugins/$p/plugin.toml" | head -1)
             crate=$(echo "$p" | tr '-' '_')
             wasm=""
@@ -263,9 +264,11 @@ jobs:
           python3 scripts/plugin-catalog.py package \
             --input plugin-pack \
             --out plugin-dist \
+            --ui-dir ui \
             --base-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/plugins"
           find plugin-dist -type f | sort
           python3 -m json.tool plugin-dist/catalog.json > /dev/null
+          python3 -m json.tool plugin-dist/catalog-v2.json > /dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-bundles
@@ -284,7 +287,7 @@ jobs:
               --prerelease \
               --target "$GITHUB_SHA" \
               --title "Plugin bundles (rolling)" \
-              --notes "Runtime-installable WASM plugin bundles for rust-ai-shop. Rebuilt from main on every push; \`catalog.json\` is the list the Android app reads in Settings → Plugins. The APK itself ships no plugins."
+              --notes "Runtime-installable WASM plugin bundles for rust-ai-shop. Rebuilt from main on every push; \`catalog-v2.json\` lists the UI and plugin packages the Android app installs at runtime (\`catalog.json\` stays for older builds). The APK itself ships no plugins."
           fi
           gh release upload plugins plugin-dist/* --repo "$GITHUB_REPOSITORY" --clobber
       - uses: actions/upload-artifact@v4

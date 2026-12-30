@@ -11,7 +11,14 @@ https URL so the shell installs with `POST /plugins/install`.
 
 Usage:
     plugin-catalog.py package --input plugin-pack --out plugin-dist \
-        --base-url https://github.com/OWNER/REPO/releases/download/plugins
+        --base-url https://github.com/OWNER/REPO/releases/download/plugins \
+        [--ui-dir ui]
+
+With `--ui-dir`, the source UI tree is packed into `ui.zip` (index.html,
+app.js, style.css, theme.json, vendor/... plus a generated `version` file)
+and `catalog-v2.json` is written with `schema: 2` and a `packages` array
+containing one `kind:"ui"` entry (`id:"ui"`) and one `kind:"plugin"` entry
+per plugin. `catalog.json` (schema 1) is still written for older apps.
 """
 
 from __future__ import annotations
@@ -57,6 +64,57 @@ def read_manifest(plugin_dir: Path) -> dict[str, Any]:
     return manifest
 
 
+def ui_version(ui_dir: Path) -> str:
+    theme_path = ui_dir / "theme.json"
+    try:
+        theme = json.loads(theme_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        fail(f"cannot read {theme_path}: {error}")
+    version = theme.get("version")
+    if not isinstance(version, str) or not version:
+        fail(f"{theme_path}: missing string `version`")
+    return version
+
+
+def zip_ui(ui_dir: Path, version: str) -> bytes:
+    """Pack the editable UI sources deterministically.
+
+    Only source files are included: the live store directories (`current`,
+    `candidate`, `previous`) and any generated `version` file are skipped so
+    packaging a workspace that was already used at runtime never nests a UI
+    inside itself.
+    """
+    if not ui_dir.is_dir():
+        fail(f"UI directory not found: {ui_dir}")
+    for required in ("index.html", "app.js"):
+        if not (ui_dir / required).is_file():
+            fail(f"{ui_dir}: missing required file `{required}`")
+    skipped = {"current", "candidate", "previous", "version"}
+    files: list[Path] = []
+    for path in sorted(ui_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(ui_dir)
+        if relative.parts and relative.parts[0] in skipped:
+            continue
+        if any(part.startswith(".") for part in relative.parts):
+            continue
+        files.append(path)
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        for path in files:
+            relative = path.relative_to(ui_dir).as_posix()
+            info = zipfile.ZipInfo(relative, date_time=ZIP_TIME)
+            info.compress_type = zipfile.ZIP_DEFLATED
+            info.external_attr = 0o644 << 16
+            archive.writestr(info, path.read_bytes())
+        info = zipfile.ZipInfo("version", date_time=ZIP_TIME)
+        info.compress_type = zipfile.ZIP_DEFLATED
+        info.external_attr = 0o644 << 16
+        archive.writestr(info, version + "\n")
+    return buffer.getvalue()
+
+
 def zip_bundle(plugin_dir: Path) -> bytes:
     manifest_text = (plugin_dir / "plugin.toml").read_bytes()
     wasm_path = plugin_dir / "plugin.wasm"
@@ -74,7 +132,12 @@ def zip_bundle(plugin_dir: Path) -> bytes:
     return buffer.getvalue()
 
 
-def package(input_dir: Path, out_dir: Path, base_url: str) -> None:
+def package(
+    input_dir: Path,
+    out_dir: Path,
+    base_url: str,
+    ui_dir: Path | None = None,
+) -> None:
     if not input_dir.is_dir():
         fail(f"input directory not found: {input_dir}")
     plugin_dirs = sorted(path for path in input_dir.iterdir() if path.is_dir())
@@ -120,6 +183,32 @@ def package(input_dir: Path, out_dir: Path, base_url: str) -> None:
             f"sha256 {entry['sha256']})"
         )
 
+    if ui_dir is not None:
+        version = ui_version(ui_dir)
+        ui_archive = zip_ui(ui_dir, version)
+        (out_dir / "ui.zip").write_bytes(ui_archive)
+        ui_entry = {
+            "kind": "ui",
+            "id": "ui",
+            "name": "Default UI",
+            "version": version,
+            "roles": [],
+            "requires": [],
+            "size": len(ui_archive),
+            "sha256": hashlib.sha256(ui_archive).hexdigest(),
+            "url": f"{base}/ui.zip",
+        }
+        packages = [ui_entry] + [dict(entry, kind="plugin") for entry in entries]
+        catalog_v2 = {"schema": 2, "packages": packages}
+        (out_dir / "catalog-v2.json").write_text(
+            json.dumps(catalog_v2, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(
+            f"packed ui v{version} ({ui_entry['size']} bytes, "
+            f"sha256 {ui_entry['sha256']}) and catalog-v2.json"
+        )
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -132,9 +221,15 @@ def main() -> None:
         required=True,
         help="https base URL where the <id>.zip assets are published",
     )
+    pack.add_argument(
+        "--ui-dir",
+        type=Path,
+        default=None,
+        help="source UI directory to pack into ui.zip and catalog-v2.json",
+    )
     args = parser.parse_args()
     if args.command == "package":
-        package(args.input, args.out, args.base_url)
+        package(args.input, args.out, args.base_url, args.ui_dir)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>دستیار فروشگاه</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #eef4fb;
+      --card: #ffffff;
+      --text: #1e293b;
+      --muted: #64748b;
+      --border: #d7e0ea;
+      --primary: #2563eb;
+      --primary-text: #ffffff;
+      --danger: #b3261e;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0f172a;
+        --card: #111c31;
+        --text: #e2e8f0;
+        --muted: #94a3b8;
+        --border: #24324a;
+        --primary: #4f8df7;
+        --primary-text: #081021;
+        --danger: #ffb4ab;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 24px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, "Segoe UI", Tahoma, sans-serif;
+      line-height: 1.9;
+    }
+    [hidden] { display: none !important; }
+    main {
+      width: min(420px, 100%);
+      padding: 28px 24px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 20px;
+      text-align: center;
+      box-shadow: 0 18px 40px rgb(15 23 42 / 12%);
+    }
+    .mark {
+      width: 64px;
+      height: 64px;
+      margin: 0 auto 16px;
+      display: grid;
+      place-items: center;
+      border-radius: 18px;
+      background: var(--primary);
+      color: var(--primary-text);
+      font-size: 28px;
+      font-weight: 800;
+    }
+    h1 { margin: 0 0 8px; font-size: 1.25rem; }
+    p { margin: 0; }
+    #message { color: var(--muted); }
+    .spinner {
+      width: 22px;
+      height: 22px;
+      margin: 18px auto 0;
+      border: 3px solid var(--border);
+      border-top-color: var(--primary);
+      border-radius: 50%;
+      animation: spin 0.9s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    #detail {
+      margin: 14px 0 0;
+      padding: 10px 12px;
+      max-height: 140px;
+      overflow: auto;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg);
+      color: var(--muted);
+      font-size: 0.78rem;
+      line-height: 1.6;
+      text-align: left;
+      white-space: pre-wrap;
+      word-break: break-word;
+      direction: ltr;
+    }
+    button {
+      margin-top: 18px;
+      width: 100%;
+      padding: 12px 18px;
+      border: 0;
+      border-radius: 12px;
+      background: var(--primary);
+      color: var(--primary-text);
+      font: inherit;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    button:active { transform: translateY(1px); }
+    .hint {
+      margin-top: 16px;
+      font-size: 0.78rem;
+      color: var(--muted);
+    }
+    .error #message { color: var(--danger); }
+  </style>
+</head>
+<body>
+  <main id="card">
+    <div class="mark" aria-hidden="true">ف</div>
+    <h1>دستیار فروشگاه</h1>
+    <p id="message" role="status">در حال راه‌اندازی موتور…</p>
+    <div class="spinner" id="spinner" aria-hidden="true"></div>
+    <pre id="detail" dir="ltr" hidden></pre>
+    <button id="retry" type="button" hidden>تلاش مجدد</button>
+    <p class="hint">در نصب تازه، رابط کاربری از کاتالوگ نسخهٔ ۲ دریافت و روی دیسک نصب می‌شود.</p>
+  </main>
+  <script>
+    (function () {
+      "use strict";
+      var card = document.getElementById("card");
+      var message = document.getElementById("message");
+      var detail = document.getElementById("detail");
+      var retry = document.getElementById("retry");
+      var spinner = document.getElementById("spinner");
+      var timer = null;
+      var retryKind = "start";
+      var installRequested = false;
+      var opened = false;
+
+      function show(text, diagnostic, canRetry) {
+        message.textContent = text;
+        if (diagnostic) {
+          detail.textContent = diagnostic;
+          detail.hidden = false;
+        } else {
+          detail.hidden = true;
+          detail.textContent = "";
+        }
+        retry.hidden = !canRetry;
+        spinner.hidden = canRetry;
+        card.classList.toggle("error", !!canRetry);
+      }
+
+      function schedule(delay) {
+        clearTimeout(timer);
+        timer = setTimeout(tick, delay);
+      }
+
+      function tick() {
+        if (opened) return;
+        if (!window.android || typeof window.android.bootStatus !== "function") {
+          show("پل اندروید در دسترس نیست.", "", false);
+          return;
+        }
+        var status;
+        try {
+          status = JSON.parse(window.android.bootStatus());
+        } catch (error) {
+          retryKind = "start";
+          show("خواندن وضعیت موتور ممکن نشد.", String(error), true);
+          return;
+        }
+
+        if (status.engine === "running") {
+          if (status.uiInstalled) {
+            opened = true;
+            show("رابط کاربری آماده است؛ در حال باز کردن…", "", false);
+            setTimeout(function () {
+              if (window.android && typeof window.android.openUi === "function") {
+                window.android.openUi();
+              }
+            }, 150);
+            return;
+          }
+          if (status.uiInstalling) {
+            retryKind = "install";
+            show("دریافت کاتالوگ v2 و نصب رابط کاربری…", "", false);
+            schedule(400);
+            return;
+          }
+          if (status.uiError) {
+            retryKind = "install";
+            show("نصب رابط کاربری ناموفق بود. اتصال اینترنت را بررسی کنید و دوباره تلاش کنید.", status.uiError, true);
+            return;
+          }
+          if (!installRequested) {
+            installRequested = true;
+            retryKind = "install";
+            show("دریافت کاتالوگ v2 و نصب رابط کاربری…", "", false);
+            window.android.bootInstallUi();
+            schedule(400);
+            return;
+          }
+          show("در حال آماده‌سازی نصب رابط کاربری…", "", false);
+          schedule(250);
+          return;
+        }
+
+        if (status.engine === "error") {
+          retryKind = "start";
+          show("موتور داخلی اجرا نشد.", status.engineError || "", true);
+          return;
+        }
+
+        if (status.engine === "starting") {
+          show("در حال راه‌اندازی موتور…", "", false);
+          schedule(350);
+          return;
+        }
+
+        show("در حال شروع موتور…", "", false);
+        if (typeof window.android.bootStart === "function") {
+          window.android.bootStart();
+        }
+        schedule(350);
+      }
+
+      retry.addEventListener("click", function () {
+        if (!window.android) return;
+        retry.hidden = true;
+        if (retryKind === "install") {
+          installRequested = true;
+          show("در حال تلاش مجدد برای نصب رابط کاربری…", "", false);
+          window.android.bootInstallUi();
+        } else {
+          installRequested = false;
+          show("در حال تلاش مجدد برای راه‌اندازی موتور…", "", false);
+          window.android.bootStart();
+        }
+        schedule(350);
+      });
+
+      if (!window.android || typeof window.android.bootStart !== "function") {
+        show("این صفحه باید داخل اپ اندروید باز شود.", "", false);
+        return;
+      }
+      window.android.bootStart();
+      schedule(350);
+    })();
+  </script>
+</body>
+</html>

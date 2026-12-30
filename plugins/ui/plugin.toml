@@ -1,0 +1,8 @@
+id = "ui"
+name = "Editable UI"
+version = "1.0.0"
+capabilities = ["ui"]
+write_tools = ["ui.apply", "ui.rollback"]
+
+[provides]
+ui = "1.0.0"

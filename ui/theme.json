@@ -1,0 +1,16 @@
+{
+  "version": "1.0.0",
+  "name": "Default UI",
+  "direction": "rtl",
+  "colors": {
+    "primary": "#2563eb",
+    "primaryDark": "#1d4ed8",
+    "background": "#eef4fb",
+    "surface": "#ffffff",
+    "text": "#1e293b",
+    "muted": "#64748b",
+    "border": "#d7e0ea",
+    "danger": "#b3261e",
+    "warning": "#b26a00"
+  }
+}

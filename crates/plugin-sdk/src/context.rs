@@ -462,4 +462,20 @@ pub trait Context {
             message: String::from("no service bridge is wired into this context"),
         })
     }
+
+    /// Run one operation against the editable UI store. Needs `Ui`.
+    ///
+    /// `operation` is one of `list`, `read`, `write`, `apply`, `rollback`,
+    /// `status` or `reload`; `input` is a JSON object with the operation's
+    /// arguments. The host confines every path to the UI directory and
+    /// returns a JSON result. Deny-by-default: only a host with a UI store
+    /// wired in answers, so a plugin without one gets a typed error instead
+    /// of silent success.
+    fn ui(&mut self, operation: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let _ = (operation, input);
+        Err(PluginError::Host {
+            operation: "ui",
+            message: String::from("no ui store is wired into this context"),
+        })
+    }
 }

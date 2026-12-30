@@ -41,12 +41,29 @@
 //! - `POST /plugins/{id}/enable` / `POST /plugins/{id}/disable` — flip a
 //!   plugin's persisted `enabled` flag and reload.
 //! - `DELETE /plugins/{id}` — back up (when versioned) and remove a plugin.
+//! - `GET /ui/*` — static files from the editable UI directory (default
+//!   `<data>/ui` on the desktop host, `<filesDir>/ui` on Android), served
+//!   from its live `current/` slot when present (flat directory fallback for
+//!   older installs). `/` redirects to `/ui/index.html`. These responses are
+//!   not bearer-gated: the WebView has to fetch the page before it can read
+//!   the token from `android.token()`. Every response carries a strict CSP
+//!   whose `connect-src` is limited to self/loopback. Non-GET/HEAD methods
+//!   return `405`.
+//! - `GET /ui/status` — the UI store's version, reload counter and
+//!   `current`/`candidate`/`previous` state (authenticated).
+//! - `POST /ui/reload` — bump the reload counter so a polling UI reloads
+//!   (authenticated).
+//! - `GET /catalog[?url=...]` — authenticated, server-side fetch of the v2
+//!   catalog (default [`crate::bootstrap::DEFAULT_CATALOG_URL`]) so the UI
+//!   can show runtime-installable packages without opening an arbitrary
+//!   cross-origin connection from the WebView.
 //!
 //! ## Auth
 //!
-//! Every route except `/health` and `/live` requires `Authorization: Bearer
-//! <token>`. The token is configured on the [`Server`] (from `--token` or an
-//! environment variable by the binary).
+//! Every API route except `/health` and `/live` requires `Authorization:
+//! Bearer <token>`. The token is configured on the [`Server`] (from `--token`
+//! or an environment variable by the binary). Static UI files under `/ui/*`
+//! and the `/` redirect are the only unauthenticated non-API responses.
 //!
 //! ## Secrets
 //!
@@ -59,10 +76,11 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use std::{fs, str};
 
 use kernel::Manifest;
 use plugin_sdk::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox};
@@ -387,6 +405,30 @@ impl WasmBridge {
         data_dir: &Path,
         secrets: Arc<dyn plugin_sdk::Secrets>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load_with_secrets_and_ui(plugin_dir, data_dir, &data_dir.join("ui"), secrets)
+    }
+
+    /// [`load`] with an explicit UI directory, so `serve --plugin ui --ui DIR`
+    /// reads and swaps the same tree the static server serves.
+    pub fn load_with_ui_dir(
+        plugin_dir: &Path,
+        data_dir: &Path,
+        ui_dir: &Path,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::load_with_secrets_and_ui(
+            plugin_dir,
+            data_dir,
+            ui_dir,
+            Arc::new(plugin_sdk::EnvSecrets::with_default_prefix()),
+        )
+    }
+
+    fn load_with_secrets_and_ui(
+        plugin_dir: &Path,
+        data_dir: &Path,
+        ui_dir: &Path,
+        secrets: Arc<dyn plugin_sdk::Secrets>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         // Built-in services (log, storage, secrets) under `data_dir`. Secrets
         // come from the environment (`AISHOP_SECRET_<NAME>`) so a real store's
         // consumer key/secret never live in the manifest or in code.
@@ -397,7 +439,7 @@ impl WasmBridge {
         };
         let builtins = crate::builtin::install_with(&registry, data_dir, options)?;
         let services: Arc<dyn RuntimeServices> =
-            Arc::new(crate::runtime::BuiltinsServices::new(builtins));
+            Arc::new(crate::runtime::BuiltinsServices::new(builtins).with_ui_dir(ui_dir));
         Self::load_with_services(plugin_dir, services)
     }
 
@@ -727,6 +769,18 @@ impl PluginRouter {
         data_dir: &Path,
         secrets: Arc<dyn plugin_sdk::Secrets>,
     ) -> Result<(Self, Vec<String>), Box<dyn std::error::Error>> {
+        let ui_dir = data_dir.join("ui");
+        Self::load_all_with_ui(plugins_dir, data_dir, &ui_dir, secrets)
+    }
+
+    /// [`load_all`] with an explicit UI directory (`filesDir/ui` on Android,
+    /// which sits beside rather than under the bridge data directory).
+    pub fn load_all_with_ui(
+        plugins_dir: &Path,
+        data_dir: &Path,
+        ui_dir: &Path,
+        secrets: Arc<dyn plugin_sdk::Secrets>,
+    ) -> Result<(Self, Vec<String>), Box<dyn std::error::Error>> {
         // ONE services object for every bundle: one builtins install
         // (shared log/kv) and — what `agent.run` on a phone needs — ONE
         // service bridge, so a plugin's `call_service` reaches the other
@@ -741,7 +795,7 @@ impl PluginRouter {
                 ..crate::builtin::InstallOptions::default()
             },
         )?;
-        let shared = Arc::new(crate::runtime::BuiltinsServices::new(builtins));
+        let shared = Arc::new(crate::runtime::BuiltinsServices::new(builtins).with_ui_dir(ui_dir));
         // A fresh app data directory starts with no `plugins/` at all; the
         // management routes must still be able to install the first bundle.
         std::fs::create_dir_all(plugins_dir)?;
@@ -1778,6 +1832,9 @@ pub fn route(
         // The plugins page: every installed bundle with its status
         // (`loaded`, `disabled` or `failed`), roles and tools.
         ("GET", "/plugins") => (200, json!({ "result": backend.plugins() })),
+        // Server-side catalog fetch for the editable UI. Keeping this on
+        // loopback lets the WebView keep a loopback-only `connect-src`.
+        ("GET", "/catalog") => catalog_route(raw_path),
         ("PUT", "/access") => {
             let request: Value = match serde_json::from_slice(body) {
                 Ok(value) => value,
@@ -2243,6 +2300,241 @@ pub fn authorized(header_value: &str, token: &str) -> bool {
     header_value.trim() == format!("Bearer {token}")
 }
 
+/// Mint a random bearer token for the loopback bridge.
+///
+/// 32 bytes from the OS CSPRNG, rendered as 64 lowercase hex characters.
+/// The Android host mints the token in Rust so the JNI shell never has to
+/// invent its own crypto.
+pub fn generate_token() -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|error| format!("generating bridge token: {error}"))?;
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(&mut token, "{byte:02x}");
+    }
+    Ok(token)
+}
+
+/// Strict Content-Security-Policy for the editable UI.
+///
+/// The page may only load scripts, styles and modules from the gateway
+/// itself; `connect-src` is narrowed to same-origin and explicit loopback.
+/// No `unsafe-inline` or `unsafe-eval` is allowed, so `index.html` must keep
+/// its script and styles external.
+pub const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; connect-src 'self' http://127.0.0.1:8080 http://localhost:8080; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; worker-src 'none'";
+
+/// `GET /catalog[?url=...]`: fetch and validate catalog v2 server-side.
+fn catalog_route(raw_path: &str) -> (u16, Value) {
+    let url = query_param(raw_path, "url")
+        .map(|url| url.trim().to_owned())
+        .filter(|url| !url.is_empty())
+        .unwrap_or_else(|| crate::bootstrap::DEFAULT_CATALOG_URL.to_owned());
+    if !url.starts_with("https://") {
+        return (400, json!({ "error": "`url` must use https://" }));
+    }
+    match crate::bootstrap::fetch_catalog(&url) {
+        Ok(catalog) => (200, json!({ "result": catalog })),
+        Err(error) => (502, json!({ "error": error.to_string() })),
+    }
+}
+
+/// Decode a query-string component (`+` means space) or a path segment.
+fn percent_decode(input: &str, plus_as_space: bool) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return None;
+                }
+                let high = hex_value(bytes[index + 1])?;
+                let low = hex_value(bytes[index + 2])?;
+                out.push((high << 4) | low);
+                index += 3;
+            }
+            b'+' if plus_as_space => {
+                out.push(b' ');
+                index += 1;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn query_param(raw_path: &str, name: &str) -> Option<String> {
+    let query = raw_path.split_once('?')?.1;
+    for pair in query.split('&') {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(key, true)?;
+        if key == name {
+            return percent_decode(value, true);
+        }
+    }
+    None
+}
+
+/// Resolve a `/ui/...` path to a regular file inside `root`.
+///
+/// Rejects encoded slashes, backslashes, NULs, `.`/`..` segments and any
+/// canonicalized target that escapes `root` (including through symlinks).
+fn resolve_ui_file(root: &Path, relative: &str) -> Result<PathBuf, u16> {
+    if relative.is_empty() {
+        return Err(400);
+    }
+    let mut decoded = Vec::new();
+    for segment in relative.split('/') {
+        if segment.is_empty() {
+            return Err(400);
+        }
+        let segment = percent_decode(segment, false).ok_or(400u16)?;
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains('/')
+            || segment.contains('\\')
+            || segment.contains('\0')
+        {
+            return Err(400);
+        }
+        decoded.push(segment);
+    }
+    let root = fs::canonicalize(root).map_err(|_| 404u16)?;
+    if !root.is_dir() {
+        return Err(404);
+    }
+    let candidate = decoded
+        .iter()
+        .fold(root.clone(), |path, segment| path.join(segment));
+    let candidate = fs::canonicalize(candidate).map_err(|_| 404u16)?;
+    if !candidate.starts_with(&root) || !candidate.is_file() {
+        return Err(404);
+    }
+    Ok(candidate)
+}
+
+fn ui_content_type(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("html") | Some("htm") => "text/html; charset=utf-8",
+        Some("js") | Some("mjs") => "text/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") | Some("map") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("ico") => "image/x-icon",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("txt") => "text/plain; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    }
+}
+
+fn ui_error_response(status: u16, reason: &str, message: &str) -> Vec<u8> {
+    let body = format!("{message}\n");
+    format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: {UI_CSP}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+fn serve_ui_file(path: &Path, head_only: bool) -> Result<Vec<u8>, u16> {
+    let bytes = fs::read(path).map_err(|_| 500u16)?;
+    let mut response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nCross-Origin-Resource-Policy: same-origin\r\nContent-Security-Policy: {}\r\nConnection: close\r\n\r\n",
+        ui_content_type(path),
+        bytes.len(),
+        UI_CSP
+    )
+    .into_bytes();
+    if !head_only {
+        response.extend_from_slice(&bytes);
+    }
+    Ok(response)
+}
+
+/// Serve `GET /` and `GET /ui/*` from `ui_dir`, bypassing bearer auth.
+///
+/// Returns `None` when the request is not for the UI, so the caller can
+/// continue with authentication and API routing.
+fn static_ui_response(method: &str, path: &str, ui_dir: Option<&Path>) -> Option<Vec<u8>> {
+    // The two debug routes below are JSON API routes, not static files.
+    if path == "/ui/status" || path == "/ui/reload" {
+        return None;
+    }
+    let is_root = path == "/";
+    let is_ui = path == "/ui" || path.starts_with("/ui/");
+    if !is_root && !is_ui {
+        return None;
+    }
+    if method != "GET" && method != "HEAD" {
+        return Some(ui_error_response(
+            405,
+            "Method Not Allowed",
+            "method not allowed",
+        ));
+    }
+    if is_root {
+        return Some(
+            "HTTP/1.1 302 Found\r\nLocation: /ui/index.html\r\nContent-Length: 0\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
+                .as_bytes()
+                .to_vec(),
+        );
+    }
+    let Some(root) = ui_dir else {
+        return Some(ui_error_response(
+            404,
+            "Not Found",
+            "ui directory is not configured",
+        ));
+    };
+    let relative = if path == "/ui" || path == "/ui/" {
+        "index.html"
+    } else {
+        &path["/ui/".len()..]
+    };
+    // The store keeps the live UI in `<ui_dir>/current`; a flat directory is
+    // still accepted for older installs and hand-made fixtures.
+    let live = root.join(crate::ui_store::CURRENT);
+    let serve_root = if live.is_dir() {
+        live
+    } else {
+        root.to_path_buf()
+    };
+    let response = match resolve_ui_file(&serve_root, relative) {
+        Ok(file) => serve_ui_file(&file, method == "HEAD").unwrap_or_else(|status| {
+            ui_error_response(status, "Internal Server Error", "could not read ui file")
+        }),
+        Err(400) => ui_error_response(400, "Bad Request", "invalid ui path"),
+        Err(_) => ui_error_response(404, "Not Found", "ui file not found"),
+    };
+    Some(response)
+}
+
 /// Encode a `(status, json)` pair as a raw HTTP/1.1 response.
 fn http_response(status: u16, value: &Value) -> Vec<u8> {
     let body = serde_json::to_vec(value).unwrap_or_default();
@@ -2270,6 +2562,7 @@ pub struct Server {
     backend: Arc<dyn ToolBackend>,
     token: Option<String>,
     approvals: Arc<Approvals>,
+    ui_dir: Option<PathBuf>,
 }
 
 impl Server {
@@ -2294,7 +2587,17 @@ impl Server {
             backend,
             token,
             approvals: Arc::new(approvals),
+            ui_dir: None,
         }
+    }
+
+    /// Serve the editable UI (`GET /ui/*`, `/` redirect) from `ui_dir`.
+    ///
+    /// Without this the static routes answer 404 while every API route keeps
+    /// working; the Android shell always passes `<filesDir>/ui`.
+    pub fn with_ui_dir(mut self, ui_dir: impl Into<PathBuf>) -> Self {
+        self.ui_dir = Some(ui_dir.into());
+        self
     }
 
     /// Bind `addr` (e.g. `127.0.0.1:8080`) and serve until the process ends.
@@ -2308,12 +2611,14 @@ impl Server {
                     let backend = self.backend.clone();
                     let token = self.token.clone();
                     let approvals = self.approvals.clone();
+                    let ui_dir = self.ui_dir.clone();
                     std::thread::spawn(move || {
                         let _ = serve_connection(
                             &stream,
                             backend.as_ref(),
                             token.as_deref(),
                             &approvals,
+                            ui_dir.as_deref(),
                         );
                     });
                 }
@@ -2330,6 +2635,7 @@ fn serve_connection(
     backend: &dyn ToolBackend,
     token: Option<&str>,
     approvals: &Approvals,
+    ui_dir: Option<&Path>,
 ) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
 
@@ -2367,6 +2673,17 @@ fn serve_connection(
         reader.read_exact(&mut body)?;
     }
 
+    // Static UI files (and the `/` redirect) are served before the bearer
+    // check: the WebView must load the page before it can ask
+    // `android.token()` for the header. Only `/ui/*` is static; every API
+    // route stays behind auth below.
+    if let Some(response) = static_ui_response(&method, &path, ui_dir) {
+        let mut stream = stream.try_clone()?;
+        stream.write_all(&response)?;
+        stream.flush()?;
+        return Ok(());
+    }
+
     // Auth: every route except /health and /live needs the bearer token.
     if let Some(token) = token
         && path != "/health"
@@ -2377,6 +2694,29 @@ fn serve_connection(
         });
         if !ok {
             let response = http_response(401, &json!({ "error": "unauthorized" }));
+            let mut stream = stream.try_clone()?;
+            stream.write_all(&response)?;
+            stream.flush()?;
+            return Ok(());
+        }
+    }
+
+    // UI debug/control routes: the store status the shell polls and an
+    // explicit reload request for CI and desktop tests. Both are behind the
+    // bearer token like every other API route.
+    if let Some(root) = ui_dir {
+        let debug = match (method.as_str(), path.as_str()) {
+            ("GET", "/ui/status") => {
+                Some((200, json!({ "result": crate::ui_store::status(root) })))
+            }
+            ("POST", "/ui/reload") => match crate::ui_store::bump_reload(root) {
+                Ok(reload) => Some((200, json!({ "result": { "ok": true, "reload": reload } }))),
+                Err(error) => Some((500, json!({ "error": error.to_string() }))),
+            },
+            _ => None,
+        };
+        if let Some((status, value)) = debug {
+            let response = http_response(status, &value);
             let mut stream = stream.try_clone()?;
             stream.write_all(&response)?;
             stream.flush()?;
@@ -2486,6 +2826,266 @@ mod tests {
         assert_eq!(status, 200);
         assert_eq!(value["ok"], true);
         assert_eq!(value["upstream"], "https://opencode.ai/inference/openai/v1");
+    }
+
+    #[test]
+    fn generated_tokens_are_random_hex() {
+        let first = generate_token().unwrap();
+        let second = generate_token().unwrap();
+        assert_eq!(first.len(), 64);
+        assert!(first.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn static_ui_serves_files_and_blocks_traversal() {
+        let temp = tempfile::tempdir().unwrap();
+        let ui_dir = temp.path().join("ui");
+        fs::create_dir_all(&ui_dir).unwrap();
+        fs::write(
+            ui_dir.join("index.html"),
+            "<!doctype html><script type=\"module\" src=\"/ui/app.js\"></script>",
+        )
+        .unwrap();
+        fs::write(ui_dir.join("app.js"), "export const ok = true;").unwrap();
+        fs::write(temp.path().join("secret.txt"), "do not serve").unwrap();
+
+        let response = static_ui_response("GET", "/", Some(&ui_dir)).unwrap();
+        let response = String::from_utf8(response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 302 Found\r\n"));
+        assert!(response.contains("Location: /ui/index.html\r\n"));
+
+        let response =
+            String::from_utf8(static_ui_response("GET", "/ui/index.html", Some(&ui_dir)).unwrap())
+                .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(response.contains("Content-Type: text/html; charset=utf-8\r\n"));
+        assert!(response.contains(&format!("Content-Security-Policy: {UI_CSP}\r\n")));
+        assert!(response.contains("connect-src 'self' http://127.0.0.1:8080"));
+        assert!(!response.contains("unsafe-inline"));
+        assert!(
+            response.ends_with("export const ok = true;") || response.contains("<!doctype html>")
+        );
+
+        let js = String::from_utf8(static_ui_response("GET", "/ui/app.js", Some(&ui_dir)).unwrap())
+            .unwrap();
+        assert!(js.contains("Content-Type: text/javascript; charset=utf-8\r\n"));
+
+        let head =
+            String::from_utf8(static_ui_response("HEAD", "/ui/index.html", Some(&ui_dir)).unwrap())
+                .unwrap();
+        assert!(head.ends_with("\r\n\r\n"));
+
+        for path in [
+            "/ui/../secret.txt",
+            "/ui/%2e%2e/secret.txt",
+            "/ui/%2e%2e%2fsecret.txt",
+            "/ui/..%5csecret.txt",
+            "/ui//index.html",
+        ] {
+            let response =
+                String::from_utf8(static_ui_response("GET", path, Some(&ui_dir)).unwrap()).unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+                "{path}: {response}"
+            );
+            assert!(!response.contains("do not serve"));
+        }
+
+        let missing =
+            String::from_utf8(static_ui_response("GET", "/ui/missing.js", Some(&ui_dir)).unwrap())
+                .unwrap();
+        assert!(missing.starts_with("HTTP/1.1 404 Not Found\r\n"));
+
+        let wrong_method =
+            String::from_utf8(static_ui_response("POST", "/ui/index.html", Some(&ui_dir)).unwrap())
+                .unwrap();
+        assert!(wrong_method.starts_with("HTTP/1.1 405 Method Not Allowed\r\n"));
+
+        let unconfigured =
+            String::from_utf8(static_ui_response("GET", "/ui/index.html", None).unwrap()).unwrap();
+        assert!(unconfigured.starts_with("HTTP/1.1 404 Not Found\r\n"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn static_ui_refuses_symlinks_that_escape_the_root() {
+        let temp = tempfile::tempdir().unwrap();
+        let ui_dir = temp.path().join("ui");
+        fs::create_dir_all(&ui_dir).unwrap();
+        fs::write(temp.path().join("secret.txt"), "do not serve").unwrap();
+        std::os::unix::fs::symlink(temp.path().join("secret.txt"), ui_dir.join("leak.txt"))
+            .unwrap();
+        let response =
+            String::from_utf8(static_ui_response("GET", "/ui/leak.txt", Some(&ui_dir)).unwrap())
+                .unwrap();
+        assert!(response.starts_with("HTTP/1.1 404 Not Found\r\n"));
+        assert!(!response.contains("do not serve"));
+    }
+
+    #[test]
+    fn static_ui_serves_the_current_store_layout() {
+        let temp = tempfile::tempdir().unwrap();
+        let ui_dir = temp.path().join("ui");
+        let current = ui_dir.join("current");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(
+            current.join("index.html"),
+            "<!doctype html><title>current ui</title>",
+        )
+        .unwrap();
+        fs::write(ui_dir.join("version"), "2\n").unwrap();
+
+        let response =
+            String::from_utf8(static_ui_response("GET", "/ui/index.html", Some(&ui_dir)).unwrap())
+                .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("<title>current ui</title>"));
+
+        // Store metadata outside `current/` is never served as a UI file.
+        for path in [
+            "/ui/version",
+            "/ui/candidate/index.html",
+            "/ui/previous/index.html",
+        ] {
+            let response =
+                String::from_utf8(static_ui_response("GET", path, Some(&ui_dir)).unwrap()).unwrap();
+            assert!(
+                response.starts_with("HTTP/1.1 404 Not Found\r\n"),
+                "{path}: {response}"
+            );
+        }
+    }
+
+    fn connection_response(ui_dir: Option<&Path>, token: Option<&str>, request: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let approvals = Arc::new(Approvals::new());
+        let ui_dir = ui_dir.map(Path::to_path_buf);
+        let token = token.map(str::to_owned);
+        let worker = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            serve_connection(
+                &stream,
+                backend.as_ref(),
+                token.as_deref(),
+                &approvals,
+                ui_dir.as_deref(),
+            )
+            .unwrap();
+        });
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        client.read_to_string(&mut response).unwrap();
+        worker.join().unwrap();
+        response
+    }
+
+    #[test]
+    fn static_ui_does_not_require_bearer_but_apis_do() {
+        let temp = tempfile::tempdir().unwrap();
+        let ui_dir = temp.path().join("ui");
+        fs::create_dir_all(&ui_dir).unwrap();
+        fs::write(
+            ui_dir.join("index.html"),
+            "<!doctype html><title>ui</title>",
+        )
+        .unwrap();
+
+        let request =
+            "GET /ui/index.html HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nConnection: close\r\n\r\n";
+        let response = connection_response(Some(&ui_dir), Some("secret"), request);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        assert!(response.contains("<title>ui</title>"));
+
+        let redirect = connection_response(
+            Some(&ui_dir),
+            Some("secret"),
+            "GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(redirect.starts_with("HTTP/1.1 302 Found\r\n"));
+
+        let api = connection_response(
+            Some(&ui_dir),
+            Some("secret"),
+            "GET /plugins HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(api.starts_with("HTTP/1.1 401 Unauthorized\r\n"), "{api}");
+    }
+
+    #[test]
+    fn ui_debug_routes_are_authenticated_and_track_status_and_reload() {
+        let temp = tempfile::tempdir().unwrap();
+        let ui_dir = temp.path().join("ui");
+        let current = ui_dir.join("current");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(current.join("index.html"), "<!doctype html>").unwrap();
+        fs::write(current.join("app.js"), "export {};").unwrap();
+        fs::write(current.join("theme.json"), r#"{"version":"1.2.3"}"#).unwrap();
+
+        let get_status = "GET /ui/status HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nConnection: close\r\n\r\n";
+        let post_reload = "POST /ui/reload HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+
+        let unauthorized = connection_response(
+            Some(&ui_dir),
+            Some("secret"),
+            "GET /ui/status HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            unauthorized.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{unauthorized}"
+        );
+        let unauthorized_reload = connection_response(
+            Some(&ui_dir),
+            Some("secret"),
+            "POST /ui/reload HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        assert!(
+            unauthorized_reload.starts_with("HTTP/1.1 401 Unauthorized\r\n"),
+            "{unauthorized_reload}"
+        );
+
+        let status = connection_response(Some(&ui_dir), Some("secret"), get_status);
+        assert!(status.starts_with("HTTP/1.1 200 OK\r\n"), "{status}");
+        assert!(status.contains("\"state\":\"ready\""), "{status}");
+        assert!(status.contains("\"version\":0"), "{status}");
+        assert!(status.contains("\"reload\":0"), "{status}");
+        assert!(status.contains("\"index.html\""), "{status}");
+        assert!(status.contains("\"app.js\""), "{status}");
+
+        let reload = connection_response(Some(&ui_dir), Some("secret"), post_reload);
+        assert!(reload.starts_with("HTTP/1.1 200 OK\r\n"), "{reload}");
+        assert!(reload.contains("\"ok\":true"), "{reload}");
+        assert!(reload.contains("\"reload\":1"), "{reload}");
+
+        let status_after = connection_response(Some(&ui_dir), Some("secret"), get_status);
+        assert!(status_after.contains("\"reload\":1"), "{status_after}");
+    }
+
+    #[test]
+    fn catalog_route_rejects_non_https_urls_without_network() {
+        let backend = MockBackend::new();
+        let approvals = Approvals::new();
+        let (status, value) = route(
+            &backend,
+            &approvals,
+            "GET",
+            "/catalog?url=http%3A%2F%2Fexample.test%2Fcatalog-v2.json",
+            b"",
+        );
+        assert_eq!(status, 400);
+        assert!(value["error"].as_str().unwrap().contains("https://"));
+    }
+
+    #[test]
+    fn query_params_are_percent_decoded_once() {
+        assert_eq!(
+            query_param("/catalog?url=https%3A%2F%2Fexample.test%2Fa+b", "url").as_deref(),
+            Some("https://example.test/a b")
+        );
+        assert_eq!(query_param("/catalog", "url"), None);
     }
 
     #[test]

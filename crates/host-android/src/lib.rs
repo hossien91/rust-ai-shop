@@ -1,9 +1,13 @@
 //! # host-android
 //!
-//! JNI bridge for the Android shell (phase 6). The Kotlin side owns the
-//! Android Keystore; this crate only exports the entry points the JVM calls
-//! and implements [`KeystoreSecrets`], a [`Secrets`] source backed by the
-//! Kotlin `KeystoreBridge` object.
+//! JNI bridge for the Android shell. The Kotlin side owns the Android
+//! Keystore and a thin WebView shell; this crate exports the narrow entry
+//! points the JVM calls: start the in-process HTTP bridge, hand the minted
+//! bearer token to Kotlin, run the UI bootstrap, record `uiReady`, and roll
+//! back a UI that never reports ready.
+//! [`KeystoreSecrets`] is a [`Secrets`] source backed by the Kotlin
+//! `KeystoreBridge` object. No domain API crosses this boundary: the UI
+//! talks HTTP to `127.0.0.1:8080` like any other client.
 //!
 //! ## Kotlin contract
 //!
@@ -41,7 +45,7 @@ use plugin_sdk::secrets::{SecretError, Secrets};
 /// FQCN of the Kotlin bridge class (JNI internal name: slashes, not dots).
 ///
 /// The Kotlin object lives in `ai.rustaishop.core` (the same package as
-/// `NativeBackend` and `ApiClient`); the JNI name must match it exactly or
+/// `NativeBackend`); the JNI name must match it exactly or
 /// `find_class` fails on every secret lookup.
 pub const KEYSTORE_BRIDGE_CLASS: &str = "ai/rustaishop/core/KeystoreBridge";
 /// Method name and signature of the Kotlin read entry point.
@@ -64,6 +68,17 @@ static JAVA_VM: OnceLock<jni::JavaVM> = OnceLock::new();
 #[cfg(target_os = "android")]
 static BRIDGE_CLASS_REF: OnceLock<jni::objects::Global<jni::objects::JClass<'static>>> =
     OnceLock::new();
+
+/// Bearer token minted once by `startServer` and handed to Kotlin through
+/// `nativeToken()`. It never leaves the process over JNI except this exact
+/// string; secrets still go only through Keystore.
+#[cfg(target_os = "android")]
+static BRIDGE_TOKEN: OnceLock<String> = OnceLock::new();
+
+/// Last version reported by the WebView (`android.uiReady(version)`), kept
+/// for diagnostics only.
+#[cfg(target_os = "android")]
+static UI_READY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 /// A [`Secrets`] source that asks the Kotlin `KeystoreBridge` for values.
 ///
@@ -195,11 +210,12 @@ pub extern "system" fn JNI_OnLoad(
     JNI_VERSION_1_6
 }
 
-/// Entry point the Kotlin shell calls (`NativeBackend.startServer`): load
-/// **every** plugin bundle under `plugins_dir` and run [`host::serve::Server`]
-/// on `127.0.0.1:port` in a background thread, so `ApiClient` reaches
-/// `/health`, `/tools`, `/call`, `/v1/chat/completions` and the plugins' own
-/// routes with no external backend binary on the device.
+/// Entry point the Kotlin shell calls (`NativeBackend.startServer`): mint a
+/// bearer token, load **every** plugin bundle under `plugins_dir`, and run
+/// [`host::serve::Server`] on `127.0.0.1:port` in a background thread, so the
+/// WebView reaches `/ui/*`, `/health`, `/tools`, `/call`,
+/// `/v1/chat/completions` and the plugins' own routes with no external
+/// backend binary on the device.
 ///
 /// Loading all bundles (rather than one named plugin) is what makes chat work
 /// on the device: the store plugin provides `store.*` while the model provider
@@ -219,6 +235,10 @@ pub extern "system" fn JNI_OnLoad(
 /// shell can install or repair plugins through the bridge's `/plugins/...`
 /// routes without a restart. Only a data directory or builtins failure — where
 /// no plugin could ever run — is an error from this call.
+///
+/// The token is generated here with the OS CSPRNG and exposed to Kotlin via
+/// `nativeToken()`; the static UI under `ui_dir` is served on `/ui/*` with a
+/// strict CSP, while API routes stay bearer-protected.
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -227,8 +247,8 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     _instance: jni::sys::jobject,
     j_plugins_dir: jni::sys::jstring,
     j_data_dir: jni::sys::jstring,
+    j_ui_dir: jni::sys::jstring,
     port: jni::sys::jint,
-    j_token: jni::sys::jstring,
 ) -> jni::sys::jstring {
     // The JVM hands a native method its own JNIEnv: `EnvUnowned::with_env` is
     // the jni crate's sanctioned way to borrow it for this call (the main
@@ -236,18 +256,15 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     // hides which call actually failed).
     // SAFETY: `raw_env` is the live JNIEnv of this native call.
     let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
-    let outcome = unowned.with_env(
-        |env| -> jni::errors::Result<(String, String, Option<String>)> {
-            Ok((
-                jstring_to_owned(env, j_plugins_dir)?,
-                jstring_to_owned(env, j_data_dir)?,
-                // A null token is legitimate: the bridge then runs without auth.
-                jstring_to_owned(env, j_token).ok(),
-            ))
-        },
-    );
+    let outcome = unowned.with_env(|env| -> jni::errors::Result<(String, String, String)> {
+        Ok((
+            jstring_to_owned(env, j_plugins_dir)?,
+            jstring_to_owned(env, j_data_dir)?,
+            jstring_to_owned(env, j_ui_dir)?,
+        ))
+    });
 
-    let (plugins_dir, data_dir, token) = match outcome.into_outcome() {
+    let (plugins_dir, data_dir, ui_dir) = match outcome.into_outcome() {
         jni::Outcome::Ok(tuple) => tuple,
         jni::Outcome::Err(err) => {
             return error_to_jstring(
@@ -262,12 +279,24 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
 
     let plugins_path = std::path::Path::new(&plugins_dir);
     let data_path = std::path::Path::new(&data_dir);
+    let ui_path = std::path::Path::new(&ui_dir);
+    let token = match BRIDGE_TOKEN.get() {
+        Some(existing) => existing.clone(),
+        None => match host::serve::generate_token() {
+            Ok(token) => {
+                let _ = BRIDGE_TOKEN.set(token.clone());
+                BRIDGE_TOKEN.get().cloned().unwrap_or(token)
+            }
+            Err(error) => return error_to_jstring(raw_env, &error),
+        },
+    };
     // Secrets come from the Kotlin Keystore, not the environment: a phone has
     // no `AISHOP_SECRET_*` variables, so the default source would fail every
     // lookup closed and plugins such as model-openai could never read a key.
-    let (router, skipped) = match host::serve::PluginRouter::load_all(
+    let (router, skipped) = match host::serve::PluginRouter::load_all_with_ui(
         plugins_path,
         data_path,
+        ui_path,
         std::sync::Arc::new(KeystoreSecrets::new()),
     ) {
         Ok(loaded) => loaded,
@@ -285,13 +314,157 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
         eprintln!("rust-ai-shop: plugin not loaded: {note}");
     }
     let backend: std::sync::Arc<dyn host::serve::ToolBackend> = std::sync::Arc::new(router);
-    let server = host::serve::Server::new(backend, token, Some(data_path));
+    let server =
+        host::serve::Server::new(backend, Some(token), Some(data_path)).with_ui_dir(ui_path);
     let addr = format!("127.0.0.1:{}", port.clamp(1, 65_535));
     std::thread::spawn(move || {
         let _ = server.run(&addr);
     });
     // Success: a null jstring.
     std::ptr::null_mut()
+}
+
+/// Return the bearer token minted by `startServer`, or `null` before it ran.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_nativeToken(
+    raw_env: *mut jni::sys::JNIEnv,
+    _instance: jni::sys::jobject,
+) -> jni::sys::jstring {
+    let Some(token) = BRIDGE_TOKEN.get() else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: `raw_env` is the live JNIEnv of this native call.
+    let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
+    match unowned.with_env(|env| env.new_string(token)).into_outcome() {
+        jni::Outcome::Ok(s) => s.into_raw(),
+        _ => std::ptr::null_mut(),
+    }
+}
+
+/// Record the UI version reported by the WebView (`android.uiReady`).
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_nativeUiReady(
+    raw_env: *mut jni::sys::JNIEnv,
+    _instance: jni::sys::jobject,
+    j_version: jni::sys::jstring,
+) {
+    // SAFETY: `raw_env` is the live JNIEnv of this native call.
+    let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
+    let version = unowned.with_env(|env| jstring_to_owned(env, j_version));
+    if let jni::Outcome::Ok(version) = version.into_outcome() {
+        if let Ok(mut slot) = UI_READY.lock() {
+            *slot = Some(version.clone());
+        }
+        eprintln!("rust-ai-shop: uiReady version={version}");
+    }
+}
+
+/// Fetch catalog v2, verify and install `ui.zip` into `ui_dir`.
+///
+/// Returns `null` on success (including when `current/index.html` already exists)
+/// and a diagnostic string on any failure. An empty `catalog_url` selects
+/// [`host::bootstrap::DEFAULT_CATALOG_URL`].
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_nativeBootEnsureUi(
+    raw_env: *mut jni::sys::JNIEnv,
+    _instance: jni::sys::jobject,
+    j_ui_dir: jni::sys::jstring,
+    j_catalog_url: jni::sys::jstring,
+) -> jni::sys::jstring {
+    // SAFETY: `raw_env` is the live JNIEnv of this native call.
+    let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
+    let outcome = unowned.with_env(|env| -> jni::errors::Result<(String, String)> {
+        Ok((
+            jstring_to_owned(env, j_ui_dir)?,
+            jstring_to_owned(env, j_catalog_url)?,
+        ))
+    });
+    let (ui_dir, catalog_url) = match outcome.into_outcome() {
+        jni::Outcome::Ok(tuple) => tuple,
+        jni::Outcome::Err(err) => {
+            return error_to_jstring(
+                raw_env,
+                &format!("failed to read bootEnsureUi arguments: {err:?}"),
+            );
+        }
+        jni::Outcome::Panic(_) => {
+            return error_to_jstring(raw_env, "panicked reading bootEnsureUi arguments");
+        }
+    };
+    match host::bootstrap::ensure_ui(std::path::Path::new(&ui_dir), &catalog_url) {
+        Ok(installed) => {
+            eprintln!(
+                "rust-ai-shop: ui {} (version {})",
+                if installed.already_installed {
+                    "already installed"
+                } else {
+                    "installed"
+                },
+                installed.version
+            );
+            std::ptr::null_mut()
+        }
+        Err(error) => {
+            let message = format!("installing ui: {error}");
+            eprintln!("rust-ai-shop: {message}");
+            error_to_jstring(raw_env, &message)
+        }
+    }
+}
+
+/// Restore the previous UI into `current` after the WebView's `uiReady`
+/// watchdog fires.
+///
+/// Returns `null` on success and a diagnostic string on failure. The native
+/// store keeps the broken `current` as `candidate` and bumps the reload
+/// counter, so the shell can reload the WebView onto the restored UI.
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_nativeRollbackUi(
+    raw_env: *mut jni::sys::JNIEnv,
+    _instance: jni::sys::jobject,
+    j_ui_dir: jni::sys::jstring,
+) -> jni::sys::jstring {
+    // SAFETY: `raw_env` is the live JNIEnv of this native call.
+    let mut unowned = unsafe { jni::EnvUnowned::from_raw(raw_env) };
+    let outcome = unowned.with_env(|env| jstring_to_owned(env, j_ui_dir));
+    let ui_dir = match outcome.into_outcome() {
+        jni::Outcome::Ok(dir) => dir,
+        jni::Outcome::Err(err) => {
+            return error_to_jstring(
+                raw_env,
+                &format!("failed to read rollbackUi argument: {err:?}"),
+            );
+        }
+        jni::Outcome::Panic(_) => {
+            return error_to_jstring(raw_env, "panicked reading rollbackUi argument");
+        }
+    };
+    match host::ui_store::rollback(std::path::Path::new(&ui_dir)) {
+        Ok(status) => {
+            eprintln!(
+                "rust-ai-shop: ui rolled back to version {}",
+                status
+                    .get("status")
+                    .and_then(|value| value.get("version"))
+                    .and_then(|value| value.as_u64())
+                    .unwrap_or_default()
+            );
+            std::ptr::null_mut()
+        }
+        Err(error) => {
+            let message = format!("rolling back ui: {error}");
+            eprintln!("rust-ai-shop: {message}");
+            error_to_jstring(raw_env, &message)
+        }
+    }
 }
 
 /// Build a `jstring` carrying `message` so the Kotlin shell can surface why

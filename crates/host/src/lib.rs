@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod bootstrap;
 pub mod builtin;
 pub mod config;
 pub mod diagnostics;
@@ -20,6 +21,7 @@ pub mod signing;
 pub mod tls_http;
 pub mod tool_fs;
 pub mod trust;
+pub mod ui_store;
 
 use std::{
     fs,

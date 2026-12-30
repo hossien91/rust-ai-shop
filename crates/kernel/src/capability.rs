@@ -33,6 +33,9 @@ pub enum Capability {
     /// Call tools on another plugin through the host's service bridge,
     /// naming the provided service (`"service:model"`).
     Service(String),
+    /// Read and edit the editable UI through the host's UI store
+    /// (`filesDir/ui`). The host confines every operation to that directory.
+    Ui,
 }
 
 impl Capability {
@@ -56,6 +59,7 @@ impl Capability {
             ("fs", false) => Ok(Self::Fs(list())),
             ("listen", false) => Ok(Self::Listen(list())),
             ("service", false) => Ok(Self::Service(rest.trim().to_owned())),
+            ("ui", _) => Ok(Self::Ui),
             _ => Err(KernelError::InvalidCapability(text.to_owned())),
         }
     }
@@ -72,6 +76,7 @@ impl fmt::Display for Capability {
             Self::Secrets => f.write_str("secrets"),
             Self::Process => f.write_str("process"),
             Self::Service(name) => write!(f, "service:{name}"),
+            Self::Ui => f.write_str("ui"),
         }
     }
 }
@@ -86,5 +91,18 @@ impl<'de> Deserialize<'de> for Capability {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let text = String::deserialize(deserializer)?;
         Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Capability;
+
+    #[test]
+    fn ui_capability_round_trips_through_text() {
+        let capability: Capability = serde_json::from_str("\"ui\"").unwrap();
+        assert_eq!(capability, Capability::Ui);
+        assert_eq!(capability.to_string(), "ui");
+        assert_eq!(serde_json::to_string(&capability).unwrap(), "\"ui\"");
     }
 }

@@ -420,6 +420,26 @@ impl WasmInstance {
             );
         }
 
+        // host_ui(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
+        {
+            let services = services.clone();
+            let capabilities = capabilities.clone();
+            builder = builder.with_function_in_namespace(
+                HOST_NAMESPACE,
+                "host_ui",
+                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+                [ValType::I64],
+                UserData::new(()),
+                move |plugin: &mut CurrentPlugin,
+                      args: &[Val],
+                      results: &mut [Val],
+                      _user_data: UserData<()>| {
+                    results[0] = Val::I64(host_ui_impl(plugin, &services, &capabilities, args));
+                    Ok(())
+                },
+            );
+        }
+
         let plugin = builder.build().map_err(|error| PluginError::Host {
             operation: "instantiate",
             message: error.to_string(),
@@ -520,6 +540,7 @@ impl PluginInstance for WasmInstance {
 pub struct BuiltinsServices {
     builtins: Builtins,
     bridge: ServiceBridge,
+    ui_dir: Option<PathBuf>,
 }
 
 impl BuiltinsServices {
@@ -528,7 +549,14 @@ impl BuiltinsServices {
         Self {
             builtins,
             bridge: ServiceBridge::default(),
+            ui_dir: None,
         }
+    }
+
+    /// Serve `host_ui` operations out of `ui_dir` (`filesDir/ui`).
+    pub fn with_ui_dir(mut self, ui_dir: impl Into<PathBuf>) -> Self {
+        self.ui_dir = Some(ui_dir.into());
+        self
     }
 
     /// The bridge these services route `call_service` through; publish
@@ -815,6 +843,25 @@ impl RuntimeServices for BuiltinsServices {
             hostname: "unknown".to_string(),
             path_separator: std::path::MAIN_SEPARATOR.to_string(),
         }
+    }
+
+    fn ui_op(&self, operation: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let Some(ui_dir) = &self.ui_dir else {
+            return Err(PluginError::Host {
+                operation: "ui",
+                message: "no ui directory is wired into this host".to_string(),
+            });
+        };
+        let value = crate::ui_store::dispatch(ui_dir, operation, input).map_err(|error| {
+            PluginError::Host {
+                operation: "ui",
+                message: error.to_string(),
+            }
+        })?;
+        serde_json::to_vec(&value).map_err(|error| PluginError::Host {
+            operation: "ui",
+            message: format!("encoding the ui result: {error}"),
+        })
     }
 }
 
@@ -1565,6 +1612,75 @@ fn host_list_services_impl(
     let cap = val_i64(&args[3]) as u64;
     let result = serde_json::json!({ "services": services.list_services() }).to_string();
     match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
+        Ok(_written) => result.len() as i64,
+        Err(error) => fail_neg(plugin, Status::Error as i32, error),
+    }
+}
+
+/// `host_ui`: run one UI store operation for the `ui` plugin.
+///
+/// Request JSON: `{"op":"list"|"read"|"write"|"apply"|"rollback"|"status"|
+/// "reload","input":{...}}`. The `ui` capability is checked before the store
+/// is touched; the store itself confines every path to `<filesDir>/ui`.
+fn host_ui_impl(
+    plugin: &mut CurrentPlugin,
+    services: &Arc<dyn RuntimeServices>,
+    capabilities: &[Capability],
+    args: &[Val],
+) -> i64 {
+    let req_ptr = val_i64(&args[0]) as u64;
+    let req_len = val_i64(&args[1]) as u64;
+    let out_ptr = val_i64(&args[2]) as u64;
+    let cap = val_i64(&args[3]) as u64;
+    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
+        Ok(bytes) => bytes,
+        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
+    };
+    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return fail_neg(
+                plugin,
+                Status::InvalidInput as i32,
+                format!("expected a JSON ui request: {error}"),
+            );
+        }
+    };
+    if !capabilities
+        .iter()
+        .any(|held| plugin_sdk::allows(held, &Capability::Ui))
+    {
+        return fail_neg(
+            plugin,
+            Status::PermissionDenied as i32,
+            "capability `ui` was not granted",
+        );
+    }
+    let Some(operation) = request_json.get("op").and_then(serde_json::Value::as_str) else {
+        return fail_neg(
+            plugin,
+            Status::InvalidInput as i32,
+            "ui request needs an `op` string",
+        );
+    };
+    let input = request_json
+        .get("input")
+        .cloned()
+        .unwrap_or_else(|| serde_json::json!({}));
+    let input_bytes = serde_json::to_vec(&input).unwrap_or_else(|_| b"{}".to_vec());
+    let result = match services.ui_op(operation, &input_bytes) {
+        Ok(result) => result,
+        Err(error) => {
+            let status = match &error {
+                PluginError::InvalidInput { .. } | PluginError::UnsupportedTool { .. } => {
+                    Status::InvalidInput
+                }
+                _ => Status::Error,
+            };
+            return fail_neg(plugin, status as i32, error.to_string());
+        }
+    };
+    match write_guest_result(plugin, out_ptr, cap, &result) {
         Ok(_written) => result.len() as i64,
         Err(error) => fail_neg(plugin, Status::Error as i32, error),
     }

@@ -2,144 +2,254 @@ package ai.rustaishop.core
 
 import android.content.Context
 import android.util.Log
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
 import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
-import java.util.UUID
 
 /**
- * JNI host for the Rust HTTP bridge (`crates/host-android`).
+ * Thin JNI host for the Rust HTTP bridge (`crates/host-android`).
  *
- * [start] boots `host::serve::PluginRouter` in-process on `127.0.0.1` and
- * points it at the app's private plugin directory (`<filesDir>/plugins`).
- * [ai.rustaishop.core.ApiClient] therefore reaches `/health`, `/tools`,
- * `/call`, `/v1/chat/completions`, `/plugins/...` and the plugins' own routes
- * with no external backend binary on the device. The host comes up with zero
- * plugins, so a fresh install starts with an empty registry and every plugin
- * is installed at runtime.
+ * The engine owns the single loopback gateway on `127.0.0.1:8080`: it loads
+ * the plugins from `<filesDir>/plugins`, serves the editable UI from
+ * `<filesDir>/ui/current`, and mints the bearer token in Rust. Kotlin never
+ * talks to plugins or domain APIs directly — the WebView uses the same HTTP
+ * routes as any other client and reads the token through `android.token()`.
  *
- * No plugin bundle is shipped in the APK: `assets/plugins/` is not read and
- * nothing is extracted on start. The APK carries only the Kotlin shell and the
- * Rust host/runtime; plugin bundles come from the catalog (or an https URL the
- * user enters) through `POST /plugins/install`, and whatever `<filesDir>/plugins`
- * contains after an install, update or `DELETE /plugins/{id}` is exactly what
- * the next launch loads.
- *
- * On failure the native side returns a diagnostic string (which step failed);
- * it is logged under the `NativeBackend` tag and returned to the caller as
- * [StartResult.Error] instead of the bare boolean the old version used, so a
- * broken bundle no longer surfaces later as a client `ConnectException`.
+ * The only things crossing JNI are engine lifecycle (`startServer`), the
+ * minted token, `uiReady(version)`, the first-boot UI installer, and the
+ * watchdog rollback back to `previous`.
  */
 object NativeBackend {
+    const val PORT = 8080
+    const val BASE_URL = "http://127.0.0.1:$PORT"
 
     private const val TAG = "NativeBackend"
+    private const val LIBRARY = "host_android"
+    private const val STARTUP_TIMEOUT_MS = 10_000L
+    private const val PROBE_TIMEOUT_MS = 500
 
-    /** Bearer token the in-process bridge requires on every route but `/health`. */
-    val token: String = UUID.randomUUID().toString() +
-        UUID.randomUUID().toString().replace("-", "")
+    private val lock = Any()
+    private val libraryLock = Any()
 
-    private var started = false
+    @Volatile private var libraryLoaded = false
+    @Volatile private var libraryError: String? = null
+    @Volatile private var engineState = "stopped"
+    @Volatile private var engineError: String? = null
+    @Volatile private var tokenValue: String? = null
+    @Volatile private var uiInstalling = false
+    @Volatile private var uiError: String? = null
 
-    // Suspending functions cannot use @Synchronized; a Mutex keeps startup
-    // single-flight without blocking a thread while the caller suspends.
-    private val startMutex = Mutex()
-
-    private val loadError: Throwable? = runCatching {
-        System.loadLibrary("host_android")
-    }.exceptionOrNull()
-
-    /** Result of [start]: [Ok] carries the token, [Error] the diagnostic. */
-    sealed interface StartResult {
-        data class Ok(val token: String) : StartResult
-        data class Error(val message: String) : StartResult
-    }
-
-    // Returns null once the accept loop is spawned, or a diagnostic string
-    // describing which step (argument read / boot) failed. Every bundle under
-    // pluginsDir is loaded; with none there the router still boots so the
-    // shell can install the first plugin through the bridge.
     private external fun startServer(
         pluginsDir: String,
         dataDir: String,
+        uiDir: String,
         port: Int,
-        token: String,
     ): String?
 
+    private external fun nativeToken(): String?
+
+    private external fun nativeUiReady(version: String)
+
+    private external fun nativeBootEnsureUi(uiDir: String, catalogUrl: String): String?
+
+    private external fun nativeRollbackUi(uiDir: String): String?
+
+    fun engineState(): String = engineState
+
+    fun engineError(): String? = engineError
+
+    fun token(): String? = tokenValue
+
+    fun uiInstalling(): Boolean = uiInstalling
+
+    fun uiError(): String? = uiError
+
+    fun isUiInstalled(context: Context): Boolean =
+        File(liveUiDir(context), "index.html").isFile
+
+    fun uiVersion(context: Context): String? {
+        val theme = runCatching {
+            val value = org.json.JSONObject(File(liveUiDir(context), "theme.json").readText())
+            value.optString("version").takeIf { it.isNotBlank() }
+        }.getOrNull()
+        if (theme != null) return theme
+        return runCatching {
+            File(context.filesDir, "ui/version").readText().trim().takeIf { it.isNotBlank() }
+        }.getOrNull()
+    }
+
+    /** The live UI directory: `ui/current`, or the legacy flat `ui/` layout. */
+    private fun liveUiDir(context: Context): File {
+        val root = File(context.filesDir, "ui")
+        val current = File(root, "current")
+        return if (File(current, "index.html").isFile) current else root
+    }
+
     /**
-     * Start the bridge and wait until `/live` answers (the accept loop binds
-     * on a background thread, so the first client call would otherwise race
-     * it and see a ConnectException).
-     * Idempotent: once [StartResult.Ok] is returned the token is reused.
-     *
-     * This is a suspend fun running its network poll on [Dispatchers.IO]:
-     * calling `HttpURLConnection` from the main thread throws
-     * `NetworkOnMainThreadException`, which a `runCatching` would silently
-     * swallow into "never healthy" — exactly the failure this avoids.
+     * Start the engine on a background thread. Idempotent while starting or
+     * running; after an error a retry clears the diagnostic and starts again.
      */
-    suspend fun start(context: Context, port: Int = 8080): StartResult =
-        startMutex.withLock {
-            if (started) return@withLock StartResult.Ok(token)
-            loadError?.let {
-                return@withLock StartResult.Error(
-                    "native bridge library unavailable: ${it.message}",
-                )
-            }
+    fun startAsync(context: Context) {
+        val appContext = context.applicationContext
+        synchronized(lock) {
+            if (engineState == "starting" || engineState == "running") return
+            engineState = "starting"
+            engineError = null
+        }
+        Thread({ startBlocking(appContext) }, "rust-ai-shop-engine").start()
+    }
 
-            withContext(Dispatchers.IO) {
-                // The APK carries no plugin bundles. Plugins live only in this
-                // app-private directory and are installed, enabled/disabled
-                // and removed at runtime through the bridge's `/plugins/...`
-                // routes (Settings → Plugins, fed by the catalog). The
-                // directory only has to exist so a fresh install can list and
-                // install into it.
-                val root = File(context.filesDir, "plugins").apply { mkdirs() }
+    private fun startBlocking(context: Context) {
+        val libError = ensureLibrary()
+        if (libError != null) {
+            fail(libError)
+            return
+        }
+        runCatching { KeystoreBridge.warm(context) }
+            .onFailure { Log.w(TAG, "warming Keystore secrets failed: ${it.javaClass.simpleName}") }
 
-                val data = File(context.filesDir, "bridge-data").apply { mkdirs() }
-                // JNI reads secrets through the Context-free KeystoreBridge
-                // path, which only sees the in-memory cache. Warm it first so
-                // keys stored on an earlier run reach the plugins; otherwise a
-                // secret is invisible until something reads it with a Context.
-                KeystoreBridge.warm(context)
-                val diagnostic = runCatching {
-                    startServer(root.absolutePath, data.absolutePath, port, token)
-                }.getOrElse { e ->
-                    Log.e(TAG, "startServer threw", e)
-                    "native startServer threw: ${e.message}"
-                }
-                if (diagnostic != null) {
-                    Log.e(TAG, "bridge did not start: $diagnostic")
-                    return@withContext StartResult.Error(diagnostic)
-                }
+        val filesDir = context.filesDir
+        val pluginsDir = File(filesDir, "plugins").apply { mkdirs() }
+        val dataDir = File(filesDir, "bridge-data").apply { mkdirs() }
+        val uiDir = File(filesDir, "ui")
 
-                // The loop binds on a background thread; poll /live until it
-                // answers (or give up loudly so the UI says why). /live, not
-                // /health: the plugin health check does a real upstream
-                // round-trip that can outlast this probe's read timeout and
-                // make a healthy bridge look dead on a slow network.
-                val deadline = System.currentTimeMillis() + 10_000
-                var lastError: String? = null
-                while (System.currentTimeMillis() < deadline) {
-                    val healthy = runCatching {
-                        (URL("http://127.0.0.1:$port/live").openConnection() as HttpURLConnection)
-                            .run { connectTimeout = 500; readTimeout = 500; responseCode in 200..299 }
-                    }.onFailure { e -> lastError = "${e.javaClass.simpleName}: ${e.message}" }
-                     .getOrDefault(false)
-                    if (healthy) {
-                        started = true
-                        Log.i(TAG, "bridge healthy on 127.0.0.1:$port")
-                        return@withContext StartResult.Ok(token)
+        val startError = runCatching {
+            startServer(pluginsDir.absolutePath, dataDir.absolutePath, uiDir.absolutePath, PORT)
+        }.getOrElse { "startServer threw ${it.javaClass.simpleName}: ${it.message.orEmpty()}" }
+        if (startError != null) {
+            fail(startError)
+            return
+        }
+
+        val deadline = System.nanoTime() + STARTUP_TIMEOUT_MS * 1_000_000L
+        var lastError: String? = null
+        while (System.nanoTime() < deadline) {
+            val probeError = probeLive()
+            if (probeError == null) {
+                val token = runCatching { nativeToken() }.getOrNull()
+                if (!token.isNullOrBlank()) {
+                    synchronized(lock) {
+                        tokenValue = token
+                        engineState = "running"
+                        engineError = null
                     }
-                    delay(150)
+                    return
                 }
-                val message = "bridge started but /live on 127.0.0.1:$port never answered within 10s" +
-                    (lastError?.let { " (last error: $it)" } ?: "")
-                Log.e(TAG, message)
-                StartResult.Error(message)
+                lastError = "nativeToken() returned null after /live answered"
+            } else {
+                lastError = probeError
+            }
+            try {
+                Thread.sleep(150)
+            } catch (interrupted: InterruptedException) {
+                Thread.currentThread().interrupt()
+                fail("engine startup interrupted")
+                return
             }
         }
+        fail(
+            "bridge started but /live on 127.0.0.1:$PORT never answered within 10s" +
+                (lastError?.let { " (last error: $it)" } ?: ""),
+        )
+    }
+
+    private fun fail(message: String) {
+        Log.e(TAG, message)
+        synchronized(lock) {
+            engineState = "error"
+            engineError = message
+        }
+    }
+
+    /** Returns null when `/live` answered 200, otherwise a short diagnostic. */
+    private fun probeLive(): String? {
+        val connection = (URL("$BASE_URL/live").openConnection() as HttpURLConnection)
+        return try {
+            connection.connectTimeout = PROBE_TIMEOUT_MS
+            connection.readTimeout = PROBE_TIMEOUT_MS
+            connection.requestMethod = "GET"
+            connection.useCaches = false
+            val code = connection.responseCode
+            if (code == HttpURLConnection.HTTP_OK) null else "HTTP $code"
+        } catch (error: Exception) {
+            error.message ?: error.javaClass.simpleName
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    /**
+     * Ask the native bootstrap to install `ui.zip` into `<filesDir>/ui/current`.
+     * An empty [catalogUrl] uses the default v2 catalog URL. Single-flight;
+     * failures stay in [uiError] until the next retry starts.
+     */
+    fun installUiAsync(context: Context, catalogUrl: String = "") {
+        val appContext = context.applicationContext
+        synchronized(lock) {
+            if (uiInstalling) return
+            if (engineState != "running") {
+                uiError = "engine is not running"
+                return
+            }
+            uiInstalling = true
+            uiError = null
+        }
+        Thread({
+            val libError = ensureLibrary()
+            val error = when {
+                libError != null -> libError
+                else -> runCatching {
+                    nativeBootEnsureUi(File(appContext.filesDir, "ui").absolutePath, catalogUrl)
+                }.getOrElse { "bootEnsureUi threw ${it.javaClass.simpleName}" }
+            }
+            synchronized(lock) {
+                uiError = error
+                uiInstalling = false
+            }
+            if (error != null) Log.e(TAG, "UI install failed: $error")
+        }, "rust-ai-shop-ui").start()
+    }
+
+    /** Forward the WebView's loaded UI version to the native host. */
+    fun uiReady(version: String) {
+        val libError = ensureLibrary()
+        if (libError != null) {
+            Log.w(TAG, "uiReady ignored: $libError")
+            return
+        }
+        runCatching { nativeUiReady(version) }
+            .onFailure { Log.w(TAG, "uiReady failed: ${it.javaClass.simpleName}") }
+    }
+
+    /**
+     * Restore `previous` into `current` after the UI failed its ready
+     * watchdog. Blocking; call from a background thread. Returns null on
+     * success or a diagnostic string on failure.
+     */
+    fun rollbackUi(context: Context): String? {
+        val libError = ensureLibrary()
+        if (libError != null) return libError
+        return runCatching {
+            nativeRollbackUi(File(context.filesDir, "ui").absolutePath)
+        }.getOrElse { "nativeRollbackUi threw ${it.javaClass.simpleName}" }
+    }
+
+    /** Returns null on success (library loaded), otherwise a diagnostic. */
+    private fun ensureLibrary(): String? {
+        if (libraryLoaded) return null
+        synchronized(libraryLock) {
+            if (libraryLoaded) return null
+            libraryError?.let { return it }
+            return try {
+                System.loadLibrary(LIBRARY)
+                libraryLoaded = true
+                null
+            } catch (error: Throwable) {
+                val message = "loading lib$LIBRARY.so failed: ${error.javaClass.simpleName}: ${error.message.orEmpty()}"
+                libraryError = message
+                Log.e(TAG, message)
+                message
+            }
+        }
+    }
 }

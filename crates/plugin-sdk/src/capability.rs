@@ -22,7 +22,8 @@ pub fn allows(granted: &Capability, requested: &Capability) -> bool {
         (Capability::Log, Capability::Log)
         | (Capability::Kv, Capability::Kv)
         | (Capability::Secrets, Capability::Secrets)
-        | (Capability::Process, Capability::Process) => true,
+        | (Capability::Process, Capability::Process)
+        | (Capability::Ui, Capability::Ui) => true,
         _ => false,
     }
 }
@@ -101,8 +102,11 @@ mod tests {
         assert!(allows(&Capability::Kv, &Capability::Kv));
         assert!(allows(&Capability::Secrets, &Capability::Secrets));
         assert!(allows(&Capability::Process, &Capability::Process));
+        assert!(allows(&Capability::Ui, &Capability::Ui));
         assert!(!allows(&Capability::Log, &Capability::Kv));
         assert!(!allows(&Capability::Kv, &Capability::Log));
+        assert!(!allows(&Capability::Ui, &Capability::Log));
+        assert!(!allows(&Capability::Log, &Capability::Ui));
     }
 
     #[test]

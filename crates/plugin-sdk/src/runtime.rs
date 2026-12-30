@@ -186,6 +186,18 @@ pub trait RuntimeServices: Send + Sync {
         })
     }
 
+    /// Run one operation against the host's editable UI store (`ui`).
+    ///
+    /// Deny-by-default: a host that was not wired with a UI directory answers
+    /// with a typed error instead of pretending the operation worked.
+    fn ui_op(&self, operation: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let _ = (operation, input);
+        Err(PluginError::Host {
+            operation: "ui",
+            message: String::from("no ui store is wired into this host"),
+        })
+    }
+
     /// Read structured log entries (`log`).
     fn log_read(&self, limit: usize) -> Vec<crate::LogEntry> {
         let _ = limit;
