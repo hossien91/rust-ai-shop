@@ -91,23 +91,6 @@ fn instantiate(
     PluginEngine::new().instantiate(Module::Wasm(bytes), sandbox, services)
 }
 
-/// Minimal guest: the five exports, each returning success.
-fn minimal_wat() -> Vec<u8> {
-    wat::parse_str(
-        r#"
-        (module
-            (memory (export "memory") 1)
-            (func (export "plugin_manifest") (result i32) (i32.const 0))
-            (func (export "plugin_load") (result i32) (i32.const 0))
-            (func (export "plugin_start") (result i32) (i32.const 0))
-            (func (export "plugin_stop") (result i32) (i32.const 0))
-            (func (export "plugin_call") (result i32) (i32.const 0))
-        )
-        "#,
-    )
-    .expect("valid minimal WAT")
-}
-
 /// Guest that returns `manifest` from `plugin_manifest` and echoes the
 /// `plugin_call` envelope through the extism kernel.
 fn echo_guest(manifest: &str) -> Vec<u8> {

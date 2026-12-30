@@ -333,7 +333,7 @@ fn read_kernel_memory(
         usize::try_from(offset).map_err(|_| format!("invalid guest memory pointer {offset}"))?;
     let length =
         usize::try_from(len).map_err(|_| format!("guest buffer length {len} is too large"))?;
-    let data = kernel.memory.data(&*caller);
+    let data = kernel.memory.data(caller);
     let end = start
         .checked_add(length)
         .ok_or_else(|| "guest buffer overflows memory".to_string())?;

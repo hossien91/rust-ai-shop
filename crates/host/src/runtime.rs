@@ -125,7 +125,7 @@ impl BuiltinsServices {
     }
 
     /// Install the destination used by `fs.export` (Android MediaStore).
-    pub fn with_export_sink(mut self, sink: Arc<dyn crate::workspace::ExportSink>) -> Self {
+    pub fn with_export_sink(self, sink: Arc<dyn crate::workspace::ExportSink>) -> Self {
         self.workspace.set_export_sink(sink);
         self
     }
@@ -2060,7 +2060,8 @@ mod tests {
                 headers.insert("Cookie".to_owned(), cookie);
             }
         }
-        let host = url_host(&url).unwrap_or_else(|| panic!("MCP_E2E_URL has no host: {url}"));
+        let host = crate::workspace::url_host(&url)
+            .unwrap_or_else(|| panic!("MCP_E2E_URL has no host: {url}"));
 
         let Some(path) = mcp_wasm_artifact() else {
             if std::env::var_os("CI").is_some() {

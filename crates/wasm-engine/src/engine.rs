@@ -381,9 +381,7 @@ impl WasmPlugin {
                 Err(error) => format!("unable to load error message from memory: {error}"),
             };
             let code = match &call_result {
-                Ok(()) if results.first().is_some() => {
-                    results.first().and_then(Val::i32).unwrap_or(-1)
-                }
+                Ok(()) if !results.is_empty() => results.first().and_then(Val::i32).unwrap_or(-1),
                 Ok(()) => 0,
                 Err(_) => -1,
             };

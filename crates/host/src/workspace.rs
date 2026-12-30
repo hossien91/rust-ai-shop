@@ -964,7 +964,7 @@ fn sanitize_name(input: &str, fallback: &str) -> String {
     cleaned.chars().take(120).collect()
 }
 
-fn url_host(url: &str) -> Option<String> {
+pub(crate) fn url_host(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     if authority.is_empty() {
