@@ -42,6 +42,7 @@ impl AccessMode {
 }
 
 /// One minted, not-yet-confirmed call.
+#[derive(Debug)]
 struct Pending {
     tool: String,
     input: Vec<u8>,
