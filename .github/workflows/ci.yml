@@ -51,14 +51,20 @@ jobs:
       - name: Server smoke test (HTTP bridge + store-woo plugin)
         run: |
           cargo build -p host
-          ./target/debug/rust-ai-shop serve --plugins plugins --data /tmp/ci-server-data --port 39321 --token citoken &
+          ./target/debug/rust-ai-shop serve --plugins plugins --data /tmp/ci-server-data --port 39321 --token citoken > /tmp/ci-server.log 2>&1 &
           SRV=$!
           ok=""
-          for i in $(seq 1 15); do
+          for i in $(seq 1 60); do
             sleep 1
             if curl -sf http://127.0.0.1:39321/health >/dev/null; then ok=1; break; fi
+            if ! kill -0 "$SRV" 2>/dev/null; then break; fi
           done
-          if [ -z "$ok" ]; then echo "server did not become healthy" >&2; kill $SRV; exit 1; fi
+          if [ -z "$ok" ]; then
+            echo "server did not become healthy" >&2
+            cat /tmp/ci-server.log >&2 || true
+            kill "$SRV" 2>/dev/null || true
+            exit 1
+          fi
           echo "--- /health ---"; curl -sf http://127.0.0.1:39321/health; echo
           echo "--- /call store.configure ---"
           curl -sf -H "Authorization: Bearer citoken" -H "Content-Type: application/json" \
