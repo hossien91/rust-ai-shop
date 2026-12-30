@@ -98,6 +98,43 @@ rollback رابط کاربری.
   قابل export است. تست واقعی MediaStore/مسیر قدیمی نیازمند دستگاه یا امولاتور
   است و در این تغییرات اجرا نشده است.
 
+## صفحهٔ تنظیمات پلاگین‌ها
+
+تب «افزونه‌ها» هر پلاگین نصب‌شده را به‌صورت کارت نشان می‌دهد؛ با لمس کارت،
+صفحهٔ جزئیات آن با دکمه‌های فعال/غیرفعال، حذف و فرم تنظیمات باز می‌شود. فرم از
+روی بلوک `[[config]]` در `plugin.toml` همان پلاگین ساخته می‌شود (خروجی
+`GET /plugins` فیلد `config` هر پلاگین را برمی‌گرداند)، پس پلاگین‌های بدون این
+بلوک فقط پیام «فیلد تنظیماتی اعلام نشده» را نشان می‌دهند.
+
+- فیلدهای `text`، `number` و `boolean` یک‌جا به ابزار `config_tool` پلاگین
+  فرستاده می‌شوند (اگر پلاگین `config_read_tool` داشته باشد، مقدار فعلی هنگام
+  باز شدن فرم خوانده و پر می‌شود). نمونه: `model.configure` در
+  `model-openai` و `store.configure` در `store-woo`.
+- فیلدهای `kind = "secret"` هرگز از HTTP محلی رد نمی‌شوند: مقدارشان با
+  `window.android.secretSet(key, value)` مستقیم در Android Keystore ذخیره
+  می‌شود و پلاگین همان را با نام `key` از سرویس `secrets` می‌خواند. برای
+  همین، `key` فیلد secret باید دقیقاً نام secret مورد انتظار پلاگین باشد
+  (مثل `openai_api_key`، `zen_api_key` یا `wc_consumer_key`).
+
+نمونهٔ اعلام فرم در `plugin.toml`:
+
+```toml
+config_tool = "model.configure"       # ابزاری که فیلدهای غیر-secret را ذخیره می‌کند
+config_read_tool = "model.configure"  # اختیاری: ابزاری که مقدار فعلی را برمی‌گرداند
+
+[[config]]
+key = "base_url"
+label = "آدرس API"
+kind = "text"
+required = true
+default = "https://api.openai.com/v1"
+
+[[config]]
+key = "openai_api_key"
+label = "کلید API"
+kind = "secret"
+```
+
 ## تأیید و مجوزها
 
 - مسیرهای نوشتن حساس (storage write، `ui.apply/rollback`، مدیریت پلاگین،

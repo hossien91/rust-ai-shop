@@ -9,8 +9,35 @@ version = "0.1.0"
 # `allowed_hosts`. `kv` holds the saved Base URL and default model.
 capabilities = ["log", "kv", "secrets", "http:*"]
 
+# The settings form shown when this plugin is opened on the plugins page.
+# `model.configure` stores the Base URL and default model in KV and returns
+# the resulting config, so it doubles as the read tool when called with `{}`.
+config_tool = "model.configure"
+config_read_tool = "model.configure"
+
 # The role this plugin plays for others: the agent asks the host's service
 # bridge for `model`, never for this plugin id, so another provider can
 # take the role over without touching the caller.
 [provides]
 model = "1.0.0"
+
+[[config]]
+key = "base_url"
+label = "آدرس API"
+kind = "text"
+required = true
+default = "https://api.openai.com/v1"
+hint = "ریشهٔ API، مثل https://api.openai.com/v1 — بدون /chat/completions"
+
+[[config]]
+key = "model"
+label = "مدل پیش‌فرض"
+kind = "text"
+default = "gpt-4o-mini"
+hint = "شناسهٔ مدل، مثل gpt-4o-mini"
+
+[[config]]
+key = "openai_api_key"
+label = "کلید API"
+kind = "secret"
+hint = "در Keystore گوشی ذخیره می‌شود و فقط به همین پلاگین می‌رسد"

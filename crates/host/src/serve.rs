@@ -47,6 +47,8 @@ use plugin_sdk::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox
 use serde_json::{Value, json};
 use wasm_engine::{CoreEngine, CoreResponse};
 
+use crate::plugin_config::PluginConfig;
+
 /// The workspace directory beside the bridge data directory.
 ///
 /// Desktop/server installs store data in `<root>/data`, so the workspace is
@@ -169,6 +171,8 @@ pub struct WasmBridge {
     write_tools: Vec<String>,
     /// HTTP routes the plugin registers (from `plugin.toml`).
     routes: Vec<plugin_sdk::Route>,
+    /// The settings form the plugin declares (`[[config]]` in `plugin.toml`).
+    config: PluginConfig,
 }
 
 impl WasmBridge {
@@ -295,6 +299,7 @@ impl WasmBridge {
                     .collect()
             })
             .unwrap_or_default();
+        let config = PluginConfig::from_manifest_text(&manifest_text)?;
 
         // The WASM module: the shipped `plugin.wasm`, or the cargo artifact.
         let artifact = format!("{}.wasm", manifest.id.as_str().replace('-', "_"));
@@ -344,6 +349,7 @@ impl WasmBridge {
             tools_tool,
             write_tools,
             routes,
+            config,
         })
     }
 
@@ -357,6 +363,7 @@ impl WasmBridge {
             tools_tool: tools_tool.into(),
             write_tools: Vec::new(),
             routes: Vec::new(),
+            config: PluginConfig::default(),
         }
     }
 
@@ -373,6 +380,11 @@ impl WasmBridge {
     /// Roles the plugin provides, from the `provides` table.
     pub fn roles(&self) -> &[String] {
         &self.roles
+    }
+
+    /// The settings form this plugin declares in `plugin.toml`.
+    pub fn config(&self) -> &PluginConfig {
+        &self.config
     }
 
     /// A shared handle to the running instance — what the service bridge
@@ -460,6 +472,7 @@ impl ToolBackend for WasmBridge {
                 "status": "loaded",
                 "roles": self.roles,
                 "tools": tools,
+                "config": self.config,
             }]
         })
     }
@@ -492,6 +505,7 @@ struct PluginFailure {
     id: String,
     version: String,
     error: String,
+    config: PluginConfig,
 }
 
 /// One installed plugin that `plugins.lock` marks as disabled.
@@ -499,6 +513,7 @@ struct PluginFailure {
 struct DisabledPlugin {
     id: String,
     version: String,
+    config: PluginConfig,
 }
 
 /// The result of one scan of the plugins directory.
@@ -852,6 +867,7 @@ impl RouterCore {
                     "status": "loaded",
                     "roles": bridge.roles(),
                     "tools": tools,
+                    "config": bridge.config(),
                 }),
             ));
         }
@@ -867,6 +883,7 @@ impl RouterCore {
                     "roles": [],
                     "tools": [],
                     "error": failure.error,
+                    "config": failure.config,
                 }),
             ));
         }
@@ -881,6 +898,7 @@ impl RouterCore {
                     "status": "disabled",
                     "roles": [],
                     "tools": [],
+                    "config": disabled.config,
                 }),
             ));
         }
@@ -1359,6 +1377,7 @@ fn build_router_state(
                 id: String::new(),
                 version: String::new(),
                 error: note,
+                config: PluginConfig::default(),
             });
             Vec::new()
         }
@@ -1384,6 +1403,7 @@ fn build_router_state(
                     id: directory_name,
                     version: String::new(),
                     error: message,
+                    config: PluginConfig::default(),
                 });
                 continue;
             }
@@ -1397,12 +1417,17 @@ fn build_router_state(
                     id: directory_name,
                     version: String::new(),
                     error: message,
+                    config: PluginConfig::default(),
                 });
                 continue;
             }
         };
         let id = manifest.id.as_str().to_string();
         let version = manifest.version.to_string();
+        // Best-effort here: a malformed `[[config]]` block makes an enabled
+        // plugin fail to load in `WasmBridge::load`, while disabled and
+        // failed entries still list without a form.
+        let config = PluginConfig::from_manifest_text(&manifest_text).unwrap_or_default();
         if manifest.sidecar.is_some() {
             let message =
                 "sidecar plugins are not supported by the server router (WASM only)".to_string();
@@ -1411,11 +1436,16 @@ fn build_router_state(
                 id,
                 version,
                 error: message,
+                config,
             });
             continue;
         }
         if !lock.enabled(&manifest.id) {
-            state.disabled.push(DisabledPlugin { id, version });
+            state.disabled.push(DisabledPlugin {
+                id,
+                version,
+                config,
+            });
             continue;
         }
         match WasmBridge::load_with_services(&dir, runtime_services.clone()) {
@@ -1437,6 +1467,7 @@ fn build_router_state(
                     id,
                     version,
                     error: message,
+                    config,
                 });
             }
         }
@@ -3499,6 +3530,67 @@ mod tests {
         // rather than silently absent.
         assert_eq!(plugins[0]["roles"], json!(["model"]));
         assert_eq!(plugins[0]["tools"], json!(["model.chat"]));
+    }
+
+    #[test]
+    fn the_plugins_route_exposes_the_declared_settings_form() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let plugins_dir = root.path().join("plugins");
+        let data_dir = root.path().join("data");
+        let dir = plugins_dir.join("settings-demo");
+        std::fs::create_dir_all(&dir).expect("plugin dir");
+        std::fs::write(
+            dir.join("plugin.toml"),
+            r#"
+id = "settings-demo"
+name = "Settings demo"
+version = "0.1.0"
+config_tool = "demo.configure"
+config_read_tool = "demo.settings"
+
+[[config]]
+key = "base_url"
+label = "API root"
+kind = "text"
+required = true
+default = "https://api.example.com/v1"
+
+[[config]]
+key = "demo_api_key"
+label = "API key"
+kind = "secret"
+"#,
+        )
+        .expect("manifest");
+        std::fs::write(dir.join("plugin.wasm"), minimal_wasm()).expect("wasm");
+
+        let (router, _) = load_plugins(&plugins_dir, &data_dir);
+        let h = Harness::new(Arc::new(router));
+
+        let (status, value) = h.json("GET", "/plugins", b"");
+        assert_eq!(status, 200, "get failed: {value}");
+        let plugin = &value["result"]["plugins"][0];
+        assert_eq!(plugin["id"], "settings-demo");
+        assert_eq!(plugin["config"]["tool"], "demo.configure");
+        assert_eq!(plugin["config"]["read_tool"], "demo.settings");
+        assert_eq!(
+            plugin["config"]["fields"],
+            json!([
+                {
+                    "key": "base_url",
+                    "label": "API root",
+                    "kind": "text",
+                    "required": true,
+                    "default": "https://api.example.com/v1"
+                },
+                {
+                    "key": "demo_api_key",
+                    "label": "API key",
+                    "kind": "secret",
+                    "required": false
+                }
+            ])
+        );
     }
 
     #[test]

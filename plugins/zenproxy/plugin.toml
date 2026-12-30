@@ -19,3 +19,11 @@ capabilities = ["log", "http:127.0.0.1,opencode.ai", "secrets"]
 # (model-openai, say) can take the role over without touching the caller.
 [provides]
 model = "1.0.0"
+
+# Settings shown when this plugin is opened on the plugins page. Zen's free
+# tier needs no key; the only setting is the optional BYOK secret.
+[[config]]
+key = "zen_api_key"
+label = "کلید API (اختیاری)"
+kind = "secret"
+hint = "برای دسترسی BYOK؛ خالی بگذارید تا از مدل‌های رایگان استفاده شود"

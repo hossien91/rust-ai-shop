@@ -290,6 +290,37 @@ store = "1.0.0"
 storage = "^1"
 ```
 
+### فرم تنظیمات پلاگین (`[[config]]`)
+
+پلاگینی که تنظیمات دارد فرمش را در همان `plugin.toml` اعلام می‌کند و
+`host::plugin_config::PluginConfig` آن را می‌خواند؛ سپس `GET /plugins` فیلد
+`config` را برای هر پلاگین (بارگذاری‌شده، غیرفعال یا failed) برمی‌گرداند و UI
+فرم را بدون کد اختصاصی برای هر پلاگین رندر می‌کند. این بلوک بخشی از
+`Manifest::canonical_bytes` نیست و امضای مانیفست را تغییر نمی‌دهد.
+
+```toml
+config_tool = "store.configure"       # ابزار ذخیره‌ی فیلدهای غیر-secret
+config_read_tool = "store.settings"   # اختیاری: ابزار خواندن مقدار فعلی
+
+[[config]]
+key = "base_url"                      # کلید ورودی ابزار configure
+label = "آدرس فروشگاه"
+kind = "text"                         # text | number | boolean | secret
+required = true
+default = "https://shop.example.com"
+hint = "فقط HTTPS"
+
+[[config]]
+key = "wc_consumer_key"               # نام secret در سرویس secrets
+label = "Consumer Key"
+kind = "secret"
+```
+
+فیلد `secret` هرگز از HTTP محلی رد نمی‌شود: UI مقدار را با
+`window.android.secretSet(key, value)` در Keystore می‌نویسد و پلاگین همان را
+با نام `key` می‌خواند. فیلدهای دیگر یک‌جا به `config_tool` می‌روند و
+`config_read_tool` (اگر باشد) مقادیر فعلی را برای پر کردن فرم برمی‌گرداند.
+
 ## ۸. حل وابستگی و ترتیب راه‌اندازی
 
 `Registry::startup_order()` یک DFS تکراری (بدون بازگشت، با stack صریح) روی گراف

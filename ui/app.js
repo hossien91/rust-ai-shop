@@ -898,6 +898,318 @@ function StorePage({ run, onStatus }) {
 /* Plugins                                                             */
 /* ------------------------------------------------------------------ */
 
+function pluginConfigFields(plugin) {
+  const config = plugin && plugin.config;
+  if (!config || !Array.isArray(config.fields)) return [];
+  return config.fields;
+}
+
+/*
+ * The detail page of one installed plugin. Its settings form is rendered
+ * from the `[[config]]` block the plugin declares in `plugin.toml` (served
+ * in `GET /plugins`), so a plugin author writes fields, not UI code.
+ *
+ * Non-secret fields are sent together to the plugin's `config.tool` and
+ * current values are pre-filled from `config.read_tool` when it has one.
+ * Secret fields are never sent over the local bridge: each one is written
+ * straight to the Android Keystore under its `key`, which is the secret
+ * name the plugin reads back through its `secrets` capability.
+ */
+function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
+  const fields = pluginConfigFields(plugin);
+  const config = (plugin && plugin.config) || {};
+  const readTool = config.read_tool || "";
+  const saveTool = config.tool || "";
+  const [values, setValues] = useState({});
+  const [presence, setPresence] = useState({});
+  const [loadingConfig, setLoadingConfig] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+
+  const refreshPresence = useCallback(() => {
+    const next = {};
+    for (const field of fields) {
+      if (field.kind === "secret") next[field.key] = hasSecret(field.key);
+    }
+    setPresence(next);
+  }, [fields]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const defaults = {};
+    for (const field of fields) {
+      if (field.kind === "secret") continue;
+      defaults[field.key] =
+        field.default === undefined || field.default === null
+          ? ""
+          : String(field.default);
+    }
+    setValues(defaults);
+    refreshPresence();
+    if (!readTool || fields.length === 0) return undefined;
+    setLoadingConfig(true);
+    callTool(readTool, {}, plugin.id)
+      .then((response) => {
+        if (cancelled) return;
+        const data =
+          response && Object.prototype.hasOwnProperty.call(response, "result")
+            ? response.result
+            : response;
+        if (!data || typeof data !== "object") return;
+        setValues((previous) => {
+          const next = { ...previous };
+          for (const field of fields) {
+            if (field.kind === "secret") continue;
+            const value = data[field.key];
+            if (value !== undefined && value !== null) {
+              next[field.key] = String(value);
+            }
+          }
+          return next;
+        });
+      })
+      .catch(() => {
+        /* keep the declared defaults when the read tool is unavailable */
+      })
+      .finally(() => {
+        if (!cancelled) setLoadingConfig(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [plugin.id, readTool, fields, refreshPresence]);
+
+  const setValue = (key, value) =>
+    setValues((previous) => ({ ...previous, [key]: value }));
+
+  const save = async () => {
+    setSaving(true);
+    setError("");
+    setNotice("");
+    try {
+      const input = {};
+      const secrets = [];
+      for (const field of fields) {
+        const raw = values[field.key];
+        if (field.kind === "secret") {
+          const secret = (raw || "").trim();
+          if (secret) {
+            secrets.push([field.key, secret]);
+          } else if (field.required && !hasSecret(field.key)) {
+            throw new Error("مقدار «" + field.label + "» الزامی است.");
+          }
+          continue;
+        }
+        if (field.kind === "boolean") {
+          input[field.key] = Boolean(raw);
+          continue;
+        }
+        const text =
+          raw === undefined || raw === null ? "" : String(raw).trim();
+        if (text === "") {
+          if (field.required) {
+            throw new Error("مقدار «" + field.label + "» الزامی است.");
+          }
+          continue;
+        }
+        if (field.kind === "number") {
+          const number = Number(text);
+          if (!Number.isFinite(number)) {
+            throw new Error("«" + field.label + "» باید عدد باشد.");
+          }
+          input[field.key] = number;
+        } else {
+          input[field.key] = text;
+        }
+      }
+      // The plugin validates and stores the non-secret fields first, so a
+      // rejected URL does not leave newly typed keys behind.
+      if (saveTool && Object.keys(input).length > 0) {
+        let result = await callTool(saveTool, input, plugin.id);
+        if (result && result.requires_approval) {
+          if (
+            !(await confirm(
+              "ذخیرهٔ تنظیمات نیاز به تأیید دارد. تأیید می‌کنید؟",
+            ))
+          ) {
+            throw new Error("عملیات تأیید نشد.");
+          }
+          result = await callTool(
+            saveTool,
+            input,
+            plugin.id,
+            result.approval,
+          );
+        }
+      }
+      for (const [name, value] of secrets) saveSecret(name, value);
+      if (secrets.length > 0) {
+        setValues((previous) => {
+          const next = { ...previous };
+          for (const field of fields) {
+            if (field.kind === "secret") next[field.key] = "";
+          }
+          return next;
+        });
+        refreshPresence();
+      }
+      setNotice("تنظیمات ذخیره شد.");
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const loaded = plugin.loaded !== false;
+
+  return html`
+    <div class="stack">
+      <div class="row-between">
+        <button type="button" class="btn btn-ghost btn-small" onClick=${onBack}>
+          ← بازگشت به افزونه‌ها
+        </button>
+        <span
+          class=${"badge " +
+          (plugin.status || (plugin.enabled ? "loaded" : "disabled"))}
+        >
+          ${plugin.status || (plugin.enabled ? "loaded" : "disabled")}
+          ${plugin.version ? " • v" + plugin.version : ""}
+        </span>
+      </div>
+
+      <section class="card stack">
+        <div class="row-between">
+          <h2>${plugin.id}</h2>
+          <span class="muted">
+            ${plugin.version ? "نسخه " + plugin.version : ""}
+          </span>
+        </div>
+        ${plugin.roles && plugin.roles.length > 0
+          ? html`<div class="row">
+              ${plugin.roles.map(
+                (role) =>
+                  html`<span class="chip" key=${role}>${role}</span>`,
+              )}
+            </div>`
+          : null}
+        ${plugin.tools && plugin.tools.length > 0
+          ? html`<div class="plugin-tools">
+              ابزارها (${faNumber(plugin.tools.length)}):
+              ${plugin.tools.join("، ")}
+            </div>`
+          : null}
+        ${plugin.error
+          ? html`<div class="error-box">${plugin.error}</div>`
+          : null}
+      </section>
+
+      <section class="card stack">
+        <h2>تنظیمات</h2>
+        ${notice ? html`<div class="notice">${notice}</div>` : null}
+        ${error ? html`<div class="error-box">${error}</div>` : null}
+        ${fields.length === 0
+          ? html`<p class="muted">
+              این پلاگین فیلد تنظیماتی اعلام نکرده است.
+            </p>`
+          : !loaded
+            ? html`<p class="muted">
+                این پلاگین بارگذاری نشده است؛ برای تغییر تنظیمات ابتدا آن را
+                فعال و سپس «بازخوانی» کنید.
+              </p>`
+            : html`
+                ${loadingConfig
+                  ? html`<p class="muted">در حال خواندن تنظیمات فعلی…</p>`
+                  : null}
+                ${fields.map((field) => {
+                  const id = "cfg-" + plugin.id + "-" + field.key;
+                  const isSecret = field.kind === "secret";
+                  return html`
+                    <div class="field" key=${field.key}>
+                      <label for=${id}>
+                        ${field.label}${field.required ? " *" : ""}
+                      </label>
+                      ${field.kind === "boolean"
+                        ? html`<input
+                            id=${id}
+                            type="checkbox"
+                            checked=${Boolean(values[field.key])}
+                            onChange=${(event) =>
+                              setValue(
+                                field.key,
+                                event.currentTarget.checked,
+                              )}
+                          />`
+                        : html`<input
+                            id=${id}
+                            class="input"
+                            dir="ltr"
+                            type=${field.kind === "secret"
+                              ? "password"
+                              : field.kind === "number"
+                                ? "number"
+                                : "text"}
+                            autocomplete="off"
+                            value=${values[field.key] ?? ""}
+                            placeholder=${isSecret && presence[field.key]
+                              ? "ذخیره شده — برای تغییر مقدار جدید وارد کنید"
+                              : field.default || ""}
+                            onInput=${(event) =>
+                              setValue(
+                                field.key,
+                                event.currentTarget.value,
+                              )}
+                          />`}
+                      ${field.hint
+                        ? html`<span class="hint">${field.hint}</span>`
+                        : null}
+                      ${isSecret
+                        ? html`<span class="hint">
+                            ${presence[field.key]
+                              ? "✓ در Keystore ذخیره شده است"
+                              : "هنوز ذخیره نشده است"}
+                          </span>`
+                        : null}
+                    </div>
+                  `;
+                })}
+                <div class="row">
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    disabled=${saving || loadingConfig}
+                    onClick=${save}
+                  >
+                    ${saving ? "در حال ذخیره…" : "ذخیرهٔ تنظیمات"}
+                  </button>
+                </div>
+              `}
+      </section>
+
+      <section class="card stack">
+        <h2>مدیریت</h2>
+        <div class="plugin-actions">
+          <button
+            type="button"
+            class="btn btn-small"
+            onClick=${() => onToggle(plugin)}
+          >
+            ${plugin.enabled ? "غیرفعال کردن" : "فعال کردن"}
+          </button>
+          <button
+            type="button"
+            class="btn btn-small btn-danger"
+            onClick=${() => onRemove(plugin)}
+          >
+            حذف
+          </button>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
 function PluginsPage() {
   const [plugins, setPlugins] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -907,6 +1219,7 @@ function PluginsPage() {
   const [catalog, setCatalog] = useState(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState("");
+  const [selectedId, setSelectedId] = useState("");
   const confirmDialog = useConfirm();
 
   const withApproval = useCallback(
@@ -1051,6 +1364,32 @@ function PluginsPage() {
     return packages.filter((pkg) => pkg && pkg.kind === "plugin");
   }, [catalog]);
 
+  const selectedPlugin = useMemo(
+    () => plugins.find((plugin) => plugin.id === selectedId) || null,
+    [plugins, selectedId],
+  );
+
+  if (selectedPlugin) {
+    return html`
+      <div class="stack">
+        <${PluginDetail}
+          key=${selectedPlugin.id}
+          plugin=${selectedPlugin}
+          confirm=${confirmDialog.confirm}
+          onBack=${() => setSelectedId("")}
+          onToggle=${toggle}
+          onRemove=${remove}
+        />
+        ${confirmDialog.pending
+          ? html`<${ConfirmDialog}
+              message=${confirmDialog.pending}
+              onDecide=${confirmDialog.decide}
+            />`
+          : null}
+      </div>
+    `;
+  }
+
   return html`
     <div class="stack">
       ${notice ? html`<div class="notice">${notice}</div>` : null}
@@ -1078,13 +1417,30 @@ function PluginsPage() {
             </button>
           </div>
         </div>
+        ${plugins.length > 0
+          ? html`<p class="muted">
+              برای دیدن صفحهٔ تنظیمات، روی پلاگین بزنید.
+            </p>`
+          : null}
         ${loading && plugins.length === 0
           ? html`<p class="muted">در حال بارگذاری…</p>`
           : plugins.length === 0
             ? html`<div class="empty">هیچ پلاگینی نصب نیست.</div>`
             : plugins.map(
                 (plugin) => html`
-                  <div class="plugin-card" key=${plugin.id}>
+                  <div
+                    class="plugin-card clickable"
+                    key=${plugin.id}
+                    role="button"
+                    tabindex="0"
+                    onClick=${() => setSelectedId(plugin.id)}
+                    onKeyDown=${(event) => {
+                      if (event.key === "Enter" || event.key === " ") {
+                        event.preventDefault();
+                        setSelectedId(plugin.id);
+                      }
+                    }}
+                  >
                     <div class="row-between">
                       <strong>${plugin.id}</strong>
                       <span
@@ -1114,9 +1470,22 @@ function PluginsPage() {
                     <div class="plugin-actions">
                       <button
                         type="button"
+                        class="btn btn-small btn-primary"
+                        onClick=${(event) => {
+                          event.stopPropagation();
+                          setSelectedId(plugin.id);
+                        }}
+                      >
+                        تنظیمات
+                      </button>
+                      <button
+                        type="button"
                         class="btn btn-small"
                         disabled=${!!busy}
-                        onClick=${() => toggle(plugin)}
+                        onClick=${(event) => {
+                          event.stopPropagation();
+                          toggle(plugin);
+                        }}
                       >
                         ${plugin.enabled ? "غیرفعال کردن" : "فعال کردن"}
                       </button>
@@ -1124,7 +1493,10 @@ function PluginsPage() {
                         type="button"
                         class="btn btn-small btn-danger"
                         disabled=${!!busy}
-                        onClick=${() => remove(plugin)}
+                        onClick=${(event) => {
+                          event.stopPropagation();
+                          remove(plugin);
+                        }}
                       >
                         حذف
                       </button>

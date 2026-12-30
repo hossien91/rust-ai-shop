@@ -6,6 +6,12 @@ name = "WooCommerce store"
 version = "0.1.0"
 capabilities = ["log", "kv", "http:*", "secrets", "listen:127.0.0.1:8080"]
 
+# The settings form shown when this plugin is opened on the plugins page.
+# `store.configure` saves the shop URL in KV; `store.settings` reads it back
+# (never the secrets) so the form opens with the current host filled in.
+config_tool = "store.configure"
+config_read_tool = "store.settings"
+
 # Tools that change the shop. The HTTP bridge refuses to run them without a
 # two-step approval: the first call mints a short-lived token, the confirmed
 # call carries it back (read tools are never gated).
@@ -41,3 +47,36 @@ store = "1.0.0"
 
 [requires]
 storage = "^1"
+
+[[config]]
+key = "base_url"
+label = "آدرس فروشگاه"
+kind = "text"
+required = true
+hint = "فقط HTTPS، مثل https://shop.example.com"
+
+[[config]]
+key = "wc_consumer_key"
+label = "Consumer Key"
+kind = "secret"
+hint = "کلید REST API ووکامرس (ck_…)"
+required = true
+
+[[config]]
+key = "wc_consumer_secret"
+label = "Consumer Secret"
+kind = "secret"
+hint = "رمز REST API ووکامرس (cs_…)"
+required = true
+
+[[config]]
+key = "wp_username"
+label = "نام کاربری وردپرس"
+kind = "secret"
+hint = "برای آپلود رسانه لازم است"
+
+[[config]]
+key = "wp_app_password"
+label = "Application Password وردپرس"
+kind = "secret"
+hint = "برای آپلود رسانه لازم است"

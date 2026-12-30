@@ -15,6 +15,7 @@ pub mod diagnostics;
 pub mod history;
 pub mod installer;
 pub mod ops;
+pub mod plugin_config;
 pub mod runtime;
 pub mod secrets;
 pub mod serve;

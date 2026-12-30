@@ -438,6 +438,11 @@ button { cursor: pointer; }
 
 /* Plugins */
 .plugin-card { display: flex; flex-direction: column; gap: 6px; }
+.plugin-card.clickable { cursor: pointer; border-radius: 12px; }
+.plugin-card.clickable:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
 .plugin-tools { font-size: 11px; color: var(--muted); word-break: break-word; }
 .plugin-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 
