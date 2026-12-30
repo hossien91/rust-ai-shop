@@ -61,6 +61,21 @@ impl<C: Context> UiPlugin<C> {
         }
         self.context.ui(operation, input)
     }
+
+    /// List this plugin's tools for the host's routing index.
+    fn tools_list(&self) -> Result<Vec<u8>, PluginError> {
+        let tools: Vec<Value> = <Self as Plugin>::tools(self)
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_vec(&serde_json::json!({ "tools": tools })).unwrap_or_default())
+    }
 }
 
 impl<C: Context> Plugin for UiPlugin<C> {
@@ -125,21 +140,6 @@ impl<C: Context> Plugin for UiPlugin<C> {
             ),
         ];
         TOOLS
-    }
-
-    /// List this plugin's tools for the host's routing index.
-    fn tools_list(&self) -> Result<Vec<u8>, PluginError> {
-        let tools: Vec<Value> = Self::tools()
-            .iter()
-            .map(|tool| {
-                serde_json::json!({
-                    "name": tool.name,
-                    "description": tool.description,
-                    "input_schema": tool.input_schema,
-                })
-            })
-            .collect();
-        Ok(serde_json::to_vec(&serde_json::json!({ "tools": tools })).unwrap_or_default())
     }
 
     fn manifest() -> Manifest {
