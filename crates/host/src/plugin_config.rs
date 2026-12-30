@@ -185,7 +185,7 @@ impl ConfigField {
             required,
             default,
             hint,
-            extra: table,
+            extra: table.into_iter().collect(),
         })
     }
 }
