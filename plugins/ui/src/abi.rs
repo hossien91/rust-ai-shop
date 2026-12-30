@@ -135,11 +135,7 @@ impl Context for ExtismContext {
             serde_json::from_slice(input).unwrap_or_else(|_| json!({}))
         };
         let payload = json!({ "op": operation, "input": input }).to_string();
-        let response = self.host_call("ui", host_ui, &payload)?;
-        serde_json::from_slice(&response).map_err(|error| PluginError::Host {
-            operation: "ui",
-            message: format!("host_ui returned invalid JSON: {error}"),
-        })
+        self.host_call("ui", host_ui, &payload)
     }
 }
 
