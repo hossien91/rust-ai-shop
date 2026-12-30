@@ -3,8 +3,10 @@
 //!
 //! WASM plugin that lets the agent inspect, edit, apply and roll back the
 //! editable UI. It provides the `ui` service (version `1.0.0`) and asks for
-//! the `ui` capability. The six tools mirror the host UI store:
+//! the `ui` capability. The tools mirror the host UI store, plus the
+//! `ui.tools.list` discovery tool the host router uses:
 //!
+//! - `ui.tools.list` — list this plugin's tools for the host router;
 //! - `ui.list` — list files in `current`, `candidate` or `previous`;
 //! - `ui.read` — read a file (defaults to `current`);
 //! - `ui.write` — write a file into `candidate/` (seeded from `current/`);
@@ -64,6 +66,7 @@ impl<C: Context> UiPlugin<C> {
 impl<C: Context> Plugin for UiPlugin<C> {
     fn call(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         match tool {
+            "ui.tools.list" => self.tools_list(),
             "ui.list" => self.dispatch(tool, "list", input),
             "ui.read" => self.dispatch(tool, "read", input),
             "ui.write" => self.dispatch(tool, "write", input),
@@ -85,6 +88,11 @@ impl<C: Context> Plugin for UiPlugin<C> {
 
     fn tools(&self) -> &'static [Tool] {
         static TOOLS: &[Tool] = &[
+            Tool::with_schema(
+                "ui.tools.list",
+                "List the tools this plugin exposes. Output: {\"tools\": [...]} with name, description and input schema.",
+                r#"{"type":"object"}"#,
+            ),
             Tool::with_schema(
                 "ui.list",
                 "List UI files; optional `dir` is current, candidate or previous.",
@@ -117,6 +125,21 @@ impl<C: Context> Plugin for UiPlugin<C> {
             ),
         ];
         TOOLS
+    }
+
+    /// List this plugin's tools for the host's routing index.
+    fn tools_list(&self) -> Result<Vec<u8>, PluginError> {
+        let tools: Vec<Value> = Self::tools()
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
+                })
+            })
+            .collect();
+        Ok(serde_json::to_vec(&serde_json::json!({ "tools": tools })).unwrap_or_default())
     }
 
     fn manifest() -> Manifest {
