@@ -493,7 +493,7 @@ jobs:
           libs=$(printf '%s\n' "$entries" | grep '^lib/' || true)
           expected=$(printf '%s\n' \
             "lib/arm64-v8a/libhost_android.so" \
-            "lib/arm64-v8a/libc++_shared.so")
+            "lib/arm64-v8a/libc++_shared.so" | sort)
           test "$libs" = "$expected" || {
             echo "unexpected native libraries in APK:"
             echo "$libs"

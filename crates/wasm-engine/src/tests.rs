@@ -489,7 +489,7 @@ fn core_wat() -> Vec<u8> {
                     (then (return {denied_return})))
                 (if (i32.ne (i32.load8_u (i32.const 4097)) (i32.const 111))
                     (then (return {denied_return})))
-                (if (i32.ne (i32.load8_u (i32.const 4104)) (i32.const 0))
+                (if (i32.ne (i32.load8_u (i32.const 4106)) (i32.const 0))
                     (then (return {denied_return})))
                 {ok_return})
         )
@@ -511,7 +511,7 @@ fn bare_core_wat(abi_version: i32, init_code: i32, handle: i64) -> Vec<u8> {
             (func (export "handle_http")
                 (param i32 i32 i32 i32 i32 i32 i32 i32)
                 (result i64)
-                {handle})
+                (i64.const {handle}))
         )
         "#
     );

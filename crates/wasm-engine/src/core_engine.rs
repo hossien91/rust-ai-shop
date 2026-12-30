@@ -286,7 +286,7 @@ impl CoreEngine {
                 Err(CoreError::new(format!("core export `{name}` timed out")))
             }
             Err(error) => Err(CoreError::new(format!(
-                "core export `{name}` failed: {error}"
+                "core export `{name}` failed: {error:#}"
             ))),
         }
     }

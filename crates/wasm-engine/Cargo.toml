@@ -10,6 +10,9 @@ wasmtime = { version = "=50.0.5", default-features = false, features = [
     "cranelift",
     "runtime",
     "std",
+    # The extism kernel contains GC types (function references / typed refs).
+    "gc",
+    "gc-drc",
 ] }
 # WASI preview 1 support (extism plugins and the core are built for wasm32-wasip1).
 wasmtime-wasi = { version = "=50.0.5", default-features = false, features = ["p1"] }
