@@ -208,6 +208,31 @@ impl CoreHost for FakeHost {
         Ok(serde_json::to_vec(&reply).unwrap())
     }
 
+    fn core_control(&self, request: &[u8]) -> HostResult<Vec<u8>> {
+        let value: Value = serde_json::from_slice(request)
+            .map_err(|error| HostError::InvalidInput(error.to_string()))?;
+        let op = value.get("op").and_then(Value::as_str).unwrap_or_default();
+        match op {
+            "set_catalog_url" => {
+                let url = value
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if !url.starts_with("https://") {
+                    return Err(HostError::InvalidInput(
+                        "catalog url must use https://".to_string(),
+                    ));
+                }
+                Ok(serde_json::to_vec(&json!({ "ok": true, "catalog_url": url })).unwrap())
+            }
+            other => Err(HostError::InvalidInput(format!(
+                "unsupported core control op {other}"
+            ))),
+        }
+    }
+
     fn log(&self, _level: i32, _message: &str) {}
 }
 

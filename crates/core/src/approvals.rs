@@ -111,6 +111,8 @@ impl Approvals {
 
     /// Validate and consume a token for `(tool, input)`.
     ///
+    /// Only a successful confirmation consumes the token. A call that names a
+    /// different tool or input is refused without burning the pending approval.
     /// The error string is the client-facing message for a `403` response.
     pub fn consume(
         &self,
@@ -123,15 +125,19 @@ impl Approvals {
             .pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let Some(entry) = pending.remove(token) else {
+        let Some(entry) = pending.get(token) else {
             return Err("approval token is unknown; request approval again".to_string());
         };
         if entry.expires_at_ms <= now_ms {
+            pending.remove(token);
             return Err("approval token expired; request approval again".to_string());
         }
         if entry.tool != tool || entry.input != input {
+            // A mismatch must not burn the token: a confirmation for one
+            // call cannot cancel the still-pending approval for another.
             return Err("approval token does not match this call".to_string());
         }
+        pending.remove(token);
         Ok(())
     }
 }
