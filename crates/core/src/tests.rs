@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 
 use crate::host::{CoreHost, HostError, HostResult};
 use crate::{AbiResponse, Core, CoreConfig, UI_CSP};
+
+type HttpReply = (u16, Vec<(String, String)>, Vec<u8>);
 
 #[derive(Debug, Default)]
 struct FakeState {
@@ -20,6 +22,7 @@ struct FakeState {
     ui_status: Value,
     ui_reloads: u64,
     http_reply: Option<(u16, Vec<u8>)>,
+    http_queue: VecDeque<HttpReply>,
     http_urls: Vec<String>,
     admin_error: Option<String>,
     selected_providers: HashMap<String, String>,
@@ -38,14 +41,29 @@ impl CoreHost for FakeHost {
         if !url.starts_with("https://") {
             return Err(HostError::InvalidInput("url must use https".to_string()));
         }
-        let mut state = self.state.lock().unwrap();
-        state.http_urls.push(url.to_string());
-        let Some((status, body)) = &state.http_reply else {
-            return Err(HostError::Error("no http reply configured".to_string()));
+        let (status, headers, body) = {
+            let mut state = self.state.lock().unwrap();
+            state.http_urls.push(url.to_string());
+            if let Some(reply) = state.http_queue.pop_front() {
+                reply
+            } else {
+                let Some((status, body)) = state.http_reply.clone() else {
+                    return Err(HostError::Error("no http reply configured".to_string()));
+                };
+                (
+                    status,
+                    vec![("content-type".to_string(), "application/json".to_string())],
+                    body,
+                )
+            }
         };
+        let headers: Vec<[String; 2]> = headers
+            .into_iter()
+            .map(|(name, value)| [name, value])
+            .collect();
         let reply = json!({
             "status": status,
-            "headers": [["content-type", "application/json"]],
+            "headers": headers,
             "body_b64": STANDARD.encode(body),
         });
         Ok(serde_json::to_vec(&reply).unwrap())
@@ -772,6 +790,88 @@ fn catalog_route_fetches_and_validates_the_catalog() {
     state.lock().unwrap().http_reply = None;
     let (status, _) = call(&core, "GET", "/catalog", b"");
     assert_eq!(status, 502);
+}
+
+#[test]
+fn catalog_route_follows_https_redirects() {
+    let (core, state) = setup();
+    {
+        let mut state = state.lock().unwrap();
+        state.http_queue.push_back((
+            302,
+            vec![(
+                "Location".to_string(),
+                "https://release-assets.githubusercontent.com/catalog-v2.json".to_string(),
+            )],
+            Vec::new(),
+        ));
+        state.http_queue.push_back((
+            200,
+            vec![("content-type".to_string(), "application/json".to_string())],
+            br#"{"schema":2,"channel":"stable","packages":[{"kind":"plugin","id":"zenproxy"}]}"#
+                .to_vec(),
+        ));
+    }
+    let (status, value) = call(
+        &core,
+        "GET",
+        "/catalog?url=https%3A%2F%2Fgithub.com%2Fhossien91%2Frust-ai-shop%2Freleases%2Fdownload%2Fplugins%2Fcatalog-v2.json",
+        b"",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(value["result"]["packages"][0]["id"], json!("zenproxy"));
+    assert_eq!(
+        state.lock().unwrap().http_urls,
+        vec![
+            "https://github.com/hossien91/rust-ai-shop/releases/download/plugins/catalog-v2.json"
+                .to_string(),
+            "https://release-assets.githubusercontent.com/catalog-v2.json".to_string(),
+        ]
+    );
+
+    // A root-relative Location resolves against the URL that answered.
+    {
+        let mut state = state.lock().unwrap();
+        state.http_queue.push_back((
+            301,
+            vec![("location".to_string(), "/cdn/catalog-v2.json".to_string())],
+            Vec::new(),
+        ));
+        state.http_queue.push_back((
+            200,
+            vec![("content-type".to_string(), "application/json".to_string())],
+            br#"{"schema":2,"channel":"stable","packages":[]}"#.to_vec(),
+        ));
+    }
+    let (status, _) = call(
+        &core,
+        "GET",
+        "/catalog?url=https%3A%2F%2Fexample.test%2Fcatalog-v2.json",
+        b"",
+    );
+    assert_eq!(status, 200);
+    assert_eq!(
+        state.lock().unwrap().http_urls.last().map(String::as_str),
+        Some("https://example.test/cdn/catalog-v2.json")
+    );
+
+    // Redirecting down to plain HTTP is refused without a second request.
+    let before = state.lock().unwrap().http_urls.len();
+    state.lock().unwrap().http_queue.push_back((
+        302,
+        vec![(
+            "location".to_string(),
+            "http://example.test/catalog-v2.json".to_string(),
+        )],
+        Vec::new(),
+    ));
+    let (status, value) = call(&core, "GET", "/catalog", b"");
+    assert_eq!(status, 502);
+    assert!(
+        value["error"].as_str().unwrap().contains("non-https"),
+        "unexpected error: {value}"
+    );
+    assert_eq!(state.lock().unwrap().http_urls.len(), before + 1);
 }
 
 #[test]

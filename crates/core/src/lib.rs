@@ -28,6 +28,12 @@ use host::{CoreHost, HostError};
 pub const DEFAULT_CATALOG_URL: &str =
     "https://github.com/hossien91/rust-ai-shop/releases/download/plugins/catalog-v2.json";
 
+/// Maximum redirect hops followed while fetching the catalog. Release assets
+/// on GitHub answer with a 302 to `release-assets.githubusercontent.com`;
+/// every hop still goes back through `host_http`, so the host allowlist
+/// checks each destination.
+const MAX_CATALOG_REDIRECTS: usize = 6;
+
 /// Strict Content-Security-Policy for the editable UI.
 pub const UI_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: https:; connect-src 'self' http://127.0.0.1:8080 http://localhost:8080; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'; worker-src 'none'";
 
@@ -697,47 +703,9 @@ impl Core {
         if !url.starts_with("https://") {
             return (400, json!({ "error": "`url` must use https://" }));
         }
-        let request = match serde_json::to_vec(&json!({
-            "url": url,
-            "method": "GET",
-            "headers": [],
-        })) {
-            Ok(request) => request,
-            Err(error) => return (500, json!({ "error": error.to_string() })),
-        };
-        let reply = match self.host.http(&request) {
-            Ok(reply) => reply,
-            Err(error) => return (502, json!({ "error": error.to_string() })),
-        };
-        let response: Value = match serde_json::from_slice(&reply) {
-            Ok(response) => response,
-            Err(error) => {
-                return (
-                    502,
-                    json!({ "error": format!("invalid http reply: {error}") }),
-                );
-            }
-        };
-        let status = response.get("status").and_then(Value::as_u64).unwrap_or(0);
-        if !(200..300).contains(&status) {
-            return (
-                502,
-                json!({ "error": format!("catalog request returned HTTP {status}") }),
-            );
-        }
-        let body_b64 = response
-            .get("body_b64")
-            .or_else(|| response.get("body_base64"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let bytes = match STANDARD.decode(body_b64) {
+        let bytes = match self.fetch_catalog_bytes(&url) {
             Ok(bytes) => bytes,
-            Err(error) => {
-                return (
-                    502,
-                    json!({ "error": format!("catalog body is not base64: {error}") }),
-                );
-            }
+            Err(error) => return (502, json!({ "error": error })),
         };
         let catalog: Value = match serde_json::from_slice(&bytes) {
             Ok(catalog) => catalog,
@@ -1014,6 +982,49 @@ fn without_approval(input: &Value) -> Value {
         }
         _ => Value::Null,
     }
+}
+
+fn response_header<'a>(response: &'a Value, name: &str) -> Option<&'a str> {
+    response
+        .get("headers")?
+        .as_array()?
+        .iter()
+        .find_map(|entry| {
+            let pair = entry.as_array()?;
+            if pair.len() != 2 || !pair[0].as_str()?.eq_ignore_ascii_case(name) {
+                return None;
+            }
+            pair[1].as_str()
+        })
+}
+
+/// Resolve a redirect `Location` against the URL that produced the redirect.
+fn resolve_redirect_url(base: &str, location: &str) -> Result<String, String> {
+    let location = location.trim();
+    if location.is_empty() {
+        return Err("catalog redirect has an empty Location header".to_string());
+    }
+    if location.starts_with("https://") || location.starts_with("http://") {
+        return Ok(location.to_string());
+    }
+    if let Some(rest) = location.strip_prefix("//") {
+        return Ok(format!("https:{rest}"));
+    }
+    let (scheme, after_scheme) = base
+        .split_once("://")
+        .ok_or_else(|| "catalog URL has no scheme".to_string())?;
+    let (authority, path) = match after_scheme.find('/') {
+        Some(index) => (&after_scheme[..index], &after_scheme[index..]),
+        None => (after_scheme, "/"),
+    };
+    if location.starts_with('/') {
+        return Ok(format!("{scheme}://{authority}{location}"));
+    }
+    let directory = match path.rfind('/') {
+        Some(index) => &path[..=index],
+        None => "/",
+    };
+    Ok(format!("{scheme}://{authority}{directory}{location}"))
 }
 
 fn ui_content_type(path: &str) -> &'static str {
@@ -1318,33 +1329,7 @@ impl Core {
     }
 
     fn fetch_catalog_package(&self, catalog_url: &str, id: &str) -> Result<Value, String> {
-        if !catalog_url.starts_with("https://") {
-            return Err("catalog URL must use https://".to_string());
-        }
-        let request = serde_json::to_vec(&json!({
-            "url": catalog_url,
-            "method": "GET",
-            "headers": [],
-        }))
-        .map_err(|error| error.to_string())?;
-        let reply = self
-            .host
-            .http(&request)
-            .map_err(|error| error.to_string())?;
-        let response: Value = serde_json::from_slice(&reply)
-            .map_err(|error| format!("invalid http reply: {error}"))?;
-        let status = response.get("status").and_then(Value::as_u64).unwrap_or(0);
-        if !(200..300).contains(&status) {
-            return Err(format!("catalog request returned HTTP {status}"));
-        }
-        let body_b64 = response
-            .get("body_b64")
-            .or_else(|| response.get("body_base64"))
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let bytes = STANDARD
-            .decode(body_b64)
-            .map_err(|error| format!("catalog body is not base64: {error}"))?;
+        let bytes = self.fetch_catalog_bytes(catalog_url)?;
         let catalog: Value = serde_json::from_slice(&bytes)
             .map_err(|error| format!("invalid catalog: invalid JSON: {error}"))?;
         let schema = catalog.get("schema").and_then(Value::as_u64).unwrap_or(0);
@@ -1365,6 +1350,55 @@ impl Core {
             })
             .cloned()
             .ok_or_else(|| format!("package `{id}` not found in catalog"))
+    }
+
+    /// Fetch a catalog document, following HTTPS redirects. Each hop is a
+    /// fresh `host_http` call, so the host's allowlist decides whether the
+    /// redirect target is reachable.
+    fn fetch_catalog_bytes(&self, catalog_url: &str) -> Result<Vec<u8>, String> {
+        let mut url = catalog_url.trim().to_string();
+        if !url.starts_with("https://") {
+            return Err("catalog URL must use https://".to_string());
+        }
+        for _ in 0..=MAX_CATALOG_REDIRECTS {
+            let request = serde_json::to_vec(&json!({
+                "url": url,
+                "method": "GET",
+                "headers": [],
+            }))
+            .map_err(|error| error.to_string())?;
+            let reply = self
+                .host
+                .http(&request)
+                .map_err(|error| error.to_string())?;
+            let response: Value = serde_json::from_slice(&reply)
+                .map_err(|error| format!("invalid http reply: {error}"))?;
+            let status = response.get("status").and_then(Value::as_u64).unwrap_or(0);
+            if matches!(status, 301 | 302 | 303 | 307 | 308) {
+                let location = response_header(&response, "location").ok_or_else(|| {
+                    format!("catalog request returned HTTP {status} without a Location header")
+                })?;
+                url = resolve_redirect_url(&url, location)?;
+                if !url.starts_with("https://") {
+                    return Err(format!(
+                        "catalog redirect to a non-https URL is not allowed: {url}"
+                    ));
+                }
+                continue;
+            }
+            if !(200..300).contains(&status) {
+                return Err(format!("catalog request returned HTTP {status}"));
+            }
+            let body_b64 = response
+                .get("body_b64")
+                .or_else(|| response.get("body_base64"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            return STANDARD
+                .decode(body_b64)
+                .map_err(|error| format!("catalog body is not base64: {error}"));
+        }
+        Err("catalog request exceeded the redirect limit".to_string())
     }
 
     fn approval_gate(&self, tool: &str, request: &Value) -> Option<(u16, Value)> {
