@@ -230,7 +230,15 @@ impl History {
         let mut stack: Vec<&Entry> = Vec::new();
         for entry in entries.iter() {
             if entry.op == Op::Rollback {
-                stack.pop();
+                // A rollback entry names the plugin it undid. Filtered
+                // rollbacks can undo an entry that is not the newest on the
+                // stack, so remove the newest pending entry of that plugin.
+                if let Some(index) = stack
+                    .iter()
+                    .rposition(|pending| pending.plugin.as_str() == entry.plugin.as_str())
+                {
+                    stack.remove(index);
+                }
             } else {
                 stack.push(entry);
             }
@@ -258,6 +266,19 @@ impl History {
         }
         let target = self.next_backup(plugin, version);
         atomic_move(&source, &target)?;
+        Ok(relative_to(&self.plugins_dir, &target))
+    }
+
+    /// Move an externally created backup directory into the history backup
+    /// directory and return its path relative to the plugins directory.
+    pub fn import_backup(
+        &self,
+        plugin: &PluginId,
+        version: &Version,
+        source: &Path,
+    ) -> Result<PathBuf, HostError> {
+        let target = self.next_backup(plugin, version);
+        atomic_move(source, &target)?;
         Ok(relative_to(&self.plugins_dir, &target))
     }
 
@@ -361,11 +382,34 @@ fn relative_to(root: &Path, path: &Path) -> PathBuf {
 /// the entries already undone and how many were left, and nothing after the
 /// failure is touched.
 pub fn rollback(plugins_dir: &Path, steps: usize) -> Result<Vec<Entry>, HostError> {
+    rollback_selected(plugins_dir, None, steps)
+}
+
+/// Undo the last `steps` rollbackable entries for `plugin`, newest first.
+pub fn rollback_plugin(
+    plugins_dir: &Path,
+    plugin: &str,
+    steps: usize,
+) -> Result<Vec<Entry>, HostError> {
+    rollback_selected(plugins_dir, Some(plugin), steps)
+}
+
+fn rollback_selected(
+    plugins_dir: &Path,
+    plugin: Option<&str>,
+    steps: usize,
+) -> Result<Vec<Entry>, HostError> {
     let history = History::open(plugins_dir)?;
     if steps == 0 {
         return Ok(Vec::new());
     }
-    let candidates: Vec<Entry> = history.pending().into_iter().rev().take(steps).collect();
+    let candidates: Vec<Entry> = history
+        .pending()
+        .into_iter()
+        .rev()
+        .filter(|entry| plugin.is_none_or(|plugin| entry.plugin.as_str() == plugin))
+        .take(steps)
+        .collect();
     let total = candidates.len();
     let mut done: Vec<Entry> = Vec::new();
     for (index, entry) in candidates.into_iter().enumerate() {

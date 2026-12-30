@@ -31,6 +31,8 @@ static STAGING_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct CatalogV2 {
     pub schema: u32,
     #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
     pub packages: Vec<CatalogPackage>,
 }
 
@@ -50,6 +52,10 @@ pub struct CatalogPackage {
     #[serde(default)]
     pub requires: Vec<String>,
     #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub abi: Option<u32>,
+    #[serde(default)]
     pub size: u64,
     #[serde(default)]
     pub sha256: String,
@@ -66,12 +72,23 @@ pub struct UiInstall {
     pub already_installed: bool,
 }
 
+/// What [`ensure_core`] installed (or found already installed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoreInstall {
+    pub version: String,
+    pub sha256: String,
+    pub bytes: usize,
+    pub already_installed: bool,
+}
+
 #[derive(Debug, Error)]
 pub enum BootstrapError {
     #[error("invalid catalog: {0}")]
     Catalog(String),
     #[error("catalog has no `ui` package")]
     MissingUiPackage,
+    #[error("catalog has no `core` package")]
+    MissingCorePackage,
     #[error("ui package has no https url")]
     InsecureUrl,
     #[error("ui package size mismatch: expected {expected} bytes, got {found}")]
@@ -80,6 +97,8 @@ pub enum BootstrapError {
     ChecksumMismatch { expected: String, found: String },
     #[error("ui archive has no index.html at its root")]
     MissingIndex,
+    #[error("core package: {0}")]
+    Core(String),
     #[error("ui package is missing a valid `{0}` field")]
     InvalidPackage(&'static str),
     #[error("reading/writing {path}: {source}")]
@@ -138,6 +157,127 @@ pub fn ensure_ui(ui_dir: &Path, catalog_url: &str) -> Result<UiInstall, Bootstra
         .find(|package| package.kind == "ui" && package.id == UI_PACKAGE_ID)
         .ok_or(BootstrapError::MissingUiPackage)?;
     install_ui_package(ui_dir, package)
+}
+
+/// Fetch the pinned `ui` package from the v2 catalog and install it even when
+/// a live UI already exists. The replaced `current/` is kept as `previous/`
+/// so a bad update can be rolled back, and the reload counter is bumped.
+pub fn update_ui(ui_dir: &Path, catalog_url: &str) -> Result<UiInstall, BootstrapError> {
+    let catalog_url = match catalog_url.trim() {
+        "" => DEFAULT_CATALOG_URL,
+        url => url,
+    };
+    let catalog = fetch_catalog(catalog_url)?;
+    let package = catalog
+        .packages
+        .iter()
+        .find(|package| package.kind == "ui" && package.id == UI_PACKAGE_ID)
+        .ok_or(BootstrapError::MissingUiPackage)?;
+    let installed = install_ui_package(ui_dir, package)?;
+    let _ = crate::ui_store::bump_reload(ui_dir);
+    Ok(installed)
+}
+
+/// Ensure a live core (`<core_dir>/current/core.toml` + `core.wasm`) exists,
+/// downloading the pinned `core` package from the v2 catalog when it does not.
+///
+/// A live core that already validates is never replaced here: updates go
+/// through `candidate/` and [`crate::core_store::activate_candidate`], which
+/// keeps `previous/` for rollback. This is the first-boot installer behind
+/// `core_control install` and the Android boot gate.
+pub fn ensure_core(core_dir: &Path, catalog_url: &str) -> Result<CoreInstall, BootstrapError> {
+    if let Ok((manifest, _wasm)) = crate::core_store::live_module(core_dir) {
+        return Ok(CoreInstall {
+            version: manifest.version,
+            sha256: String::new(),
+            bytes: 0,
+            already_installed: true,
+        });
+    }
+
+    let catalog_url = match catalog_url.trim() {
+        "" => DEFAULT_CATALOG_URL,
+        url => url,
+    };
+    let catalog = fetch_catalog(catalog_url)?;
+    let package = core_package(&catalog)?;
+    install_core_package(core_dir, package)
+}
+
+/// Fetch the pinned `core` package from the v2 catalog and stage and activate
+/// it even when a live core already exists. The replaced `current/` is kept as
+/// `previous/` for rollback.
+pub fn update_core(core_dir: &Path, catalog_url: &str) -> Result<CoreInstall, BootstrapError> {
+    let catalog_url = match catalog_url.trim() {
+        "" => DEFAULT_CATALOG_URL,
+        url => url,
+    };
+    let catalog = fetch_catalog(catalog_url)?;
+    let package = core_package(&catalog)?;
+    install_core_package(core_dir, package)
+}
+
+fn core_package(catalog: &CatalogV2) -> Result<&CatalogPackage, BootstrapError> {
+    catalog
+        .packages
+        .iter()
+        .find(|package| package.kind == "core" && package.id == crate::core_store::CORE_PACKAGE_ID)
+        .ok_or(BootstrapError::MissingCorePackage)
+}
+
+fn install_core_package(
+    core_dir: &Path,
+    package: &CatalogPackage,
+) -> Result<CoreInstall, BootstrapError> {
+    if !package.is_wasm() {
+        return Err(BootstrapError::Core(format!(
+            "package uses unsupported runtime `{}`",
+            package.runtime_kind()
+        )));
+    }
+    if let Some(abi) = package.abi
+        && abi != crate::core_store::CORE_ABI_VERSION
+    {
+        return Err(BootstrapError::Core(format!(
+            "package targets ABI {abi}, this host supports ABI {}",
+            crate::core_store::CORE_ABI_VERSION
+        )));
+    }
+    if !package.url.starts_with("https://") {
+        return Err(BootstrapError::InsecureUrl);
+    }
+    let expected =
+        Sha256::parse_hex(&package.sha256).map_err(|_| BootstrapError::InvalidPackage("sha256"))?;
+    let bytes = installer::download(&package.url)?;
+    if package.size != 0 && bytes.len() as u64 != package.size {
+        return Err(BootstrapError::SizeMismatch {
+            expected: package.size,
+            found: bytes.len() as u64,
+        });
+    }
+    let actual = installer::hash_bytes(&bytes);
+    if actual != expected {
+        return Err(BootstrapError::ChecksumMismatch {
+            expected: expected.to_hex(),
+            found: actual.to_hex(),
+        });
+    }
+    crate::core_store::stage_candidate(core_dir, &bytes, crate::HOST_VERSION)
+        .map_err(|error| BootstrapError::Core(error.to_string()))?;
+    let activated = crate::core_store::activate_candidate(core_dir)
+        .map_err(|error| BootstrapError::Core(error.to_string()))?;
+    let version = activated
+        .get("manifest")
+        .and_then(|manifest| manifest.get("version"))
+        .and_then(|version| version.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| package.version.clone());
+    Ok(CoreInstall {
+        version,
+        sha256: expected.to_hex(),
+        bytes: bytes.len(),
+        already_installed: false,
+    })
 }
 
 fn install_ui_package(
@@ -207,29 +347,28 @@ pub fn install_ui_archive(
     let version = read_theme_version(&content).unwrap_or_default();
 
     let current = ui_dir.join(crate::ui_store::CURRENT);
-    let backup = parent.join(format!(
-        ".ui-old-{}-{}",
-        std::process::id(),
-        STAGING_COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
+    let previous = ui_dir.join(crate::ui_store::PREVIOUS);
     fs::create_dir_all(ui_dir).map_err(|source| io_at(ui_dir, source))?;
-    let had_previous = current.exists();
-    if had_previous {
-        fs::rename(&current, &backup).map_err(|source| io_at(&current, source))?;
-    }
-    if let Err(source) = fs::rename(&content, &current) {
-        if had_previous {
-            let _ = fs::rename(&backup, &current);
-        }
-        return Err(io_at(&current, source));
-    }
-    if had_previous {
-        let _ = remove_any(&backup);
-    }
     let previous_counter = fs::read_to_string(ui_dir.join("version"))
         .ok()
         .and_then(|text| text.trim().parse::<u64>().ok())
         .unwrap_or(0);
+    let had_current = current.exists();
+    if had_current {
+        remove_any(&previous).map_err(|source| io_at(&previous, source))?;
+        fs::rename(&current, &previous).map_err(|source| io_at(&current, source))?;
+    }
+    if let Err(source) = fs::rename(&content, &current) {
+        if had_current {
+            let _ = fs::rename(&previous, &current);
+        }
+        return Err(io_at(&current, source));
+    }
+    if had_current {
+        let _ = fs::write(ui_dir.join("prev_ver"), format!("{previous_counter}\n"));
+    } else {
+        let _ = fs::remove_file(ui_dir.join("prev_ver"));
+    }
     let next_counter = if previous_counter == 0 {
         1
     } else {
@@ -322,6 +461,24 @@ struct Staging(PathBuf);
 impl Drop for Staging {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl CatalogPackage {
+    /// The package runtime kind; catalogs written before `runtime` existed
+    /// omit it and default to `wasm`.
+    pub fn runtime_kind(&self) -> &str {
+        if self.runtime.is_empty() {
+            "wasm"
+        } else {
+            &self.runtime
+        }
+    }
+
+    /// Whether this package runs as a WASM module (the only runtime Android
+    /// accepts).
+    pub fn is_wasm(&self) -> bool {
+        self.runtime_kind() == "wasm"
     }
 }
 
@@ -473,5 +630,94 @@ mod tests {
         let result = ensure_ui(&ui_dir, "http://insecure.test/catalog.json").unwrap();
         assert!(result.already_installed);
         assert_eq!(result.version, "9.9.9");
+    }
+
+    fn core_package_entry(runtime: &str, abi: Option<u32>, url: &str) -> CatalogPackage {
+        CatalogPackage {
+            kind: "core".to_string(),
+            id: "core".to_string(),
+            name: "AI Shop Core".to_string(),
+            version: "1.2.3".to_string(),
+            roles: Vec::new(),
+            requires: Vec::new(),
+            runtime: runtime.to_string(),
+            abi,
+            size: 0,
+            sha256: "0".repeat(64),
+            url: url.to_string(),
+        }
+    }
+
+    #[test]
+    fn ensure_core_is_a_noop_when_already_installed() {
+        let temp = tempdir().unwrap();
+        let core_dir = temp.path().join("core");
+        let current = core_dir.join("current");
+        fs::create_dir_all(&current).unwrap();
+        fs::write(
+            current.join("core.toml"),
+            "id = \"core\"\nname = \"AI Shop Core\"\nversion = \"2.4.6\"\nabi = 1\nhost_min = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(current.join("core.wasm"), b"\0asm\x01\x00\x00\x00").unwrap();
+        let result = ensure_core(&core_dir, "http://insecure.test/catalog.json").unwrap();
+        assert!(result.already_installed);
+        assert_eq!(result.version, "2.4.6");
+        assert_eq!(result.bytes, 0);
+    }
+
+    #[test]
+    fn catalog_must_carry_a_core_package() {
+        let only_ui = CatalogV2 {
+            schema: 2,
+            channel: String::new(),
+            packages: vec![CatalogPackage {
+                kind: "ui".to_string(),
+                id: "ui".to_string(),
+                name: "UI".to_string(),
+                version: "1.0.0".to_string(),
+                roles: Vec::new(),
+                requires: Vec::new(),
+                runtime: "wasm".to_string(),
+                abi: None,
+                size: 0,
+                sha256: "0".repeat(64),
+                url: "https://example.test/ui.zip".to_string(),
+            }],
+        };
+        assert!(matches!(
+            core_package(&only_ui),
+            Err(BootstrapError::MissingCorePackage)
+        ));
+        let with_core = CatalogV2 {
+            packages: vec![core_package_entry(
+                "wasm",
+                Some(1),
+                "https://example.test/core.zip",
+            )],
+            ..only_ui
+        };
+        let package = core_package(&with_core).unwrap();
+        assert_eq!(package.version, "1.2.3");
+    }
+
+    #[test]
+    fn core_package_validation_rejects_bad_runtime_abi_and_url_before_download() {
+        let temp = tempdir().unwrap();
+        let core_dir = temp.path().join("core");
+
+        let sidecar = core_package_entry("sidecar", Some(1), "https://example.test/core.zip");
+        let error = install_core_package(&core_dir, &sidecar).unwrap_err();
+        assert!(matches!(error, BootstrapError::Core(_)), "{error}");
+        assert!(error.to_string().contains("unsupported runtime"));
+
+        let wrong_abi = core_package_entry("wasm", Some(99), "https://example.test/core.zip");
+        let error = install_core_package(&core_dir, &wrong_abi).unwrap_err();
+        assert!(matches!(error, BootstrapError::Core(_)), "{error}");
+        assert!(error.to_string().contains("ABI 99"));
+
+        let plain_http = core_package_entry("wasm", Some(1), "http://example.test/core.zip");
+        let error = install_core_package(&core_dir, &plain_http).unwrap_err();
+        assert!(matches!(error, BootstrapError::InsecureUrl), "{error}");
     }
 }

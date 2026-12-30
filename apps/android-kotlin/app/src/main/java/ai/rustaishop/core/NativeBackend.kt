@@ -11,13 +11,16 @@ import java.net.URL
  *
  * The engine owns the single loopback gateway on `127.0.0.1:8080`: it loads
  * the plugins from `<filesDir>/plugins`, serves the editable UI from
- * `<filesDir>/ui/current`, and mints the bearer token in Rust. Kotlin never
- * talks to plugins or domain APIs directly — the WebView uses the same HTTP
- * routes as any other client and reads the token through `android.token()`.
+ * `<filesDir>/ui/current`, keeps the agent workspace in `<filesDir>/workspace`,
+ * and mints the bearer token in Rust. Kotlin never talks to plugins or domain
+ * APIs directly — the WebView uses the same HTTP routes as any other client
+ * and reads the token through `android.token()`.
  *
  * The only things crossing JNI are engine lifecycle (`startServer`), the
- * minted token, `uiReady(version)`, the first-boot UI installer, and the
- * watchdog rollback back to `previous`.
+ * minted token, `uiReady(version)`, the first-boot installers for the updatable
+ * core (`core/current/core.wasm`) and the editable UI, the watchdog rollback
+ * of the UI back to `previous`, and exports from the workspace into Downloads
+ * (the Rust host calls `AndroidBridge.exportToDownloads` directly over JNI).
  */
 object NativeBackend {
     const val PORT = 8080
@@ -36,6 +39,8 @@ object NativeBackend {
     @Volatile private var engineState = "stopped"
     @Volatile private var engineError: String? = null
     @Volatile private var tokenValue: String? = null
+    @Volatile private var coreInstalling = false
+    @Volatile private var coreError: String? = null
     @Volatile private var uiInstalling = false
     @Volatile private var uiError: String? = null
 
@@ -43,12 +48,15 @@ object NativeBackend {
         pluginsDir: String,
         dataDir: String,
         uiDir: String,
+        coreDir: String,
         port: Int,
     ): String?
 
     private external fun nativeToken(): String?
 
     private external fun nativeUiReady(version: String)
+
+    private external fun nativeBootEnsureCore(coreDir: String, catalogUrl: String): String?
 
     private external fun nativeBootEnsureUi(uiDir: String, catalogUrl: String): String?
 
@@ -60,9 +68,29 @@ object NativeBackend {
 
     fun token(): String? = tokenValue
 
+    fun coreInstalling(): Boolean = coreInstalling
+
+    fun coreError(): String? = coreError
+
     fun uiInstalling(): Boolean = uiInstalling
 
     fun uiError(): String? = uiError
+
+    fun isCoreInstalled(context: Context): Boolean =
+        File(liveCoreDir(context), "core.wasm").isFile
+
+    /** The `version` line of `core/current/core.toml`, or null before first install. */
+    fun coreVersion(context: Context): String? = runCatching {
+        val manifest = File(liveCoreDir(context), "core.toml").readText()
+        Regex("""(?m)^\s*version\s*=\s*"([^"]+)"\s*$""")
+            .find(manifest)
+            ?.groupValues
+            ?.get(1)
+            ?.takeIf { it.isNotBlank() }
+    }.getOrNull()
+
+    private fun liveCoreDir(context: Context): File =
+        File(context.filesDir, "core/current")
 
     fun isUiInstalled(context: Context): Boolean =
         File(liveUiDir(context), "index.html").isFile
@@ -91,6 +119,9 @@ object NativeBackend {
      */
     fun startAsync(context: Context) {
         val appContext = context.applicationContext
+        // The static JNI export entry point needs the application context
+        // before the engine can hand a workspace file to Downloads.
+        AndroidBridge.rememberContext(appContext)
         synchronized(lock) {
             if (engineState == "starting" || engineState == "running") return
             engineState = "starting"
@@ -110,13 +141,36 @@ object NativeBackend {
 
         val filesDir = context.filesDir
         val pluginsDir = File(filesDir, "plugins").apply { mkdirs() }
-        val dataDir = File(filesDir, "bridge-data").apply { mkdirs() }
+        val dataDir = File(filesDir, "data").apply {
+            // Phase 18 moved the bridge-data directory up to filesDir/data;
+            // move an existing install once so shop.db and its one-time
+            // storage.json migration start from the old data, not empty.
+            val legacy = File(filesDir, "bridge-data")
+            if (!exists() && legacy.exists()) legacy.renameTo(this)
+            mkdirs()
+        }
+        val coreDir = File(filesDir, "core")
         val uiDir = File(filesDir, "ui")
+        // The host opens this as the device workspace; create it before JNI
+        // loads so a first export or workspace call never sees a missing dir.
+        File(filesDir, "workspace").mkdirs()
 
         val startError = runCatching {
-            startServer(pluginsDir.absolutePath, dataDir.absolutePath, uiDir.absolutePath, PORT)
+            startServer(
+                pluginsDir.absolutePath,
+                dataDir.absolutePath,
+                uiDir.absolutePath,
+                coreDir.absolutePath,
+                PORT,
+            )
         }.getOrElse { "startServer threw ${it.javaClass.simpleName}: ${it.message.orEmpty()}" }
         if (startError != null) {
+            if (startError.contains("core", ignoreCase = true)) {
+                // A missing or unhealthy core is repairable from the boot page
+                // (download core.zip from catalog v2), unlike a generic engine
+                // failure that only needs another start attempt.
+                synchronized(lock) { coreError = startError }
+            }
             fail(startError)
             return
         }
@@ -132,6 +186,7 @@ object NativeBackend {
                         tokenValue = token
                         engineState = "running"
                         engineError = null
+                        coreError = null
                     }
                     return
                 }
@@ -176,6 +231,37 @@ object NativeBackend {
         } finally {
             connection.disconnect()
         }
+    }
+
+    /**
+     * Ask the native bootstrap to install or repair the updatable core
+     * (`core.zip` → `<filesDir>/core/current`) from catalog v2. An empty
+     * [catalogUrl] uses the default v2 catalog URL. Unlike the UI installer
+     * this never requires the engine to be running: a missing core is exactly
+     * what the engine cannot boot from. Single-flight; failures stay in
+     * [coreError] until the next retry starts.
+     */
+    fun installCoreAsync(context: Context, catalogUrl: String = "") {
+        val appContext = context.applicationContext
+        synchronized(lock) {
+            if (coreInstalling) return
+            coreInstalling = true
+            coreError = null
+        }
+        Thread({
+            val libError = ensureLibrary()
+            val error = when {
+                libError != null -> libError
+                else -> runCatching {
+                    nativeBootEnsureCore(File(appContext.filesDir, "core").absolutePath, catalogUrl)
+                }.getOrElse { "bootEnsureCore threw ${it.javaClass.simpleName}" }
+            }
+            synchronized(lock) {
+                coreError = error
+                coreInstalling = false
+            }
+            if (error != null) Log.e(TAG, "core install failed: $error")
+        }, "rust-ai-shop-core").start()
     }
 
     /**

@@ -159,6 +159,23 @@ pub trait RuntimeServices: Send + Sync {
     fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>, PluginError>;
     /// Write a value (`kv`).
     fn kv_set(&self, key: &str, value: &[u8]) -> Result<(), PluginError>;
+    /// Delete a key (`kv`/`storage`).
+    fn kv_delete(&self, key: &str) -> Result<(), PluginError> {
+        let _ = key;
+        Err(PluginError::Host {
+            operation: "kv_delete",
+            message: String::from("this host does not support deleting keys"),
+        })
+    }
+    /// List `(key, value)` pairs whose key starts with `prefix`, sorted by
+    /// key (`kv`/`storage`).
+    fn kv_list(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, PluginError> {
+        let _ = prefix;
+        Err(PluginError::Host {
+            operation: "kv_list",
+            message: String::from("this host does not support listing keys"),
+        })
+    }
     /// Read one named secret (`secrets`); the value is redacted on drop.
     fn secret(&self, name: &str) -> Result<crate::Secret, PluginError>;
     /// Ask the user to approve an action bound to the argument hash
@@ -167,6 +184,22 @@ pub trait RuntimeServices: Send + Sync {
     /// Perform one HTTP request (`http`, host allowlist enforced by the
     /// caller's sandbox).
     fn http(&self, request: crate::HttpRequest<'_>) -> Result<crate::HttpResponse, PluginError>;
+    /// Run one scoped workspace filesystem request (`fs`).
+    ///
+    /// The host checks each path against its workspace root and checks the
+    /// caller's grants for mutating operations. A host without a workspace
+    /// answers with a typed error instead of pretending the operation worked.
+    fn fs_request(
+        &self,
+        request: &[u8],
+        capabilities: &[kernel::Capability],
+    ) -> Result<Vec<u8>, PluginError> {
+        let _ = (request, capabilities);
+        Err(PluginError::Host {
+            operation: "fs",
+            message: String::from("no fs access is wired into this host"),
+        })
+    }
     /// Run a tool on another plugin through the service bridge
     /// (`service:<name>`, granted by the caller's sandbox).
     ///

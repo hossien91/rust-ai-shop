@@ -4,24 +4,24 @@
 
 **اپ مرجع:** `leverpol9797/ai-shop-manager` (اندروید Kotlin/Compose، ۸ ماژول Gradle، موتور KMP Agent Runtime). این ریپو فقط برای خواندن و مقایسه است؛ بازنویسی اینجاست.
 
-**وضعیت:** فازهای ۰ تا ۵ انجام شده‌اند: scaffold و CI، `kernel` نهایی، `host` با
-نصب/امضا/rollback/doctor، runtime WASM (extism)، runtime sidecar با مانیفست
-امضاشده، و فاز ۵ با `config`/`secrets`/`storage-sqlite`: پیکربندی typed با
-`--config`، trait `Secrets` در plugin-sdk، و انتخاب backend ذخیره‌سازی که
-`sqlite` را به‌صورت sidecar بالا می‌آورد و هنگام boot به سرویس `storage`
-تبدیل می‌کند. فاز ۶ هم دو بخش نرم‌افزاری‌اش تمام است: `model-openai` (کلاینت
-WASM)، **پل سرویس** (`host_call_service` + `Capability::Service`) با دستور
-`call`، و پلاگین `agent` (حلقهٔ نوبت، registry ابزار، نشست در kv)؛ و
-`host-android` (JNI/Keystore، cdylib) هم ساخته شد؛ فقط اجرای
-نوبت واقعی روی دستگاه/شبیه‌ساز مانده. فاز ۷ (چهار پلاگین ابزار) انجام شد و
-فاز ۸ هم پلاگین `mcp` را با handshake و ابزارهای connect/list/call ساخته و
-در CI سبز کرده؛ فقط اتصال به یک سرور MCP واقعی مانده. فاز ۹ (مختومه) هم پلاگین
-`store-woo` (کلاینت REST `wc/v3` با ابزارهای محصول/سفارش/موجودی/دسته‌بندی و
-اعتبارنامه از secrets) و پل HTTP (`host::serve`) را ساخته که ابزارها را به
-کلاینت‌ها (مثل UI کاتلین) می‌رساند؛ CI سبز است، اتصال به فروشگاه واقعی
-`rustshop.kesug.com` با حل چالش ضدربات AES تأیید شد (خواندن و نوشتن محصول
-از مسیر پل، با گیت تأیید دو مرحله‌ای برای ابزارهای نوشتنی). بقیه نقشه
-در انتظار است.
+**وضعیت (پایان فاز ۲۰):** فازهای ۰ تا ۱۰ و ۱۴ تا ۲۰ در کد پیاده شده‌اند:
+`kernel` نهایی، `host` با نصب/امضا/rollback/doctor، runtime WASM روی wasmtime با
+ABI سازگار Extism، storage native (`shop.db`) در فاز ۱۸، `model-openai` و
+`agent` با پل سرویس (`host_call_service`)، پلاگین‌های ابزار، `mcp`،
+`store-woo` (تأییدشده روی فروشگاه واقعی `rustshop.kesug.com`)، `zenproxy`
+(WASM) و `host-android` (JNI/Keystore). در نسل ۲، `core` به‌صورت WASM
+قابل‌به‌روزرسانی با A/B و boot probe `/live`، UI روی دیسک با `uiReady` watchdog،
+کاتالوگ v2 با کانال‌های stable/dev و مدیر بسته، و پوستهٔ WebView بدون
+plugin/ui/core در APK پیاده شده‌اند. فاز ۱۹ امنیت/عیب‌یابی/e2e را اضافه کرد:
+گیت تأیید دومرحله‌ای برای نوشتن‌های حساس، پل سرویس fail-closed، `plugin.invoke`
+فقط‌خواندنی، `plugin.rollback`، `logs.read`/`GET /logs`، و audit پوسته/APK در
+CI. فاز ۲۰ نیز پلاگین `tool-fs` را کامل کرد (همهٔ ابزارهای فایل روی host
+function `fs` با workspace محدود)، صفحهٔ «فایل‌ها» را به UI اضافه کرد و export
+به Downloads را از طریق پل JNI/MediaStore پیاده کرد. **تست‌ها/CI/دستگاه پس از
+تغییرات فاز ۱۹ و ۲۰ توسط عامل توسعه اجرا نشده‌اند؛ فقط `rustfmt --check`،
+`node --check` و بررسی YAML/متن انجام شده است.** `ui.screenshot` همچنان
+اختیاری و پیاده‌نشده است. فازهای ۱۲ (`gateway-telegram`)، ۱۳ (`apps/server`) و
+۲۱ (Aether) باقی مانده‌اند؛ فاز ۸ فقط اتصال به سرور MCP واقعی را کم دارد.
 
 **مدیریت پلاگین در زمان اجرا:** `PluginRouter` حالا بدون بیلد دوباره و بدون
 ری‌استارت، بسته‌ها را نصب/حذف/فعال/غیرفعال/بارگذاری مجدد می‌کند. `GET /plugins`
@@ -31,9 +31,13 @@ WASM)، **پل سرویس** (`host_call_service` + `Capability::Service`) با �
 `DELETE /plugins/{id}` روی پل HTTP اضافه شدند. خطای یک بسته (مانیفست خراب یا نبود
 wasm) دیگر بوت را متوقف نمی‌کند؛ همان بسته با وضعیت `failed` گزارش می‌شود و سرور
 حتی با صفر پلاگین بالا می‌آید تا نصب/تعمیر از همان مسیر انجام شود. همین عملیات
-به‌صورت سرویس میزبان `plugin` (`plugin.list` / `plugin.install` /
-`plugin.uninstall` / `plugin.enable` / `plugin.disable` / `plugin.reload`) روی
-پل سرویس منتشر شد تا ایجنت هم از طریق `tool.call` به آن برسد.
+به‌صورت سرویس میزبان `plugin` (`plugin.list/install/uninstall/enable/disable/reload/rollback`
+و `plugin.invoke`) منتشر می‌شود. از فاز ۱۹ همهٔ مسیرهای مدیریتی HTTP
+(`POST /plugins/install`، `POST /plugins/reload`، `POST /plugins/{id}/enable|disable`،
+`DELETE /plugins/{id}`) پشت گیت تأیید `package.plugin.*` هستند و پل سرویس برای
+نوشتن‌ها و مدیریت پلاگین fail-closed است؛ ایجنت می‌تواند `plugin.list` و
+`plugin.invoke` فقط‌خواندنی را صدا بزند اما نصب/حذف/فعال‌سازی/rollback فقط از
+HTTP با توکن تأیید کاربر انجام می‌شود.
 
 **توزیع پلاگین‌ها بیرون از APK:** خود APK هیچ بستهٔ پلاگینی ندارد و فقط پوستهٔ
 Kotlin و هسته/میزبان Rust (`libhost_android.so`) را در خود دارد. CI هر پلاگین
@@ -46,10 +50,11 @@ WASM را جداگانه برای `wasm32-wasip1` می‌سازد و به شکل
 می‌کند؛ نصب دستی از URL نیز هست. نصب تازه با صفر پلاگین بالا می‌آید و همهٔ
 قابلیت‌ها (فروشگاه، مدل، ایجنت، ابزارها) از همین مسیر نصب و حذف می‌شوند.
 
-**معماری هدف (نسل ۲):** پوستهٔ APK به یک WebView + موتور native باریک
-(`wasmtime` مستقیم + host functionها) کاهش می‌یابد؛ مغز (`core.wasm`: kernel +
-رجیستری + مدیر پلاگین + روتر HTTP)، رابط کاربری (فایل‌های `ui/` با Preact+htm
-بدون بیلد) و پلاگین‌ها همه بسته‌های کاتالوگ‌اند. جزئیات و فازهای ۱۴ تا ۱۹ در
+**معماری نسل ۲ (پیاده‌شده تا فاز ۱۹):** پوستهٔ APK یک WebView + موتور native
+باریک است (`wasmtime` مستقیم + host functionها + JNI)؛ مغز (`core.wasm`: kernel +
+رجیستری + مدیر پلاگین + روتر HTTP + گیت تأیید)، رابط کاربری (فایل‌های `ui/` با
+Preact+htm بدون بیلد) و پلاگین‌ها بسته‌های کاتالوگ‌اند. APK فقط `boot.html`،
+چهار فایل Kotlin و دو کتابخانهٔ native دارد. جزئیات و فازهای ۱۴ تا ۱۹ در
 بخش‌های ۳٫۵ و ۴ آمده است.
 
 ---
@@ -245,16 +250,24 @@ filesDir/
 
 | جزء | ایجنت چه می‌تواند بکند | ابزار/مسیر | تأیید | برگشت |
 |---|---|---|---|---|
-| فایل‌های UI (`filesDir/ui/**`) | خواندن، نوشتن در `candidate/`، اعمال، reload، rollback | پلاگین `ui`: `ui.list/read/write/apply/rollback` + host function `ui.reload` | `apply` و `rollback` با تأیید کاربر | خودکار: اگر `uiReady` ظرف ۵ ثانیه نیامد → `previous` |
-| تم/کانفیگ (`theme.json`, `config`) | خواندن/تغییر (رنگ، فونت، اندازه، ترتیب صفحه‌ها) | `config.*` یا `ui.write` روی `theme.json` | تغییرات مؤثر روی UI با تأیید | مقدار قبلی در `previous/` |
-| پلاگین‌ها (`filesDir/plugins/**`) | نصب از کاتالوگ/URL/base64/dir، آپدیت، reload، فعال/غیرفعال، حذف، rollback | سرویس `plugin`: `plugin.list/install/uninstall/enable/disable/reload/rollback` | نصب/حذف/غیرفعال‌سازی مخرب با تأیید | backupهای `.backup` + history |
-| `core` (`filesDir/core/**`) | نصب/آپدیت از کانال `dev`/`stable`، فعال‌سازی، rollback | مدیر بسته‌ها: `package.install/rollback` (فاز ۱۶–۱۷) | آپدیت core با تأیید | A/B + health check + برگشت خودکار |
-| `ui` به‌عنوان بسته (`filesDir/ui`) | نصب/آپدیت از کاتالوگ، جایگزینی کامل، rollback | مدیر بسته‌ها | آپدیت UI با تأیید | `ui/previous` + `uiReady` |
+| فایل‌های UI (`filesDir/ui/**`) | خواندن، نوشتن در `candidate/`، اعمال، reload، rollback | پلاگین `ui`: `ui.list/read/write/apply/rollback/status` + host function `ui.reload`؛ `apply/rollback` از HTTP `/call` | `apply` و `rollback` با تأیید کاربر | خودکار: اگر `uiReady` ظرف ۵ ثانیه نیامد → `previous` |
+| تم/کانفیگ (`theme.json`, `config`) | خواندن/تغییر (رنگ، فونت، اندازه، ترتیب صفحه‌ها) | `ui.write` روی `theme.json` (فقط `candidate/`) یا config | تغییرات مؤثر روی UI با تأیید | مقدار قبلی در `previous/` |
+| پلاگین‌ها (`filesDir/plugins/**`) | نصب از کاتالوگ/URL/base64/dir، آپدیت، reload، فعال/غیرفعال، حذف، rollback | خواندن: `plugin.list/plugin.invoke` (فقط‌خواندنی)؛ مدیریت: HTTP `/plugins/*` (`package.plugin.*`)؛ `plugin.rollback` | نصب/حذف/غیرفعال‌سازی/تغییر وضعیت با تأیید | backupهای `.backup` + history |
+| `core` (`filesDir/core/**`) | نصب/آپدیت از کانال `dev`/`stable`، فعال‌سازی، rollback | HTTP `/packages/core/install|rollback` و `/packages/channel|catalog` (`package.core.*`، `package.channel/catalog`) | آپدیت/rollback core با تأیید | A/B + health check + برگشت خودکار |
+| `ui` به‌عنوان بسته (`filesDir/ui`) | نصب/آپدیت از کاتالوگ، جایگزینی کامل، rollback | HTTP `/packages/ui/install|rollback` (`package.ui.*`) | آپدیت/rollback UI با تأیید | `ui/previous` + `uiReady` |
 | کد منبع در ریپو (توسعه) | خواندن، ویرایش، تست، بیلد، commit/push (در همین محیط توسعه) | `tool-fs`، `tool-shell` (scope ریپو) | نوشتن حساس طبق سیاست `fs` | git |
 | لاگ‌ها (`host.log.jsonl`, `/logs`) | خواندن برای عیب‌یابی | `tool-logs` / `GET /logs` | لازم نیست | — |
 | دادهٔ SQLite (`shop.db`) | خواندن/نوشتن از طریق ابزار storage | `storage.*` (فاز ۱۸) | نوشتن/حذف با تأیید | backup/transaction |
 
 **مرز غیرقابل‌ویرایش در دستگاه:** خود باینری موتور native و پوستهٔ APK (همان «Debian»). ایجنت در ریپو می‌تواند کد آن‌ها را هم ویرایش کند و CI APK جدید می‌سازد، ولی روی گوشی نمی‌شود آن‌ها را زمان اجرا عوض کرد. **مقادیر خام رازها** (consumer key/secret، کلید مدل) خواندنی نیستند؛ فقط نوشتن/چرخش آن‌ها از طریق `secrets.set` مجاز است. این دو استثنا در همهٔ فازها ثابت‌اند.
+
+**پل سرویس fail-closed (فاز ۱۹):** ایجنت داخل `tool.call` فقط می‌تواند خواندن‌ها را از طریق
+`host_call_service` انجام دهد. نوشتن‌های حساس (storage write، `ui.apply/rollback`،
+مدیریت پلاگین) از پل سرویس `ApprovalDenied` می‌دهند، چون پل نمی‌تواند توکن تأیید
+بسازد یا مصرف کند؛ این عملیات فقط از HTTP (`POST /call` با توکن top-level،
+`/plugins/*`، `/packages/*`) با تأیید کاربر انجام می‌شوند. `plugin.invoke` نیز
+فقط ابزار/route غیرنوشتنی را اجرا می‌کند. `ui.screenshot` اختیاری است و هنوز
+پیاده‌سازی نشده است.
 
 ### پلاگین ووکامرس (`store-woo`) در یک نگاه
 
@@ -273,7 +286,7 @@ filesDir/
 3. **صفحهٔ «فایل‌ها» در UI (Preact):** فقط از `/files/*` روی شاهراه استفاده می‌کند؛ هیچ کد Kotlin ندارد.
 4. **Kotlin فقط برای کارهای سیستمی‌ای که JS/WASM نمی‌توانند:** انتخاب پوشه/فایل بیرونی با SAF (`ACTION_OPEN_DOCUMENT_TREE`/`ACTION_OPEN_DOCUMENT`) و دادن grant موقت به‌عنوان یک root به موتور، به‌اشتراک‌گذاری/باز کردن با سایر اپ‌ها، ذخیره در Downloads با MediaStore و انتخابگر تصویر برای آپلود. این پل نازک (`android.fs.pick`/`android.fs.share`/`android.fs.export`) است، نه مدیر فایل؛ هیچ منطق دامنه/فهرست/جست‌وجو در Kotlin نیست.
 5. **چرا Kotlin نه:** اگر منطق فایل در Kotlin باشد، پلاگین WASM/ایجنت بدون JNI→Kotlin→Rust نمی‌تواند از آن استفاده کند؛ شاهراه واحد می‌شکند، تست‌پذیر نیست، فقط اندروید است و با بسته‌های کاتالوگ آپدیت نمی‌شود. Kotlin قفل‌شده در APK است و اصل ویرایش‌پذیری ایجنت را نقض می‌کند.
-6. **وضعیت فعلی کد:** پلاگین WASM `plugins/tool-fs` فعلاً `fs.read`/`fs.write` را دارد و host function `fs` در موتور هست؛ نسخهٔ native غنی‌تر (`crates/host/src/tool_fs.rs` با `list/search/edit/delete`) باید به پلاگین منتقل/تکمیل شود تا منبع حقیقت یکی باشد. `filesDir/ui` برای ویرایش UI توسط ایجنت همچنان از ابزارهای `ui.*` (فاز ۱۵) و scope `ui` استفاده می‌کند، نه `tool-fs` آزاد.
+6. **وضعیت فعلی کد (پایان فاز ۲۰):** پلاگین WASM `plugins/tool-fs` همهٔ ابزارهای `fs.list/read/content/stat/write/edit/search/mkdir/move/copy/delete/export/import` را دارد و host function `fs` در موتور آن‌ها را به `crates/host/src/workspace.rs` می‌سپارد؛ ریشهٔ workspace روی دسکتاپ/سرور کنار دایرکتوری داده و روی اندروید `filesDir/workspace` است. `filesDir/ui` برای ویرایش UI توسط ایجنت همچنان از ابزارهای `ui.*` (فاز ۱۵) و scope `ui` استفاده می‌کند، نه `tool-fs` آزاد. SAF برای انتخاب پوشهٔ بیرونی هنوز پیاده نشده است (اختیاری). **تست‌های این فاز نوشته شده‌اند اما اجرا نشده‌اند.**
 7. **خروجی به `/sdcard/Download`:** در UI دکمهٔ «ذخیره در Downloads» → `POST /files/export` روی شاهراه (فقط با اقدام/تأیید کاربر) → host function `fs.export` در موتور native → JNI upcall به `AndroidBridge.exportToDownloads(name, mime, bytes)`. اندروید ۱۰+ (API 29+) با `MediaStore.Downloads` در `Download/rustaishop/` می‌نویسد (بدون مجوز حافظه)؛ اندروید ۹ و پایین‌تر با `WRITE_EXTERNAL_STORAGE`؛ اختیاری: SAF `OPEN_DOCUMENT_TREE` برای انتخاب پوشهٔ دلخواه. `MANAGE_EXTERNAL_STORAGE` استفاده نمی‌شود.
 8. **فایل از محیط هارنس چطور به گوشی می‌رسد:** اگر هارنس/ایجنت روی گوشی است، فایل همان‌جا در `filesDir/workspace` است و مستقیم export می‌شود؛ اگر هارنس روی سرور/دسکتاپ جداست، فایل را از طریق HTTPS (API/آرتیفکت هارنس) در دسترس بگذار و در اپ با `POST /files/import` (دانلود با host function `http` و allowlist) وارد workspace کن، بعد export کن؛ یا در توسعه از `adb push` روی کامپیوتر متصل استفاده کن.
 
@@ -369,7 +382,7 @@ filesDir/
 1. CI/اسکریپت: انتشار دو کانال (`stable` و `dev`) با `catalog.json` v2 (`schema:2`، `channel`، `packages` با `kind`/`version`/`sha256`/`size`/`url`/`roles`/`requires`)؛ بسته‌های `core.zip`، `ui.zip` و `<id>.zip` هر سه. (ریلیز/فایل v1 تا پایان مهاجرت دست‌نخورده بماند.)
 2. مدیر بسته در core: `GET /packages` (وضعیت core/ui/plugin و نسخه/کانال)، `POST /packages/{id}/install|rollback|channel`، کاتالوگ URL قابل تنظیم در `config`/تنظیمات (پیش‌فرض stable).
 3. UI صفحهٔ «بسته‌ها»: نمایش core/ui/plugin با نسخه، کانال، وضعیت (`loaded/disabled/failed/installed`) و دکمه‌های نصب/آپدیت/برگشت.
-4. گیت تأیید: آپدیت/جایگزینی `core` و `ui` و حذف پلاگین نیازمند تأیید کاربر؛ نصب پلاگین معمولی طبق سیاست قبلی.
+4. گیت تأیید: آپدیت/جایگزینی `core` و `ui` و حذف پلاگین نیازمند تأیید کاربر؛ نصب پلاگین معمولی طبق سیاست قبلی. **(توسط فاز ۱۹ supersede شد: نصب/آپدیت/حذف/فعال‌سازی/غیرفعال‌سازی/reload/rollback همهٔ پلاگین‌ها و بسته‌ها اکنون از `package.*` گیت تأیید عبور می‌کنند.)**
 5. تست نصب تمیز: پاک‌کردن کامل داده/فایل‌های اپ → بوت → `boot.html` → کاتالوگ stable → نصب `core` → `ui` → پلاگین‌ها (انتخاب/پیش‌فرض‌ها) → اپ کامل کار کند.
 
 **ویرایش‌پذیری ایجنت (پایان فاز):** ایجنت می‌تواند کانال را عوض کند (stable↔dev)، `catalog URL` را تغییر دهد، هر بسته‌ای را نصب/آپدیت/برگشت دهد و یک بستهٔ canary را تست و سپس rollback کند — همه بدون APK.
@@ -383,10 +396,16 @@ filesDir/
 
 **هدف:** SQLite به‌عنوان قابلیت پایهٔ موتور native؛ حذف sidecar قابل‌دانلود از مسیر اندروید. (Aether به فاز پایانی ۲۱ منتقل شده است.)
 
+**وضعیت:** پیاده‌سازی کد انجام شده است — `storage-sqlite` به‌صورت کتابخانهٔ native
+در host لینک می‌شود، `host_storage` در موتور WASM هست، ابزارهای `storage.*`
+از شاهراه با گیت تأیید نوشتن در دسترس‌اند، مهاجرت یک‌بارهٔ `storage.json` و
+`storage.sqlite` انجام می‌شود و کاتالوگ/CI اندروید فقط WASM می‌فرستد. تست‌های
+CI/دستگاه و ماتریس کامل تأیید در فاز ۱۹ نهایی می‌شوند.
+
 **کارها:**
-1. افزودن `storage` به host functionهای موتور native با `rusqlite` (bundled) روی `<filesDir>/data/shop.db`؛ API با پارامتر (`open/exec/query` یا `get/put/list/delete` روی KV)؛ پلاگین‌ها با capability `storage`/`kv`؛ مهاجرت داده‌های فعلی.
-2. حذف `storage-sqlite`/`storage-sidecar` از بسته‌ها و مسیر اجرای اندروید؛ runtime sidecar فقط برای `apps/server`/دسکتاپ می‌ماند؛ capability `process` فقط آنجا.
-3. اطمینان از اینکه همهٔ پلاگین‌های اندرویدی (zenproxy، store-woo، ابزارها، ...) فقط WASM و از کاتالوگ‌اند.
+1. افزودن `storage` به host functionهای موتور native با `rusqlite` (bundled) روی `<data_dir>/shop.db` (`filesDir/data/shop.db` روی اندروید)؛ host function `host_storage` با عملیات `get/put/list/delete` روی KV؛ پلاگین‌ها با capability `storage`/`kv` (هم‌ارز)؛ ابزارهای میزبان `storage.get|list|put|delete` و `storage.tools.list`؛ مهاجرت یک‌بارهٔ داده‌های `storage.json` و `storage.sqlite` قدیمی بدون بازنویسی مقادیر تازه‌تر.
+2. حذف `storage-sqlite`/`storage-sidecar` از بسته‌ها و مسیر اجرای اندروید؛ runtime sidecar فقط برای `apps/server`/دسکتاپ می‌ماند و بستهٔ `[sidecar]` در مسیر نصب سرور/router رد می‌شود؛ capability `process` روی اندروید در موتور رد می‌شود.
+3. اطمینان از اینکه همهٔ پلاگین‌های اندرویدی (zenproxy، store-woo، ابزارها، ...) فقط WASM و از کاتالوگ‌اند؛ اسکریپت کاتالوگ پلاگین‌های `[sidecar]` را skip می‌کند و `runtime` همهٔ مدخل‌ها `wasm` است.
 
 **ویرایش‌پذیری ایجنت (پایان فاز):** ایجنت می‌تواند کد پلاگین‌های storage را در ریپو ویرایش و از کانال dev نصب/برگشت کند؛ داده‌های `shop.db` را از طریق ابزار `storage.*` (با تأیید برای نوشتن/حذف) بخواند/تغییر دهد؛ در محیط توسعه/سرور sidecarها را هم ویرایش و تست کند.
 
@@ -398,12 +417,14 @@ filesDir/
 
 **هدف:** تثبیت همهٔ فازهای قبل: ایجنت همه‌جا را ویرایش و عیب‌یابی می‌کند، خرابی‌ها خودکار برمی‌گردند، APK فقط پوسته/موتور است و مستندات کامل‌اند.
 
+**وضعیت:** پیاده‌سازی کد انجام شده است — گیت تأیید برای نوشتن‌های حساس و مدیریت پلاگین/بسته‌ها در HTTP اعمال شده، پل سرویس fail-closed است، `plugin.invoke` فقط‌خواندنی است، `plugin.rollback` ساخته شده، `logs.read`/`GET /logs` فعال است، UI عملیات تأیید را می‌پرسد، APK audit در CI اضافه شده و سه سناریوی e2e در `crates/host/src/serve.rs` نوشته شده‌اند. **تست‌ها/CI/دستگاه توسط عامل این تغییرات اجرا نشده‌اند** (فقط `rustfmt --check` و بررسی YAML/متن)؛ `ui.screenshot` پیاده‌سازی نشده (اختیاری/به تعویق افتاده).
+
 **کارها:**
-1. اعمال ماتریس مجوز/تأیید بخش ۳٫۵: خواندن آزاد (به‌جز مقادیر خام رازها)، نوشتن حساس (core/ui/حذف پلاگین/storage) با تأیید دو مرحله‌ای، auto-rollback.
-2. ابزارهای عیب‌یابی ایجنت: `logs.read` (سرویس tool-logs / `GET /logs`)، `plugin.invoke` برای تست مستقیم ابزار/route، نصب dev از `base64`/`dir`، `ui.screenshot` اختیاری، تونل دیباگ مستند (`adb forward` یا تونل احراز هویت‌شده).
-3. تست‌های end-to-end در CI/دستگاه: نصب تمیز؛ ویرایش UI توسط ایجنت + apply + reload + rollback؛ آپدیت core خراب + برگشت؛ نصب پلاگین خراب + دیدن `failed` + حذف/برگشت.
-4. به‌روزرسانی `README-fa.md`، `docs/ARCHITECTURE-fa.md` و همین `ROADMAP-fa.md`؛ حذف اشاره‌های قدیمی به Compose/extism/sidecar در اندروید.
-5. بازبینی APK: نبود هرگونه plugin/ui/core/کد دامنه در آن؛ فقط WebView shell + موتور native + `boot.html` (باینری ثابت Aether در فاز پایانی ۲۱ اضافه می‌شود).
+1. اعمال ماتریس مجوز/تأیید بخش ۳٫۵: خواندن آزاد (به‌جز مقادیر خام رازها)، نوشتن حساس (core/ui/حذف پلاگین/storage) با تأیید دو مرحله‌ای، auto-rollback. **انجام شد:** storage write، `ui.apply/rollback`، همهٔ `plugin.install/uninstall/enable/disable/reload/rollback`، `package.core|ui|plugin.install`، `package.core|ui|plugin.rollback` و `package.channel`/`package.catalog` پشت `approval_gate` هستند؛ rollback خودکار UI با watchdog ۵ ثانیه‌ای `uiReady` و rollback خودکار core با boot probe `/live` موجود است.
+2. ابزارهای عیب‌یابی ایجنت: `logs.read` (سرویس tool-logs / `GET /logs`)، `plugin.invoke` برای تست مستقیم ابزار/route، نصب dev از `base64`/`dir`، `ui.screenshot` اختیاری، تونل دیباگ مستند (`adb forward` یا تونل احراز هویت‌شده). **انجام شد:** `logs.read`/`GET /logs`، `plugin.invoke` فقط‌خواندنی (نوشتن‌ها و routeهای مدیریتی رد می‌شوند)، نصب dev از `archive_base64`/`dir`، و مستند تونل دیباگ در `README-fa.md`؛ `ui.screenshot` پیاده‌سازی نشد (اختیاری).
+3. تست‌های end-to-end در CI/دستگاه: نصب تمیز؛ ویرایش UI توسط ایجنت + apply + reload + rollback؛ آپدیت core خراب + برگشت؛ نصب پلاگین خراب + دیدن `failed` + حذف/برگشت. **انجام شد:** سه سناریوی e2e در `crates/host/src/serve.rs` با نام‌های `agent_ui_edit_apply_reload_and_rollback_end_to_end`، `a_staged_broken_core_update_boots_the_previous_core` و `broken_plugin_install_is_reported_failed_and_rolls_back_or_is_removed`؛ تست UI فقط وقتی `ui.wasm` در CI ساخته شود اجرا می‌شود (فایل محلی فعلاً موجود نیست). نصب تمیز با تست‌های bootstrap/core_store و smoke CI پوشش داده می‌شود؛ تست e2e جداگانه برای نصب تمیز اضافه نشد.
+4. به‌روزرسانی `README-fa.md`، `docs/ARCHITECTURE-fa.md` و همین `ROADMAP-fa.md`؛ حذف اشاره‌های قدیمی به Compose/extism/sidecar در اندروید. **انجام شد** (به‌همراه `apps/android-kotlin/README-fa.md`).
+5. بازبینی APK: نبود هرگونه plugin/ui/core/کد دامنه در آن؛ فقط WebView shell + موتور native + `boot.html` (باینری ثابت Aether در فاز پایانی ۲۱ اضافه می‌شود). **انجام شد:** دو step در CI به نام‌های «Audit the Android shell» و «Audit APK contents» اضافه شد که فقط `assets/boot.html`، چهار فایل Kotlin، و کتابخانه‌های `libhost_android.so`/`libc++_shared.so` را می‌پذیرند و هر `.wasm/.zip/.toml` یا پوشهٔ `assets/plugins|ui|core` را رد می‌کنند.
 
 **ویرایش‌پذیری ایجنت (پایان فاز):** همهٔ موارد فازهای ۱۴–۲۰ از ابزارهای ایجنت قابل خواندن، ویرایش، اعمال و برگشت‌اند؛ تنها مرزهای ثابت، موتور native/APK و مقادیر خام رازها هستند.
 
@@ -412,9 +433,13 @@ filesDir/
 - APK نهایی حداقلی باشد و هیچ کد قابل‌ویرایشی داخلش نباشد.
 - مستندات کامل و CI سبز باشد.
 
+> این معیارها با اجرای CI واقعی تأیید می‌شوند؛ عامل تغییرات فقط بررسی سبک/فرمت محلی انجام داده و CI/دستگاه را اجرا نکرده است.
+
 #### فاز ۲۰ — مدیریت فایل در اپ و خروجی به `/sdcard/Download`
 
 **هدف:** صفحهٔ «فایل‌ها» در UI + ابزارهای ایجنت + خروجی امن به Download گوشی؛ همه از شاهراه HTTP و با پل نازک Kotlin برای MediaStore/SAF.
+
+**وضعیت:** پیاده‌سازی کد انجام شده است — `plugins/tool-fs` کامل شد (۱۴ ابزار و routeهای `/files/*`)، `crates/host/src/workspace.rs` با canonicalize/رد symlink و نوشتن اتمیک اضافه شد، صفحهٔ «فایل‌ها» فقط با `fetch("/files/*")` ساخته شد، و `fs.export` از JNI به `AndroidBridge.exportToDownloads` می‌رسد (API 29+ با `MediaStore.Downloads` و API ≤28 با `WRITE_EXTERNAL_STORAGE`). **تست‌ها/CI/دستگاه اجرا نشده‌اند و تست واقعی export روی API 29+/28 نیازمند دستگاه/امولاتور است**؛ SAF برای انتخاب پوشهٔ دلخواه پیاده نشده (اختیاری).
 
 **کارها:**
 1. تکمیل پلاگین WASM `plugins/tool-fs`: ابزارهای `fs.list/read/write/edit/search/mkdir/move/copy/delete/stat` روی host function `fs` با scope؛ routeهای `/files/*` روی شاهراه: `GET /files` (فهرست)، `GET /files/content`، `PUT /files/content`، `POST /files/upload`، `POST /files/mkdir|move|copy|import`، `DELETE /files`، `POST /files/export`. نوشتن/حذف/export با تأیید و لاگ.
@@ -433,6 +458,8 @@ filesDir/
 - در اپ یک فایل از workspace انتخاب می‌شود و با دکمهٔ «ذخیره در Downloads» در `/sdcard/Download/rustaishop/` (نمایش در Files) دیده می‌شود.
 - ایجنت می‌تواند فایل را در workspace بسازد/ویرایش کند و UI آن را ببیند و export کند؛ فایل خراب/غیرمجاز رد می‌شود.
 - `tool-fs` از کاتالوگ آپدیت می‌شود و اضافه‌کردن ابزار فایل جدید نیاز به APK ندارد.
+
+> این معیارها با اجرای CI/دستگاه واقعی تأیید می‌شوند؛ عامل تغییرات فقط بررسی‌های سبک/فرمت محلی و بازبینی کد/ایستا انجام داده و تست‌های Cargo، CI و Android را اجرا نکرده است.
 
 #### فاز ۲۱ (پایانی) — Aether: تونل WARP کاربر‑فضایی و شبکهٔ واحد هارنس
 

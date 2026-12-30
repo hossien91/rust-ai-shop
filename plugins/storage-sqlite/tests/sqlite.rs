@@ -204,3 +204,73 @@ fn empty_key_is_a_valid_key() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(store.get(""), None);
     Ok(())
 }
+
+#[test]
+fn try_list_filters_by_prefix_and_sorts_by_key() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let store = SqliteStorage::open(directory.path().join("store.sqlite"))?;
+
+    for (key, value) in [
+        ("agent/2", "two"),
+        ("agent/10", "ten"),
+        ("agent/1", "one"),
+        ("theme", "dark"),
+    ] {
+        store.set(key, value)?;
+    }
+
+    let entries = store.try_list("agent/")?;
+    assert_eq!(
+        entries,
+        vec![
+            ("agent/1".to_string(), "one".to_string()),
+            ("agent/10".to_string(), "ten".to_string()),
+            ("agent/2".to_string(), "two".to_string()),
+        ]
+    );
+    assert_eq!(store.try_list("missing/")?, Vec::new());
+
+    let all = store.try_list("")?;
+    let keys: Vec<&str> = all.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(keys, vec!["agent/1", "agent/10", "agent/2", "theme"]);
+    Ok(())
+}
+
+#[test]
+fn import_once_is_idempotent_and_keeps_existing_values() -> Result<(), Box<dyn std::error::Error>> {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("store.sqlite");
+    let store = SqliteStorage::open(&path)?;
+    store.set("keep", "new")?;
+
+    assert!(!store.is_imported("legacy:test")?);
+    let entries = vec![
+        ("keep".to_string(), "old".to_string()),
+        ("imported".to_string(), "v1".to_string()),
+    ];
+    assert!(store.import_once("legacy:test", &entries)?);
+    assert!(store.is_imported("legacy:test")?);
+    assert_eq!(store.get("keep").as_deref(), Some("new"));
+    assert_eq!(store.get("imported").as_deref(), Some("v1"));
+
+    // A second import for the same source is a no-op, even with new entries.
+    let later = vec![
+        ("imported".to_string(), "v2".to_string()),
+        ("second".to_string(), "v3".to_string()),
+    ];
+    assert!(!store.import_once("legacy:test", &later)?);
+    assert_eq!(store.get("imported").as_deref(), Some("v1"));
+    assert_eq!(store.get("second"), None);
+
+    // Another source still gets its own one-time import.
+    assert!(store.import_once("legacy:other", &later)?);
+    assert_eq!(store.get("second").as_deref(), Some("v3"));
+
+    // The marker lives in the database, not in process memory.
+    drop(store);
+    let reopened = SqliteStorage::open(&path)?;
+    assert!(reopened.is_imported("legacy:test")?);
+    assert!(!reopened.import_once("legacy:test", &entries)?);
+    assert_eq!(reopened.get("imported").as_deref(), Some("v1"));
+    Ok(())
+}

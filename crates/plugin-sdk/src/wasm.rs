@@ -19,6 +19,7 @@
 //!   host_log(level, ptr, len) -> i64
 //!   host_kv_get(req_ptr, req_len, out, cap) -> i64
 //!   host_kv_set(req_ptr, req_len, out, cap) -> i64
+//!   host_storage(req_ptr, req_len, out, cap) -> i64
 //!   host_http(req_ptr, req_len, out, cap) -> i64
 //!   host_secret(req_ptr, req_len, out, cap) -> i64
 //!   host_spawn(req_ptr, req_len, out, cap) -> i64
@@ -80,6 +81,7 @@ pub const IMPORTS: &[&str] = &[
     "host_log",
     "host_kv_get",
     "host_kv_set",
+    "host_storage",
     "host_http",
     "host_secret",
     "host_spawn",
@@ -204,7 +206,7 @@ mod tests {
     fn abi_names_are_stable() {
         assert_eq!(super::ABI_VERSION, 1);
         assert_eq!(super::EXPORTS.len(), 5);
-        assert_eq!(super::IMPORTS.len(), 14);
+        assert_eq!(super::IMPORTS.len(), 15);
         assert_eq!(Status::PermissionDenied as i32, 2);
     }
 }

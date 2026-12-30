@@ -1,14 +1,12 @@
 //! In-process native plugins used until the WASM runtime lands (Phase 3).
 //!
 //! They are real implementations, not stubs: `log-jsonl` appends JSON lines to
-//! a file, `storage-jsonl` keeps a key-value map in a JSON file and replaces it
-//! atomically. Both are registered in the same kernel as any external plugin,
-//! with a manifest, capabilities and the usual lifecycle.
+//! a file, and `storage-sqlite` owns the durable SQLite key-value store at
+//! `<data_dir>/shop.db`. Both are registered in the same kernel as any
+//! external plugin, with a manifest, capabilities and the usual lifecycle.
 //!
-//! `storage-jsonl` is the *bootstrap* storage: it is registered only when
-//! `config.storage.backend = "jsonl"`. With `sqlite` the storage sidecar
-//! (discovered from the plugins directory, spawned at boot) owns the
-//! `storage` service instead, and [`Builtins::storage`] is `None`.
+//! Storage is always native from Phase 18 on: the old JSONL file and the old
+//! storage sidecar database are one-time import sources, never the live store.
 
 use std::{
     collections::BTreeMap,
@@ -21,8 +19,9 @@ use std::{
 use kernel::{Capability, KernelError, Manifest, PluginId, Registry};
 use semver::{Version, VersionReq};
 
-use crate::config::StorageBackend;
 use crate::secrets::{Secrets, UnavailableSecrets};
+
+pub use storage_sqlite::SqliteStorage as Storage;
 
 /// A structured log that appends one JSON object per line.
 #[derive(Debug)]
@@ -109,74 +108,13 @@ fn utc_fields(seconds: u64) -> (i64, u32, u32, u32, u32, u32) {
     )
 }
 
-/// A key-value store persisted as one JSON object, replaced atomically.
-#[derive(Debug)]
-pub struct Storage {
-    path: PathBuf,
-    values: Mutex<BTreeMap<String, String>>,
-}
-
-impl Storage {
-    pub fn open(path: impl Into<PathBuf>) -> std::io::Result<Self> {
-        let path = path.into();
-        let values = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).map_err(std::io::Error::other)?,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
-            Err(error) => return Err(error),
-        };
-        Ok(Self {
-            path,
-            values: Mutex::new(values),
-        })
-    }
-
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
-    pub fn get(&self, key: &str) -> Option<String> {
-        let values = self
-            .values
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        values.get(key).cloned()
-    }
-
-    pub fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
-        let mut values = self
-            .values
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        values.insert(key.to_owned(), value.to_owned());
-        self.persist(&values)
-    }
-
-    pub fn remove(&self, key: &str) -> std::io::Result<()> {
-        let mut values = self
-            .values
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        values.remove(key);
-        self.persist(&values)
-    }
-
-    fn persist(&self, values: &BTreeMap<String, String>) -> std::io::Result<()> {
-        let text = serde_json::to_string_pretty(values).map_err(std::io::Error::other)?;
-        let temporary = self.path.with_extension("json.tmp");
-        fs::write(&temporary, text)?;
-        fs::rename(&temporary, &self.path)
-    }
-}
-
 /// Handles to the built-in services once they are installed.
 #[derive(Clone)]
 pub struct Builtins {
     pub log: Arc<Log>,
-    /// The JSONL store when `storage.backend = "jsonl"` (the bootstrap
-    /// default). `None` when config selects `sqlite`: the storage sidecar
-    /// then provides the `storage` service instead, so the built-in file
-    /// is never opened.
-    pub storage: Option<Arc<Storage>>,
+    /// The native SQLite store shared by the `storage` service tools, the
+    /// plugin `kv` host functions and the agent session.
+    pub storage: Arc<Storage>,
     /// Where secret values are read from; defaults to the fail-closed
     /// [`UnavailableSecrets`] source.
     pub secrets: Arc<dyn Secrets>,
@@ -201,18 +139,16 @@ impl std::fmt::Debug for Builtins {
 pub struct InstallOptions {
     /// The secret source the builtins hand to [`crate::runtime::BuiltinsServices`].
     pub secrets: Arc<dyn Secrets>,
-    /// Which storage backend the bootstrap installs: [`StorageBackend::Jsonl`]
-    /// registers the built-in JSONL store as the `storage` provider;
-    /// [`StorageBackend::Sqlite`] leaves `storage` to the storage sidecar
-    /// (discovered from the plugins directory and spawned at boot).
-    pub storage: StorageBackend,
+    /// Retained for API compatibility. Storage is always native SQLite now;
+    /// both legacy `jsonl` and `sqlite` config values select this store.
+    pub storage: crate::config::StorageBackend,
 }
 
 impl Default for InstallOptions {
     fn default() -> Self {
         Self {
             secrets: Arc::new(UnavailableSecrets),
-            storage: StorageBackend::Jsonl,
+            storage: crate::config::StorageBackend::Sqlite,
         }
     }
 }
@@ -242,12 +178,8 @@ pub fn install_with(
 ) -> std::io::Result<Builtins> {
     fs::create_dir_all(data_dir)?;
     let log = Arc::new(Log::new(data_dir.join("host.log.jsonl")));
-    // The JSONL store exists only for the jsonl backend; with `sqlite` the
-    // storage sidecar owns the `storage` service and no file is opened.
-    let storage = match options.storage {
-        StorageBackend::Jsonl => Some(Arc::new(Storage::open(data_dir.join("storage.json"))?)),
-        StorageBackend::Sqlite => None,
-    };
+    let storage = Arc::new(Storage::open(data_dir.join("shop.db")).map_err(std::io::Error::other)?);
+    migrate_legacy_json(&storage, data_dir)?;
     let secrets = options.secrets;
 
     let kernel_error = |error: KernelError| std::io::Error::other(error.to_string());
@@ -277,47 +209,33 @@ pub fn install_with(
         registry.start(&log_plugin).map_err(kernel_error)?;
     }
 
-    // The built-in JSONL store is registered only when it owns `storage`;
-    // with the sqlite backend the storage sidecar provides the service.
-    if let Some(storage) = &storage {
-        let storage_plugin = id("storage-jsonl").map_err(kernel_error)?;
-        if registry.plugin(&storage_plugin).is_none() {
-            registry
-                .register(Manifest {
-                    id: storage_plugin.clone(),
-                    name: "JSON storage".into(),
-                    version: Version::new(0, 1, 0),
-                    provides: [("storage".to_owned(), version())].into(),
-                    requires: [(
-                        "log".to_owned(),
-                        VersionReq::parse("^1").expect("static requirement"),
-                    )]
-                    .into(),
-                    capabilities: [
-                        Capability::Kv,
-                        Capability::Fs(vec![data_dir.display().to_string()]),
-                    ]
-                    .into(),
-                    signature: None,
-                    host_min: None,
-                    sidecar: None,
-                })
-                .map_err(kernel_error)?;
-            registry
-                .grant(&storage_plugin, Capability::Kv)
-                .map_err(kernel_error)?;
-            registry
-                .grant(
-                    &storage_plugin,
-                    Capability::Fs(vec![data_dir.display().to_string()]),
-                )
-                .map_err(kernel_error)?;
-            registry.load(&storage_plugin).map_err(kernel_error)?;
-            registry
-                .provide(&storage_plugin, "storage", version(), storage.clone())
-                .map_err(kernel_error)?;
-            registry.start(&storage_plugin).map_err(kernel_error)?;
-        }
+    let storage_plugin = id("storage-sqlite").map_err(kernel_error)?;
+    if registry.plugin(&storage_plugin).is_none() {
+        registry
+            .register(Manifest {
+                id: storage_plugin.clone(),
+                name: "SQLite storage".into(),
+                version: Version::new(0, 1, 0),
+                provides: [("storage".to_owned(), version())].into(),
+                requires: [(
+                    "log".to_owned(),
+                    VersionReq::parse("^1").expect("static requirement"),
+                )]
+                .into(),
+                capabilities: [Capability::Kv].into(),
+                signature: None,
+                host_min: None,
+                sidecar: None,
+            })
+            .map_err(kernel_error)?;
+        registry
+            .grant(&storage_plugin, Capability::Kv)
+            .map_err(kernel_error)?;
+        registry.load(&storage_plugin).map_err(kernel_error)?;
+        registry
+            .provide(&storage_plugin, "storage", version(), storage.clone())
+            .map_err(kernel_error)?;
+        registry.start(&storage_plugin).map_err(kernel_error)?;
     }
 
     Ok(Builtins {
@@ -325,6 +243,51 @@ pub fn install_with(
         storage,
         secrets,
     })
+}
+
+/// Import the pre-Phase-18 `<data_dir>/storage.json` file once.
+///
+/// The marker lives in `shop.db`'s `meta` table, so restarts do not re-read
+/// the legacy file and keys written since the migration are never overwritten.
+pub fn migrate_legacy_json(storage: &Storage, data_dir: &Path) -> std::io::Result<bool> {
+    const SOURCE: &str = "legacy:storage.json";
+    if storage.is_imported(SOURCE).map_err(std::io::Error::other)? {
+        return Ok(false);
+    }
+    let path = data_dir.join("storage.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let entries: BTreeMap<String, String> =
+        serde_json::from_str(&text).map_err(std::io::Error::other)?;
+    let entries: Vec<(String, String)> = entries.into_iter().collect();
+    storage
+        .import_once(SOURCE, &entries)
+        .map_err(std::io::Error::other)
+}
+
+/// Import the old storage sidecar's `<plugins_dir>/storage-sqlite/storage.sqlite`
+/// database once, when present.
+///
+/// The sidecar used its plugin directory as the working directory, so the
+/// legacy database sits there. It is only opened when the marker is absent,
+/// and the migration is idempotent just like [`migrate_legacy_json`].
+pub fn migrate_legacy_sidecar(storage: &Storage, plugins_dir: &Path) -> std::io::Result<bool> {
+    const SOURCE: &str = "legacy:storage-sidecar";
+    if storage.is_imported(SOURCE).map_err(std::io::Error::other)? {
+        return Ok(false);
+    }
+    let path = plugins_dir.join("storage-sqlite").join("storage.sqlite");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let legacy = Storage::open(&path).map_err(std::io::Error::other)?;
+    let entries = legacy.try_list("").map_err(std::io::Error::other)?;
+    storage
+        .import_once(SOURCE, &entries)
+        .map_err(std::io::Error::other)
 }
 
 #[cfg(test)]

@@ -4,7 +4,38 @@
 id = "tool-fs"
 name = "Filesystem tools"
 version = "0.1.0"
-capabilities = ["log", "fs"]
+capabilities = ["log", "fs:workspace"]
+
+# Tools that change the workspace. The HTTP bridge refuses to run them
+# without a two-step approval: the first call mints a short-lived token, the
+# confirmed call carries it back (read tools are never gated).
+write_tools = [
+    "fs.write",
+    "fs.edit",
+    "fs.mkdir",
+    "fs.move",
+    "fs.copy",
+    "fs.delete",
+    "fs.export",
+    "fs.import",
+]
+
+# HTTP routes the bridge serves for this plugin. The bridge owns the socket;
+# these map (method, path) to tools. They must stay above any [table] header
+# or TOML reads them as part of that table.
+routes = [
+    { method = "GET",    path = "/files",         tool = "fs.list" },
+    { method = "GET",    path = "/files/content", tool = "fs.content" },
+    { method = "GET",    path = "/files/search",  tool = "fs.search" },
+    { method = "PUT",    path = "/files/content", tool = "fs.write" },
+    { method = "POST",   path = "/files/upload",  tool = "fs.write" },
+    { method = "POST",   path = "/files/mkdir",   tool = "fs.mkdir" },
+    { method = "POST",   path = "/files/move",    tool = "fs.move" },
+    { method = "POST",   path = "/files/copy",    tool = "fs.copy" },
+    { method = "POST",   path = "/files/import",  tool = "fs.import" },
+    { method = "DELETE", path = "/files",         tool = "fs.delete" },
+    { method = "POST",   path = "/files/export",  tool = "fs.export" },
+]
 
 # The role this plugin plays for others: the agent asks the host's service
 # bridge for `fs`, never for this plugin id, so another provider can

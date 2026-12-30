@@ -32,10 +32,10 @@ fn healthy_installation_is_ok() {
     let plugins = tempdir().unwrap();
     write_plugin(
         plugins.path(),
-        "storage-jsonl",
+        "storage-native",
         r#"
-id = "storage-jsonl"
-name = "JSON storage"
+id = "storage-native"
+name = "Native storage"
 version = "0.1.0"
 
 [provides]

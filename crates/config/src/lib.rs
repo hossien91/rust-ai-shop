@@ -6,7 +6,7 @@
 //!
 //! ```toml
 //! [storage]
-//! backend = "jsonl"      # "jsonl" (default) or "sqlite"
+//! backend = "sqlite"     # "sqlite" (default); "jsonl" is a legacy alias
 //!
 //! [secrets]
 //! source = "unavailable" # "unavailable" (default), "env", or "keystore" (Android)
@@ -71,11 +71,11 @@ pub struct SecretsSection {
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum StorageBackend {
-    /// Append-only JSON lines files: portable, inspectable with any editor,
-    /// no native dependency. The default.
-    #[default]
+    /// Legacy name accepted so old config files keep loading. It now maps to
+    /// the same native SQLite store as [`StorageBackend::Sqlite`].
     Jsonl,
-    /// A SQLite database, for larger installs that outgrow line scanning.
+    /// Native SQLite storage (`<data_dir>/shop.db`), the default.
+    #[default]
     Sqlite,
 }
 
@@ -245,7 +245,7 @@ mod tests {
         let tmpdir = tempfile::tempdir().unwrap();
         let path = tmpdir.path().join("nonexistent_config.toml");
         let cfg = load_or_default(&path).unwrap();
-        assert_eq!(cfg.summary(), "storage=jsonl secrets=unavailable");
+        assert_eq!(cfg.summary(), "storage=sqlite secrets=unavailable");
     }
 
     #[test]
@@ -264,7 +264,7 @@ mod tests {
         let path = tmpdir.path().join("config.toml");
         fs::write(&path, "").unwrap();
         let cfg = load_or_default(&path).unwrap();
-        assert_eq!(cfg.summary(), "storage=jsonl secrets=unavailable");
+        assert_eq!(cfg.summary(), "storage=sqlite secrets=unavailable");
     }
 
     #[test]
@@ -304,7 +304,7 @@ source = "env""#,
         )
         .unwrap();
         let cfg = load_or_default(&path).unwrap();
-        assert_eq!(cfg.summary(), "storage=jsonl secrets=env");
+        assert_eq!(cfg.summary(), "storage=sqlite secrets=env");
     }
 
     #[test]

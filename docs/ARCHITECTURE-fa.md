@@ -48,16 +48,15 @@
 - پلاگین‌ها فقط به `kernel` (و کتابخانه‌های خودشان) وابسته‌اند.
 - `host` به `kernel` وابسته است.
 - هیچ پلاگینی به `host` وابسته نیست.
-- `host-android` (در آینده) فقط نقاط ورود JNI را صادر می‌کند.
+- `host-android` فقط نقاط ورود JNI را صادر می‌کند و در `libhost_android.so` لینک می‌شود.
 
 قاعدهٔ بوت‌استرپ: `host` برای بالا آوردن اولین پلاگین به یک runtime پایه نیاز
 دارد؛ این runtime در `host` تعبیه می‌شود و بعد از بالا آمدن، خودِ runtime هم
 می‌تواند به‌صورت پلاگین جایگزین شود.
 
-تست معماری پیشنهادی نقشه راه (هنوز در CI پیاده نشده): `cargo tree -p kernel` فقط
-وابستگی‌های خالص را نشان دهد و هیچ‌کدام از کلمات `agent`، `openai`، `woo`،
-`reqwest` یا `tokio` در سورس `kernel` نباشد. امروز `cargo tree -p kernel` دقیقاً
-همین وضع را نشان می‌دهد.
+تست معماری نقشه راه در CI (job `kernel-guard`) اجرا می‌شود: `cargo tree -p kernel`
+فقط وابستگی‌های خالص را نشان دهد و هیچ‌کدام از کلمات `agent`، `openai`، `woo`،
+`reqwest` یا `tokio` در سورس `kernel` نباشد.
 
 در workspace: `resolver = "3"`، `edition = "2024"`، `rust-version = "1.85"` و
 مجوز `Apache-2.0`. هر دو crate با `#![forbid(unsafe_code)]` شروع می‌شوند.
@@ -414,11 +413,29 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
   فایل‌های dep نمی‌ماند. این شامل consumer key/secret ووکامرس هم می‌شود. در Rust
   فقط trait `Secrets` دیده می‌شود.
 - هر پلاگین مانیفست نسخه/هش/امضا دارد؛ به‌روزرسانی فقط با تطبیق امضا.
+- **تأیید دو مرحله‌ای (فاز ۱۹):** نوشتن‌های `storage.put/delete`، `ui.apply/rollback`،
+  همهٔ `plugin.install/uninstall/enable/disable/reload/rollback`،
+  `package.core|ui|plugin.install`، `package.core|ui|plugin.rollback` و
+  `package.channel`/`package.catalog` از `approval_gate` عبور می‌کنند. توکن به
+  «ابزار + آرگومان‌ها» bind می‌شود، ۶۰۰ ثانیه اعتبار دارد و یک‌بار مصرف می‌شود
+  (جزئیات در بخش ۱۱ بالا).
+- **پل سرویس fail-closed:** `tool.call` ایجنت از طریق `host_call_service` به ابزارهای
+  پلاگین دسترسی دارد؛ اما `service_tool_requires_approval` برای نوشتن‌های حساس
+  (storage write، `ui.apply/rollback`، مدیریت پلاگین) `ApprovalDenied` می‌دهد.
+  این عملیات فقط از HTTP (`POST /call` با توکن، `/plugins/*`، `/packages/*`) انجام می‌شوند.
+- **`plugin.invoke` فقط‌خواندنی:** ابزار عیب‌یابی/تست ابزار یا route؛ فقط ابزارهای
+  غیرنوشتنی و routeهای غیرمدیریتی را اجرا می‌کند. نوشتن‌ها و routeهایی که به
+  ابزار مدیریتی یا write برسند رد می‌شوند.
+- **`logs.read` / `GET /logs`:** پلاگین `tool-logs` (نقش `logs`) لاگ
+  `host.log.jsonl` را می‌خواند؛ `logs.read` روی پل سرویس و route
+  `GET /logs` برای UI خواندنی است.
 
-وضعیت فعلی: WASM runtime (فاز ۳)، runtime sidecar (فاز ۴) و امضای ed25519 روی
-مانیفست در این مخزن پیاده شده‌اند؛ هنوز خبری از پوستهٔ Keystore نیست. اجرای کد
-پلاگین فقط از دو درِ runtime می‌گذرد (WASM یا فرآیند sidecar) و پلاگین‌های
-مانیفست‌محورِ `agent` و `store-woo` فعلاً بدون کد اجرا می‌شوند.
+وضعیت فعلی (پایان فاز ۱۹): WASM runtime (فاز ۳) با ABI سازگار Extism روی wasmtime،
+مدیریت core/ui/plugin از کاتالوگ v2 با تأیید و rollback، APK فقط پوستهٔ WebView
+(`boot.html` + چهار فایل Kotlin + `libhost_android.so` + `libc++_shared.so`) و
+بدون هیچ plugin/UI/core داخل آن است. `ui.screenshot` همچنان اختیاری/پیاده‌نشده
+است. `sidecar` فقط در CLI دسکتاپ/سرور پشتیبانی می‌شود و در مسیر router/اندروید
+رد می‌شود.
 
 ## ۱۲. نقشهٔ پلاگین‌های آینده
 
@@ -429,23 +446,52 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
 |---|---|---|---|
 | `agent` | حلقهٔ نوبت، registry ابزار، تأیید، نشست | `log`، `kv`، `service:model` (فعلی: `plugins/agent/plugin.toml`) | نه؛ به `storage` و `model` نسخهٔ `^1` نیاز دارد و ابزارها در registry خودش دیده می‌شوند |
 | `model-openai` | کلاینت مدل سازگار با OpenAI | `log`، `http:api.openai.com`، `secrets` | `model = 1.0.0` (در کد تعریف شد؛ ایجنت از این مسیر به مدل می‌رسد) |
-| `tool-fs` | ابزار فایل محدود به workspace | `fs:workspace`، `log` | ابزار در registry ایجنت |
+| `tool-fs` | ابزار فایل محدود به workspace و routeهای `/files/*` | `fs:workspace`، `log` | ابزارهای `fs.list/read/content/stat/write/edit/search/mkdir/move/copy/delete/export/import` + routeها |
 | `tool-shell` | اجرای shell با تأیید | `process`، `log`، `fs` | ابزار در registry ایجنت |
-| `tool-logs` | خواندن لاگ ساختاریافته | `log`، `fs` محدود | ابزار در registry ایجنت |
+| `tool-logs` | خواندن لاگ ساختاریافته | `log`، `fs` محدود | ابزار `logs.read` + route `GET /logs` |
 | `tool-system` | وضعیت سیستم/منابع | `process` یا `fs` (پیشنهادی)، `log` | ابزار در registry ایجنت |
 | `mcp` | کلاینت MCP | `http` به سرورهای MCP، `log` | ابزارهای MCP برای ایجنت |
-| `store-woo` | ووکامرس: REST `wc/v3` | `log`، `kv`، `http:<دامنهٔ فروشگاه>`، `secrets` (فعلی: `plugins/store-woo/plugin.toml` و نقشه راه) | `store = 1.0.0` (مانیفست فعلی)؛ نقشه راه `store-tools` را هم برای ابزارهای ایجنت نام می‌برد |
-| `zenproxy` | اجرای zenproxy روی Node (native، arm64) | `process`، `log` (پیشنهادی) | سرویس proxy (پیشنهادی) |
-| `aether` | باینری arm64 (SOCKS5 محلی) | `process`، `fs` (پیشنهادی) | سرویس proxy (پیشنهادی) |
-| `gateway-telegram` | درگاه پیام‌رسان (نمونه) | `http:api.telegram.org`، `secrets`، `log` (پیشنهادی) | درگاه برای ایجنت (پیشنهادی) |
+| `store-woo` | ووکامرس: REST `wc/v3` | `log`، `kv`، `http:<دامنهٔ فروشگاه>`، `secrets` | `store` و ابزارهای ایجنت؛ نوشتن‌ها با تأیید |
+| `zenproxy` | WASM بازنویسی zenproxy (nodejs-mobile حذف شد) | `http`، `secrets`، `log` | سرویس `model`؛ جایگزین `model-openai` |
+| `aether` | باینری arm64 ثابت در APK (فاز ۲۱؛ SOCKS5 محلی) | supervisor در موتور native | سرویس proxy (فاز ۲۱) |
+| `gateway-telegram` | درگاه پیام‌رسان | `http:api.telegram.org`، `secrets`، `log` | درگاه برای ایجنت (پیشنهادی) |
+| `plugin` (سرویس) | مدیریت پلاگین و عیب‌یابی | `plugin.*` از طریق `call_service` | `plugin.list/install/uninstall/enable/disable/reload/rollback/invoke` |
+| `ui` | ویرایش UI روی دیسک | `ui` | `ui.list/read/write/apply/rollback/status`؛ `apply/rollback` نیازمند تأیید هستند |
 
 همچنین در نقشه راه این پلاگین‌های سیستمی آمده‌اند: `runtime-wasm` (سندباکس
-extism، با هشت host function: `log`، `kv_get`/`kv_set`، `http`، `secret`،
-`spawn`، `require` و `call_service`)، `runtime-native`
-(sidecarهای native)، `config` و `storage-sqlite`. این دو runtime امروز به‌صورت
-ماژول در `crates/host/src/runtime.rs` و `crates/host/src/sidecar.rs` پیاده
-شده‌اند؛ نقشه راه می‌گوید runtime هم می‌تواند به‌صورت پلاگین جایگزین شود؛ نام
-سرویس آن هنوز در کد وجود ندارد.
+wasmtime با ABI سازگار Extism و host functionهای `log`، `kv`، `http`،
+`secrets`، `fs`، `storage`، `ui`، `clock`، `process`، `call_service`)،
+`runtime-native` (sidecarهای native، فقط دسکتاپ/سرور)، `config` و
+`storage-sqlite`. موتور WASM در `crates/wasm-engine` و glue میزبان در
+`crates/host/src/runtime.rs` است؛ `sidecar.rs` فقط در CLI دسکتاپ/سرور
+استفاده می‌شود و در مسیر router/اندروید پلاگین‌های `[sidecar]` رد می‌شوند.
+`plugin.invoke` فقط خواندنی است (ابزار/route غیرنوشتنی) و routeهای مدیریتی یا
+نوشتنی را رد می‌کند؛ نوشتن‌ها و اعمال UI فقط از HTTP با توکن تأیید می‌شوند.
+
+### workspace و مدیریت فایل (فاز ۲۰)
+
+- `crates/host/src/workspace.rs` تنها جای دسترسی فایل پلاگین `tool-fs` است. هر
+  مسیر نسبی به ریشهٔ workspace حل می‌شود و `..`، مسیر مطلق، بک‌اسلش، NUL و
+  symlinkهایی که به بیرون اشاره کنند رد می‌شوند؛ نوشتن با فایل موقت + rename
+  اتمیک است و اندازهٔ فایل/فهرست/جست‌وجو سقف دارد.
+- خواندن در workspace آزاد است؛ `write/edit/mkdir/move/copy/delete/import/export`
+  به grant `fs:workspace` نیاز دارند. `write_tools` مانیفست `tool-fs` همین
+  تغییردهنده‌ها را در گیت تأیید دومرحله‌ای `/call` و routeهای `/files/*` قرار
+  می‌دهد و پل سرویس (`call_service`) آن‌ها را fail-closed رد می‌کند. نتیجهٔ هر
+  تغییر در `host.log.jsonl` ثبت می‌شود.
+- `fs.export` از طریق trait `ExportSink` به `AndroidExportSink` می‌رسد:
+  `AndroidBridge.exportToDownloads(name, mime, bytes)` در API 29+ با
+  `MediaStore.Downloads` و `RELATIVE_PATH=Download/rustaishop/` (بدون مجوز
+  حافظه) و در API ≤28 با `WRITE_EXTERNAL_STORAGE` (فقط `maxSdkVersion=28`) و
+  `Environment.DIRECTORY_DOWNLOADS` می‌نویسد. `MANAGE_EXTERNAL_STORAGE` وجود
+  ندارد؛ نام فایل sanitize می‌شود. دسکتاپ/سرور بدون sink خطای روشن می‌دهند.
+- `fs.import` فقط HTTPS و میزبان‌های allowlist (پیش‌فرض: `github.com` و
+  میزبان‌های raw/release آن؛ قابل افزودن با `AISHOP_FS_IMPORT_HOSTS`) را
+  می‌پذیرد. workspace اندروید `filesDir/workspace` و workspace دسکتاپ کنار
+  دایرکتوری داده است.
+- صفحهٔ «فایل‌ها» در `ui/app.js` فقط از `/files/*` استفاده می‌کند. تست‌های
+  واحد workspace و runtime نوشته شده‌اند، اما تست Cargo/CI/دستگاه Android
+  اجرا نشده است و SAF برای انتخاب پوشهٔ بیرونی پیاده نشده است (اختیاری).
 
 ## ۱۳. وضعیت فازها
 
@@ -458,8 +504,9 @@ extism، با هشت host function: `log`، `kv_get`/`kv_set`، `http`، `secret
 با کنترل sha256، `history`/`rollback`، امضای مانیفست (`verify`) و `doctor` هم
 آماده‌اند.
 
-فاز ۳: `WasmRuntime` در `crates/host/src/runtime.rs` پیاده شده است — هر ۸ host
-function، نگاشت fuel/timeout/allowed_hosts و پلاگین نمونهٔ `hello-tool` که در CI
+فاز ۳: `WasmRuntime` در `crates/host/src/runtime.rs` پیاده شده است — اکنون در
+`crates/wasm-engine` با wasmtime و ABI سازگار Extism، پانزده host function،
+نگاشت fuel/timeout/allowed_hosts و پلاگین نمونهٔ `hello-tool` که در CI
 end-to-end اجرا و تست می‌شود.
 
 فاز ۴: `SidecarRuntime` در `crates/host/src/sidecar.rs` پیاده شده است — پروتکل
@@ -468,13 +515,13 @@ JSON line، جدول `[sidecar]` در مانیفست (بخشی از بایت‌�
 
 فاز ۵: `config` (کریت مستقل `crates/config` با `load`/`load_or_default` و فلگ
 `--config` در CLI)، trait `Secrets` در `plugin-sdk` (با `Env`/`Memory`/`Unavailable`)
-و `plugins/storage-sqlite` (sidecar با ابزارهای `kv.set`/`kv.get`/`kv.del`). انتخاب
-backend ذخیره‌سازی از `config.toml` می‌آید: `jsonl` (پیش‌فرض) فروشگاه داخلی را
-ثبت می‌کند و پلاگینِ هم‌نامِ سرویسِ `storage` را skip می‌کند؛ `sqlite` فروشگاه
-داخلی را حذف کرده و پلاگین `[sidecar]` دارِ ارائه‌دهندهٔ `storage` را هنگام
-`status`/`events` spawn می‌کند (پروکسی `SidecarStorage` در registry) و `kv` هم
-از همان مسیر می‌گذرد. شکست هر مرحله پلاگین را Failed می‌کند تا وابستگان دلیل
-واضح ببینند.
+و `plugins/storage-sqlite`. از فاز ۱۸ انتخاب backend فقط برای سازگاری config
+مانده است (`sqlite` پیش‌فرض، `jsonl` نام قدیمی): هر دو مقدار به فروشگاه native
+`<data_dir>/shop.db` می‌رسند، `shop.db` یک‌بار داده‌های قدیمی را import می‌کند و
+پلاگین کشف‌شده‌ای که هنوز `storage` را ارائه می‌دهد skip می‌شود. ابزارهای میزبان
+`storage.get|list|put|delete` از طریق هسته برای نوشتن/حذف تأیید می‌گیرند و
+سرویس native در `host_storage` با capability `storage`/`kv` در دسترس
+پلاگین‌های WASM است.
 
 فاز ۶ (بخش نرم‌افزاری): `model-openai` (کلاینت WASM که `model.chat` را از طریق
 `host_secret` و `host_http` اجرا می‌کند و سرویس `model = 1.0.0` را ارائه
@@ -487,6 +534,21 @@ backend ذخیره‌سازی از `config.toml` می‌آید: `jsonl` (پیش�
 هر خطا در slot خطا با پیام داخلی‌اش می‌نشیند تا پیشوند «host function» در
 لایه‌ها انباشته نشود.
 
-مرزهای بعدی (از نقشه راه): اتصال Secrets به Keystore با `host-android` (JNI)،
-بقیهٔ ابزارها، MCP، ووکامرس واقعی، sidecarهای واقعی zenproxy و
-aether، تلگرام و سرور VPS.
+فازهای ۱۴ تا ۱۹ (دورهٔ فعلی): core از فاز ۱۶ به‌صورت WASM قابل‌به‌روزرسانی با
+A/B و boot probe (`/live`) پیاده شده و host فقط wasmtime + host functionها +
+JNI را نگه می‌دارد. کاتالوگ v2 با کانال‌های stable/dev، مدیر بسته
+(`GET /packages`، `POST /packages/{id}/install|rollback|channel`) و نصب
+core/ui/plugin از کاتالوگ پیاده شده‌اند. UI روی دیسک با `ui.apply/rollback` و
+`uiReady` watchdog، پلاگین `ui` و UI قابل‌ویرایش پیاده شده‌اند. در فاز ۱۹
+ماتریس تأیید از طریق `service_tool_requires_approval` و fail-closed شدن پل
+سرویس اعمال شد، `plugin.rollback`/`plugin.invoke` اضافه شدند، `logs.read` و
+`GET /logs` فعال شدند، `plugin.invoke` فقط‌خواندنی شد، rollback خودکار core/UI
+آزمایش شد و APK به پوستهٔ WebView بدون plugin/ui/core کاهش یافت. در فاز ۲۰
+پلاگین `tool-fs` به ابزارهای کامل فایل روی workspace محدود گسترش یافت، صفحهٔ
+«فایل‌ها» اضافه شد و export اندروید از طریق JNI/MediaStore پیاده شد. تست‌های
+end-to-end (UI edit/apply/rollback، core خراب + برگشت، پلاگین خراب + failed +
+حذف/rollback) در `crates/host/src/serve.rs` هستند. `ui.screenshot` پیاده نشده و
+اختیاری باقی مانده است.
+
+مرزهای باقی‌مانده (از نقشه راه): فاز ۱۲ `gateway-telegram`، فاز ۱۳ `apps/server`
+و فاز ۲۱ Aether (باینری ثابت arm64).

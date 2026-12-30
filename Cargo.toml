@@ -2,6 +2,8 @@
 resolver = "3"
 members = [
     "crates/kernel",
+    "crates/core",
+    "crates/wasm-engine",
     "crates/host",
     "crates/plugin-sdk",
     "crates/host-android",

@@ -302,39 +302,20 @@ fn missing_default_config_uses_defaults() {
     );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("config: storage=jsonl secrets=unavailable"),
+        stderr.contains("config: storage=sqlite secrets=unavailable"),
         "stderr: {stderr}"
     );
 }
 
-// 10. sqlite backend: the discovered storage sidecar is spawned at boot,
-//     publishes `storage`, and `kv set` round-trips through the process.
+// 10. sqlite backend: storage is the host's native SQLite database at
+//     `<data>/shop.db`; no provider plugin is needed and `kv` round-trips
+//     through it across separate processes.
 #[test]
-fn sqlite_backend_spawns_the_storage_sidecar() {
+fn sqlite_backend_uses_the_native_store() {
     let plugins = tempdir().unwrap();
     let data = tempdir().unwrap();
     let config = tempdir().unwrap();
-    // The provider speaks the sidecar protocol through the echo fixture;
-    // its kv lives in memory, which is enough to prove the whole chain:
-    // spawn → grant → load/start/ping → provide → registry start → call.
-    write_plugin(
-        plugins.path(),
-        "storage-test",
-        &format!(
-            "id = \"storage-test\"\n\
-             name = \"Test storage\"\n\
-             version = \"0.1.0\"\n\
-             capabilities = [\"kv\", \"log\"]\n\
-             \n\
-             [provides]\n\
-             storage = \"1.0.0\"\n\
-             \n\
-             [sidecar]\n\
-             command = \"{}\"\n\
-             args = []\n",
-            env!("CARGO_BIN_EXE_sidecar-echo")
-        ),
-    );
+    write_plugin(plugins.path(), "agent", VALID);
     fs::write(
         config.path().join("config.toml"),
         "[storage]\nbackend = \"sqlite\"\n",
@@ -361,19 +342,15 @@ fn sqlite_backend_spawns_the_storage_sidecar() {
     let stdout = String::from_utf8_lossy(&status.stdout);
     let stderr = String::from_utf8_lossy(&status.stderr);
     assert!(
-        stdout.contains("storage-test") && stdout.contains("started"),
-        "stdout: {stdout}"
-    );
-    assert!(
-        stdout.contains("service storage") && stdout.contains("<- storage-test"),
+        stdout.contains("service storage") && stdout.contains("<- storage-sqlite"),
         "stdout: {stdout}"
     );
     assert!(
         stderr.contains("config: storage=sqlite secrets=unavailable"),
         "stderr: {stderr}"
     );
+    assert!(data.path().join("shop.db").is_file());
 
-    // `kv set` goes through the spawned sidecar (in-memory echo kv).
     let set = binary()
         .args([
             "--plugins",
@@ -396,23 +373,8 @@ fn sqlite_backend_spawns_the_storage_sidecar() {
     );
     let stdout = String::from_utf8_lossy(&set.stdout);
     assert!(stdout.contains("answer = 42"), "stdout: {stdout}");
-}
 
-// 11. sqlite backend without a provider fails closed: the configuration
-//     cannot be honoured, so status exits non-zero with a clear reason.
-#[test]
-fn sqlite_backend_without_a_provider_fails() {
-    let plugins = tempdir().unwrap();
-    let data = tempdir().unwrap();
-    let config = tempdir().unwrap();
-    write_plugin(plugins.path(), "agent", VALID);
-    fs::write(
-        config.path().join("config.toml"),
-        "[storage]\nbackend = \"sqlite\"\n",
-    )
-    .unwrap();
-
-    let output = binary()
+    let get = binary()
         .args([
             "--plugins",
             plugins.path().to_str().unwrap(),
@@ -420,71 +382,82 @@ fn sqlite_backend_without_a_provider_fails() {
             data.path().to_str().unwrap(),
             "--config",
             config.path().join("config.toml").to_str().unwrap(),
-            "status",
+            "kv",
+            "get",
+            "answer",
         ])
         .output()
         .unwrap();
-
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("no plugin") && stderr.contains("provides `storage`"),
-        "stderr: {stderr}"
+        get.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&get.stderr)
     );
+    assert_eq!(String::from_utf8_lossy(&get.stdout).trim(), "42");
 }
 
-// 12. jsonl backend (the default): a discovered plugin that promises
-//     `storage` is skipped with a note — the bootstrap owns the service —
-//     and status still succeeds with the built-in provider.
+// 11. A discovered plugin that promises `storage` is skipped with a note:
+//     the host's native store owns the service whether config says sqlite or
+//     the legacy jsonl alias.
 #[test]
-fn jsonl_backend_skips_a_conflicting_storage_provider() {
-    let plugins = tempdir().unwrap();
-    let data = tempdir().unwrap();
-    write_plugin(
-        plugins.path(),
-        "storage-test",
-        "id = \"storage-test\"\n\
-         name = \"Test storage\"\n\
-         version = \"0.1.0\"\n\
-         capabilities = [\"kv\"]\n\
-         \n\
-         [provides]\n\
-         storage = \"1.0.0\"\n\
-         \n\
-         [sidecar]\n\
-         command = \"storage-test\"\n\
-         args = []\n",
-    );
-    write_plugin(plugins.path(), "agent", VALID);
-
-    let output = binary()
-        .args([
-            "--plugins",
-            plugins.path().to_str().unwrap(),
-            "--data",
-            data.path().to_str().unwrap(),
-            "status",
-        ])
-        .output()
+fn native_store_skips_a_conflicting_storage_provider() {
+    for backend in ["sqlite", "jsonl"] {
+        let plugins = tempdir().unwrap();
+        let data = tempdir().unwrap();
+        let config = tempdir().unwrap();
+        write_plugin(
+            plugins.path(),
+            "storage-test",
+            "id = \"storage-test\"\n\
+             name = \"Test storage\"\n\
+             version = \"0.1.0\"\n\
+             capabilities = [\"kv\"]\n\
+             \n\
+             [provides]\n\
+             storage = \"1.0.0\"\n",
+        );
+        write_plugin(plugins.path(), "agent", VALID);
+        fs::write(
+            config.path().join("config.toml"),
+            format!("[storage]\nbackend = \"{backend}\"\n"),
+        )
         .unwrap();
 
-    assert!(
-        output.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    // The built-in provider serves storage; the sidecar one is gone.
-    assert!(
-        stdout.contains("service storage") && stdout.contains("<- storage-jsonl"),
-        "stdout: {stdout}"
-    );
-    assert!(!stdout.contains("storage-test"), "stdout: {stdout}");
-    assert!(
-        stderr.contains("note: `storage-test` provides `storage`"),
-        "stderr: {stderr}"
-    );
+        let output = binary()
+            .args([
+                "--plugins",
+                plugins.path().to_str().unwrap(),
+                "--data",
+                data.path().to_str().unwrap(),
+                "--config",
+                config.path().join("config.toml").to_str().unwrap(),
+                "status",
+            ])
+            .output()
+            .unwrap();
+
+        assert!(
+            output.status.success(),
+            "backend {backend}; stderr: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // The host's native provider serves storage; the plugin is gone.
+        assert!(
+            stdout.contains("service storage") && stdout.contains("<- storage-sqlite"),
+            "backend {backend}; stdout: {stdout}"
+        );
+        assert!(
+            !stdout.contains("storage-test"),
+            "backend {backend}; stdout: {stdout}"
+        );
+        assert!(
+            stderr.contains("note: `storage-test` provides `storage`")
+                && stderr.contains("native SQLite store owns it"),
+            "backend {backend}; stderr: {stderr}"
+        );
+    }
 }
 
 // N. call runs a WASM plugin's tool and prints its output.

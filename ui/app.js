@@ -254,6 +254,53 @@ function ApprovalModal({ pending, onDecide }) {
   `;
 }
 
+function ConfirmDialog({ message, onDecide }) {
+  return html`
+    <div class="modal-backdrop" role="dialog" aria-modal="true">
+      <div class="modal">
+        <h2 class="modal-title">تأیید عملیات</h2>
+        <p class="muted">${message}</p>
+        <div class="row top-gap">
+          <button
+            type="button"
+            class="btn btn-primary grow"
+            onClick=${() => onDecide(true)}
+          >
+            تأیید
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost grow"
+            onClick=${() => onDecide(false)}
+          >
+            لغو
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function useConfirm() {
+  const [pending, setPending] = useState(null);
+  const resolverRef = useRef(null);
+  const confirm = useCallback(
+    (message) =>
+      new Promise((resolve) => {
+        resolverRef.current = resolve;
+        setPending(message);
+      }),
+    [],
+  );
+  const decide = useCallback((approved) => {
+    const resolve = resolverRef.current;
+    resolverRef.current = null;
+    setPending(null);
+    if (resolve) resolve(approved);
+  }, []);
+  return { pending, confirm, decide };
+}
+
 /* ------------------------------------------------------------------ */
 /* Chat                                                                */
 /* ------------------------------------------------------------------ */
@@ -860,6 +907,28 @@ function PluginsPage() {
   const [catalog, setCatalog] = useState(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState("");
+  const confirmDialog = useConfirm();
+
+  const withApproval = useCallback(
+    async (path, method, body) => {
+      let result = await api(path, { method, body: body || {} });
+      if (result && result.requires_approval) {
+        if (
+          !(await confirmDialog.confirm(
+            "این عملیات نیاز به تأیید دارد. تأیید می‌کنید؟",
+          ))
+        ) {
+          throw new Error("عملیات تأیید نشد.");
+        }
+        result = await api(path, {
+          method,
+          body: { ...(body || {}), approval: result.approval },
+        });
+      }
+      return result;
+    },
+    [confirmDialog],
+  );
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -884,10 +953,11 @@ function PluginsPage() {
     setNotice("");
     try {
       const action = plugin.enabled ? "disable" : "enable";
-      await api("/plugins/" + encodeURIComponent(plugin.id) + "/" + action, {
-        method: "POST",
-        body: {},
-      });
+      await withApproval(
+        "/plugins/" + encodeURIComponent(plugin.id) + "/" + action,
+        "POST",
+        {},
+      );
       setNotice(
         (plugin.enabled ? "غیرفعال شد: " : "فعال شد: ") + plugin.id,
       );
@@ -901,17 +971,15 @@ function PluginsPage() {
 
   const remove = async (plugin) => {
     if (
-      typeof window.confirm === "function" &&
-      !window.confirm("پلاگین " + plugin.id + " حذف شود؟")
+      !(await confirmDialog.confirm("پلاگین " + plugin.id + " حذف شود؟"))
     ) {
       return;
     }
     setBusy(plugin.id);
     setNotice("");
     try {
-      await api("/plugins/" + encodeURIComponent(plugin.id), {
-        method: "DELETE",
-      });
+      const path = "/plugins/" + encodeURIComponent(plugin.id);
+      await withApproval(path, "DELETE", {});
       setNotice("حذف شد: " + plugin.id);
       await load();
     } catch (caught) {
@@ -925,7 +993,7 @@ function PluginsPage() {
     setBusy("__reload__");
     setNotice("");
     try {
-      await api("/plugins/reload", { method: "POST", body: {} });
+      await withApproval("/plugins/reload", "POST", {});
       setNotice("پلاگین‌ها بازخوانی شدند.");
       await load();
     } catch (caught) {
@@ -957,9 +1025,10 @@ function PluginsPage() {
     setBusy("install:" + pkg.id);
     setNotice("");
     try {
-      await api("/plugins/install", {
-        method: "POST",
-        body: { url: pkg.url, sha256: pkg.sha256, overwrite: true },
+      await withApproval("/plugins/install", "POST", {
+        url: pkg.url,
+        sha256: pkg.sha256,
+        overwrite: true,
       });
       setNotice("نصب شد: " + pkg.id + " " + (pkg.version || ""));
       await load();
@@ -1117,6 +1186,429 @@ function PluginsPage() {
           `,
         )}
       </section>
+      ${confirmDialog.pending
+        ? html`<${ConfirmDialog}
+            message=${confirmDialog.pending}
+            onDecide=${confirmDialog.decide}
+          />`
+        : null}
+    </div>
+  `;
+}
+
+/* ------------------------------------------------------------------ */
+/* Packages                                                            */
+/* ------------------------------------------------------------------ */
+
+function PackagesPage() {
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [catalogUrl, setCatalogUrl] = useState("");
+  const [catalogPlugins, setCatalogPlugins] = useState([]);
+  const confirmDialog = useConfirm();
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const [packagesResult, catalogResult] = await Promise.allSettled([
+        api("/packages"),
+        api("/catalog"),
+      ]);
+      if (packagesResult.status === "rejected") {
+        throw packagesResult.reason;
+      }
+      const response = packagesResult.value;
+      const result = (response && response.result) || null;
+      setData(result);
+      setCatalogUrl((result && result.catalog_url) || "");
+      const catalog =
+        catalogResult.status === "fulfilled"
+          ? (catalogResult.value && catalogResult.value.result) || null
+          : null;
+      setCatalogPlugins(
+        catalog && Array.isArray(catalog.packages)
+          ? catalog.packages.filter((pkg) => pkg && pkg.kind === "plugin")
+          : [],
+      );
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const withApproval = useCallback(async (path, body) => {
+    const first = await api(path, { method: "POST", body });
+    if (first && first.requires_approval) {
+      if (
+        !(await confirmDialog.confirm(
+          "این عملیات نیاز به تأیید دارد. تأیید می‌کنید؟",
+        ))
+      ) {
+        throw new Error("عملیات تأیید نشد.");
+      }
+      return await api(path, {
+        method: "POST",
+        body: { ...body, approval: first.approval },
+      });
+    }
+    return first;
+  }, [confirmDialog]);
+
+  const installCore = async () => {
+    setBusy("install-core");
+    setNotice("");
+    try {
+      await withApproval("/packages/core/install", {
+        channel: (data && data.channel) || "stable",
+      });
+      setNotice("بستهٔ core نصب/به‌روزرسانی شد.");
+      await load();
+    } catch (caught) {
+      setNotice("نصب ناموفق: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const rollbackCore = async () => {
+    setBusy("rollback-core");
+    setNotice("");
+    try {
+      await withApproval("/packages/core/rollback", {});
+      setNotice("بستهٔ core به نسخهٔ قبلی برگشت.");
+      await load();
+    } catch (caught) {
+      setNotice("برگشت ناموفق: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const installUi = async () => {
+    setBusy("install-ui");
+    setNotice("");
+    try {
+      await withApproval("/packages/ui/install", {
+        channel: (data && data.channel) || "stable",
+      });
+      setNotice("بستهٔ UI نصب/به‌روزرسانی شد.");
+      await load();
+    } catch (caught) {
+      setNotice("نصب UI ناموفق: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const rollbackUi = async () => {
+    setBusy("rollback-ui");
+    setNotice("");
+    try {
+      await withApproval("/packages/ui/rollback", {});
+      setNotice("بستهٔ UI به نسخهٔ قبلی برگشت.");
+      await load();
+    } catch (caught) {
+      setNotice("برگشت UI ناموفق: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const saveCatalog = async () => {
+    setBusy("catalog");
+    setNotice("");
+    try {
+      await withApproval("/packages/catalog", { url: catalogUrl.trim() });
+      setNotice("آدرس کاتالوگ ذخیره شد.");
+      await load();
+    } catch (caught) {
+      setNotice("ذخیرهٔ آدرس کاتالوگ ناموفق: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const installPlugin = async (id) => {
+    setBusy("install-" + id);
+    setNotice("");
+    try {
+      await withApproval("/packages/" + encodeURIComponent(id) + "/install", {
+        channel: (data && data.channel) || "stable",
+      });
+      setNotice("پلاگین نصب/به‌روزرسانی شد: " + id);
+      await load();
+    } catch (caught) {
+      setNotice("نصب پلاگین ناموفق: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const rollbackPlugin = async (id) => {
+    setBusy("rollback-" + id);
+    setNotice("");
+    try {
+      await withApproval("/packages/" + encodeURIComponent(id) + "/rollback", {});
+      setNotice("پلاگین به نسخهٔ قبلی برگشت: " + id);
+      await load();
+    } catch (caught) {
+      setNotice("برگشت پلاگین ناموفق: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const setChannel = async (channel) => {
+    setBusy("channel-" + channel);
+    setNotice("");
+    try {
+      await withApproval("/packages/core/channel", { channel });
+      setNotice("کانال به " + channel + " تغییر کرد.");
+      await load();
+    } catch (caught) {
+      setNotice("تغییر کانال ناموفق: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const core = data && Array.isArray(data.core) ? data.core : [];
+  const ui = data && Array.isArray(data.ui) ? data.ui : [];
+  const plugins = data && Array.isArray(data.plugins) ? data.plugins : [];
+  const channel = (data && data.channel) || "stable";
+  const installedIds = new Set(plugins.map((pkg) => pkg.id));
+  const availablePlugins = catalogPlugins.filter(
+    (pkg) => !installedIds.has(pkg.id),
+  );
+
+  return html`
+    <div class="stack">
+      ${notice ? html`<div class="notice">${notice}</div>` : null}
+      ${error ? html`<div class="error-box">${error}</div>` : null}
+
+      <section class="card stack">
+        <div class="row-between">
+          <h2>بسته‌ها</h2>
+          <button
+            type="button"
+            class="btn btn-ghost btn-small"
+            disabled=${loading}
+            onClick=${load}
+          >
+            به‌روزرسانی
+          </button>
+        </div>
+        <div class="row">
+          <span>کانال:</span>
+          <button
+            type="button"
+            class=${"btn btn-small" + (channel === "stable" ? " btn-primary" : "")}
+            disabled=${!!busy}
+            onClick=${() => setChannel("stable")}
+          >
+            stable
+          </button>
+          <button
+            type="button"
+            class=${"btn btn-small" + (channel === "dev" ? " btn-primary" : "")}
+            disabled=${!!busy}
+            onClick=${() => setChannel("dev")}
+          >
+            dev
+          </button>
+        </div>
+        <p class="muted">
+          کانال فعلی: <strong>${channel}</strong>
+        </p>
+        <div class="row">
+          <input
+            class="input grow"
+            dir="ltr"
+            type="url"
+            aria-label="آدرس کاتالوگ"
+            placeholder="https://.../catalog-v2.json"
+            value=${catalogUrl}
+            onInput=${(event) => setCatalogUrl(event.currentTarget.value)}
+          />
+          <button
+            type="button"
+            class="btn btn-ghost btn-small"
+            disabled=${!!busy || !catalogUrl.trim()}
+            onClick=${saveCatalog}
+          >
+            ${busy === "catalog" ? "در حال ذخیره…" : "ذخیرهٔ کاتالوگ"}
+          </button>
+        </div>
+      </section>
+
+      <section class="card stack">
+        <div class="row-between">
+          <h2>هسته (core)</h2>
+          <div class="row">
+            <button
+              type="button"
+              class="btn btn-primary btn-small"
+              disabled=${!!busy}
+              onClick=${installCore}
+            >
+              ${busy === "install-core" ? "در حال نصب…" : "نصب / به‌روزرسانی"}
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-small"
+              disabled=${!!busy}
+              onClick=${rollbackCore}
+            >
+              ${busy === "rollback-core" ? "در حال برگشت…" : "برگشت"}
+            </button>
+          </div>
+        </div>
+        ${loading && core.length === 0
+          ? html`<p class="muted">در حال بارگذاری…</p>`
+          : core.length === 0
+            ? html`<div class="empty">هسته‌ای نصب نیست.</div>`
+            : core.map(
+                (pkg) => html`
+                  <div class="list-item" key=${"core-" + (pkg.slot || pkg.version)}>
+                    <div class="grow">
+                      <div class="item-title">
+                        ${pkg.name || pkg.id}
+                        <span class="badge">${pkg.version || "—"}</span>
+                        <span class="badge">${pkg.state || pkg.slot || ""}</span>
+                      </div>
+                      <div class="item-sub">
+                        ${pkg.id} • ABI ${pkg.abi || "—"} • کانال ${pkg.channel || channel}
+                      </div>
+                    </div>
+                  </div>
+                `,
+              )}
+      </section>
+
+      <section class="card stack">
+        <div class="row-between">
+          <h2>رابط کاربری (ui)</h2>
+          <div class="row">
+            <button
+              type="button"
+              class="btn btn-primary btn-small"
+              disabled=${!!busy}
+              onClick=${installUi}
+            >
+              ${busy === "install-ui" ? "در حال نصب…" : "نصب / به‌روزرسانی"}
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-small"
+              disabled=${!!busy}
+              onClick=${rollbackUi}
+            >
+              ${busy === "rollback-ui" ? "در حال برگشت…" : "برگشت"}
+            </button>
+          </div>
+        </div>
+        ${ui.length === 0
+          ? html`<div class="empty">UI نصب نیست.</div>`
+          : ui.map(
+              (pkg) => html`
+                <div class="list-item" key="ui">
+                  <div class="grow">
+                    <div class="item-title">
+                      ${pkg.name || "Default UI"}
+                      <span class="badge">${pkg.version || "—"}</span>
+                    </div>
+                    <div class="item-sub">${pkg.state || "installed"} • کانال ${pkg.channel || channel}</div>
+                  </div>
+                </div>
+              `,
+            )}
+      </section>
+
+      <section class="card stack">
+        <h2>پلاگین‌ها (${faNumber(plugins.length)})</h2>
+        ${plugins.length === 0
+          ? html`<div class="empty">پلاگینی نصب نیست.</div>`
+          : plugins.map(
+              (pkg) => html`
+                <div class="list-item row-between" key=${"pkg-" + pkg.id}>
+                  <div class="grow">
+                    <div class="item-title">
+                      ${pkg.name || pkg.id}
+                      <span class="badge">${pkg.version || "—"}</span>
+                    </div>
+                    <div class="item-sub">${pkg.state || ""} • کانال ${pkg.channel || channel}</div>
+                  </div>
+                  <div class="row">
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-small"
+                      disabled=${!!busy}
+                      onClick=${() => installPlugin(pkg.id)}
+                    >
+                      ${busy === "install-" + pkg.id ? "در حال نصب…" : "نصب / به‌روزرسانی"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-small"
+                      disabled=${!!busy}
+                      onClick=${() => rollbackPlugin(pkg.id)}
+                    >
+                      ${busy === "rollback-" + pkg.id ? "در حال برگشت…" : "برگشت"}
+                    </button>
+                  </div>
+                </div>
+              `,
+            )}
+      </section>
+
+      ${availablePlugins.length > 0
+        ? html`
+            <section class="card stack">
+              <h2>پلاگین‌های کاتالوگ (${faNumber(availablePlugins.length)})</h2>
+              ${availablePlugins.map(
+                (pkg) => html`
+                  <div class="list-item row-between" key=${"catalog-" + pkg.id}>
+                    <div class="grow">
+                      <div class="item-title">
+                        ${pkg.name || pkg.id}
+                        <span class="badge">${pkg.version || "—"}</span>
+                      </div>
+                      <div class="item-sub">
+                        ${pkg.id}
+                        ${pkg.roles && pkg.roles.length > 0
+                          ? " • نقش‌ها: " + pkg.roles.join("، ")
+                          : ""}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-small"
+                      disabled=${!!busy}
+                      onClick=${() => installPlugin(pkg.id)}
+                    >
+                      ${busy === "install-" + pkg.id ? "در حال نصب…" : "نصب"}
+                    </button>
+                  </div>
+                `,
+              )}
+            </section>
+          `
+        : null}
+      ${confirmDialog.pending
+        ? html`<${ConfirmDialog}
+            message=${confirmDialog.pending}
+            onDecide=${confirmDialog.decide}
+          />`
+        : null}
     </div>
   `;
 }
@@ -1366,13 +1858,983 @@ function SettingsPage({ model, models, onModel }) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Files                                                               */
+/* ------------------------------------------------------------------ */
+
+function filesNormalizePath(input) {
+  const raw = String(input == null ? "" : input).replace(/\\/g, "/");
+  const parts = [];
+  for (const segment of raw.split("/")) {
+    if (!segment || segment === ".") continue;
+    if (segment === "..") {
+      throw new Error("مسیر نامعتبر است: استفاده از «..» مجاز نیست.");
+    }
+    parts.push(segment);
+  }
+  return parts.join("/");
+}
+
+function filesJoinPath(dir, name) {
+  const rawName = String(name == null ? "" : name).trim().replace(/\\/g, "/");
+  if (!rawName) throw new Error("نام خالی است.");
+  if (rawName.startsWith("/")) throw new Error("نام نباید با / شروع شود.");
+  const part = filesNormalizePath(rawName);
+  if (!part) throw new Error("نام نامعتبر است.");
+  const base = filesNormalizePath(dir);
+  return base ? base + "/" + part : part;
+}
+
+function filesResolveInDir(dir, raw) {
+  const value = String(raw == null ? "" : raw).trim().replace(/\\/g, "/");
+  if (!value) throw new Error("مسیر خالی است.");
+  if (value.startsWith("/")) {
+    const rooted = filesNormalizePath(value.slice(1));
+    if (!rooted) throw new Error("مسیر نامعتبر است.");
+    return rooted;
+  }
+  return filesJoinPath(dir, value);
+}
+
+function filesParentPath(path) {
+  const normalized = filesNormalizePath(path);
+  if (!normalized) return "";
+  const parts = normalized.split("/");
+  parts.pop();
+  return parts.join("/");
+}
+
+function filesBaseName(path) {
+  const normalized = filesNormalizePath(path);
+  if (!normalized) return "";
+  return normalized.split("/").pop();
+}
+
+function filesFormatSize(size) {
+  const value = Number(size);
+  if (!Number.isFinite(value) || value < 0) return "—";
+  if (value < 1024) return faNumber(Math.round(value)) + " بایت";
+  if (value < 1024 * 1024) {
+    return faNumber(Math.round((value / 1024) * 10) / 10) + " کیلوبایت";
+  }
+  return (
+    faNumber(Math.round((value / (1024 * 1024)) * 10) / 10) + " مگابایت"
+  );
+}
+
+function filesBytesToBase64(bytes) {
+  let binary = "";
+  const chunk = 0x8000;
+  for (let offset = 0; offset < bytes.length; offset += chunk) {
+    const slice = bytes.subarray(offset, offset + chunk);
+    binary += String.fromCharCode.apply(null, slice);
+  }
+  return btoa(binary);
+}
+
+function filesBase64ToBytes(value) {
+  const binary = atob(String(value || ""));
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+function filesTextToBase64(text) {
+  return filesBytesToBase64(new TextEncoder().encode(String(text)));
+}
+
+function filesBase64ToText(value) {
+  return new TextDecoder().decode(filesBase64ToBytes(value));
+}
+
+function FilesPage() {
+  const [currentDir, setCurrentDir] = useState("");
+  const [entries, setEntries] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [selected, setSelected] = useState(null);
+  const [editorText, setEditorText] = useState("");
+  const [dirty, setDirty] = useState(false);
+  const [newFolder, setNewFolder] = useState("");
+  const [newFileName, setNewFileName] = useState("");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searching, setSearching] = useState(false);
+  const [searchResults, setSearchResults] = useState(null);
+  const [moveTo, setMoveTo] = useState("");
+  const [importUrl, setImportUrl] = useState("");
+  const [importPath, setImportPath] = useState("");
+  const confirmDialog = useConfirm();
+  const confirm = confirmDialog.confirm;
+
+  const loadDir = useCallback(async (dir) => {
+    setLoading(true);
+    setError("");
+    try {
+      const target = filesNormalizePath(dir);
+      const response = await api("/files?path=" + encodeURIComponent(target));
+      const result = (response && response.result) || {};
+      const list = Array.isArray(result.entries) ? [...result.entries] : [];
+      list.sort((left, right) => {
+        const leftDir = left && left.kind === "dir" ? 0 : 1;
+        const rightDir = right && right.kind === "dir" ? 0 : 1;
+        if (leftDir !== rightDir) return leftDir - rightDir;
+        return String((left && left.name) || "").localeCompare(
+          String((right && right.name) || ""),
+          "fa",
+        );
+      });
+      setEntries(list);
+      setCurrentDir(
+        result.path !== undefined && result.path !== null
+          ? String(result.path)
+          : target,
+      );
+    } catch (caught) {
+      setError(errorMessage(caught));
+      setEntries([]);
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadDir("");
+  }, [loadDir]);
+
+  const withApproval = useCallback(
+    async (path, method, body, message) => {
+      let response = await api(path, { method, body });
+      if (response && response.requires_approval) {
+        const approved = await confirm(
+          message || "این عملیات نیاز به تأیید دارد. تأیید می‌کنید؟",
+        );
+        if (!approved) throw new Error("عملیات تأیید نشد.");
+        response = await api(path, {
+          method,
+          body: { ...body, approval: response.approval },
+        });
+      }
+      if (response && Object.prototype.hasOwnProperty.call(response, "result")) {
+        return response.result;
+      }
+      return response;
+    },
+    [confirm],
+  );
+
+  const enterDir = async (dir) => {
+    let target;
+    try {
+      target = filesNormalizePath(dir);
+    } catch (caught) {
+      setError(errorMessage(caught));
+      return;
+    }
+    setSelected(null);
+    setEditorText("");
+    setDirty(false);
+    setMoveTo("");
+    setNewFolder("");
+    setNewFileName("");
+    setImportPath("");
+    setSearchQuery("");
+    setSearchResults(null);
+    setNotice("");
+    await loadDir(target);
+  };
+
+  const runSearch = async (event) => {
+    if (event && event.preventDefault) event.preventDefault();
+    const query = searchQuery.trim();
+    if (!query) {
+      setError("عبارت جستجو را وارد کنید.");
+      return;
+    }
+    setSearching(true);
+    setError("");
+    setNotice("");
+    try {
+      const response = await api(
+        "/files/search?path=" +
+          encodeURIComponent(currentDir) +
+          "&q=" +
+          encodeURIComponent(query),
+      );
+      const result = (response && response.result) || {};
+      setSearchResults(Array.isArray(result.matches) ? result.matches : []);
+    } catch (caught) {
+      setSearchResults(null);
+      setError(errorMessage(caught));
+    } finally {
+      setSearching(false);
+    }
+  };
+
+  const openFile = async (entry) => {
+    if (!entry || !entry.path) return;
+    setBusy("open");
+    setError("");
+    setNotice("");
+    try {
+      const response = await api(
+        "/files/content?path=" + encodeURIComponent(entry.path),
+      );
+      const result = (response && response.result) || {};
+      const path = result.path ? String(result.path) : String(entry.path);
+      const size =
+        typeof result.size === "number"
+          ? result.size
+          : typeof entry.size === "number"
+            ? entry.size
+            : 0;
+      if (result.is_text) {
+        const text = filesBase64ToText(result.content_b64 || "");
+        setSelected({ path, size, is_text: true, binary_b64: "" });
+        setEditorText(text);
+        setDirty(false);
+        setMoveTo(path);
+      } else {
+        setSelected({
+          path,
+          size,
+          is_text: false,
+          binary_b64: result.content_b64 || "",
+        });
+        setEditorText("");
+        setDirty(false);
+        setMoveTo(path);
+        setNotice("این فایل باینری است و امکان ویرایش متنی ندارد.");
+      }
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const saveSelected = async () => {
+    if (!selected || !selected.is_text) {
+      setError("فایل متنی برای ذخیره انتخاب نشده است.");
+      return;
+    }
+    setBusy("save");
+    setError("");
+    setNotice("");
+    try {
+      const result = await withApproval(
+        "/files/content",
+        "PUT",
+        {
+          path: selected.path,
+          content_b64: filesTextToBase64(editorText),
+        },
+        "ذخیرهٔ تغییرات فایل «" + selected.path + "» تأیید می‌شود؟",
+      );
+      const savedSize =
+        result && typeof result.size === "number"
+          ? result.size
+          : new TextEncoder().encode(editorText).length;
+      setSelected((previous) =>
+        previous ? { ...previous, size: savedSize } : previous,
+      );
+      setDirty(false);
+      setNotice("فایل ذخیره شد: " + selected.path);
+      await loadDir(currentDir);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const downloadSelected = () => {
+    if (!selected) {
+      setError("فایلی برای دانلود انتخاب نشده است.");
+      return;
+    }
+    setError("");
+    setNotice("");
+    try {
+      const bytes = selected.is_text
+        ? new TextEncoder().encode(editorText)
+        : filesBase64ToBytes(selected.binary_b64 || "");
+      const blob = new Blob([bytes], {
+        type: selected.is_text
+          ? "text/plain;charset=utf-8"
+          : "application/octet-stream",
+      });
+      const objectUrl = URL.createObjectURL(blob);
+      const fileName = filesBaseName(selected.path) || "file";
+      const link = document.createElement("a");
+      link.href = objectUrl;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+      setNotice("دانلود آغاز شد: " + fileName);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  };
+
+  const exportSelected = async () => {
+    if (!selected) {
+      setError("فایلی برای ذخیره انتخاب نشده است.");
+      return;
+    }
+    setBusy("export");
+    setError("");
+    setNotice("");
+    try {
+      const result = await withApproval(
+        "/files/export",
+        "POST",
+        { path: selected.path },
+        "ذخیرهٔ فایل «" + selected.path + "» در Downloads تأیید می‌شود؟",
+      );
+      const location =
+        (result && (result.location || result.path || result.name)) ||
+        "Downloads/rustaishop";
+      setNotice("فایل در Downloads ذخیره شد: " + location);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const deleteSelected = async () => {
+    if (!selected) return;
+    const target = selected.path;
+    setBusy("delete-selected");
+    setError("");
+    setNotice("");
+    try {
+      await withApproval(
+        "/files",
+        "DELETE",
+        { path: target, recursive: false },
+        "حذف فایل «" + target + "» تأیید می‌شود؟",
+      );
+      setSelected(null);
+      setEditorText("");
+      setDirty(false);
+      setMoveTo("");
+      setNotice("فایل حذف شد: " + target);
+      await loadDir(currentDir);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const deleteEntry = async (entry) => {
+    if (!entry || !entry.path) return;
+    const isDir = entry.kind === "dir";
+    setBusy("delete:" + entry.path);
+    setError("");
+    setNotice("");
+    try {
+      await withApproval(
+        "/files",
+        "DELETE",
+        { path: entry.path, recursive: isDir },
+        "حذف " +
+          (isDir ? "پوشه" : "فایل") +
+          " «" +
+          entry.path +
+          "»" +
+          (isDir ? " و همهٔ محتویاتش " : " ") +
+          "تأیید می‌شود؟",
+      );
+      if (
+        selected &&
+        (selected.path === entry.path ||
+          (isDir && selected.path.startsWith(entry.path + "/")))
+      ) {
+        setSelected(null);
+        setEditorText("");
+        setDirty(false);
+        setMoveTo("");
+      }
+      setNotice("حذف شد: " + entry.path);
+      await loadDir(currentDir);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const createFolder = async () => {
+    const name = newFolder.trim();
+    if (!name) {
+      setError("نام پوشه را وارد کنید.");
+      return;
+    }
+    setBusy("mkdir");
+    setError("");
+    setNotice("");
+    try {
+      const target = filesJoinPath(currentDir, name);
+      if (entries.some((entry) => entry.path === target)) {
+        throw new Error("«" + target + "» از قبل وجود دارد.");
+      }
+      await withApproval(
+        "/files/mkdir",
+        "POST",
+        { path: target },
+        "ساخت پوشهٔ «" + target + "» تأیید می‌شود؟",
+      );
+      setNewFolder("");
+      setNotice("پوشه ساخته شد: " + target);
+      await loadDir(currentDir);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const createFile = async () => {
+    const name = newFileName.trim();
+    if (!name) {
+      setError("نام فایل را وارد کنید.");
+      return;
+    }
+    if (/[\\/]$/.test(name)) {
+      setError("نام فایل نامعتبر است.");
+      return;
+    }
+    setBusy("create-file");
+    setError("");
+    setNotice("");
+    try {
+      const target = filesJoinPath(currentDir, name);
+      if (entries.some((entry) => entry.path === target)) {
+        throw new Error("«" + target + "» از قبل وجود دارد.");
+      }
+      await withApproval(
+        "/files/content",
+        "PUT",
+        { path: target, content_b64: "" },
+        "ساخت فایل «" + target + "» تأیید می‌شود؟",
+      );
+      setNewFileName("");
+      setNotice("فایل ساخته شد: " + target);
+      await loadDir(currentDir);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const uploadFile = async (event) => {
+    const input = event.currentTarget;
+    const file = input.files && input.files[0];
+    if (!file) return;
+    setBusy("upload");
+    setError("");
+    setNotice("");
+    try {
+      const target = filesJoinPath(currentDir, file.name);
+      const buffer = await file.arrayBuffer();
+      const contentB64 = filesBytesToBase64(new Uint8Array(buffer));
+      await withApproval(
+        "/files/upload",
+        "POST",
+        { path: target, content_b64: contentB64 },
+        "بارگذاری فایل «" + target + "» تأیید می‌شود؟",
+      );
+      setNotice("فایل بارگذاری شد: " + target);
+      await loadDir(currentDir);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      try {
+        input.value = "";
+      } catch (_) {
+        /* the file input may already be gone */
+      }
+      setBusy("");
+    }
+  };
+
+  const moveOrCopySelected = async (mode) => {
+    if (!selected) {
+      setError("فایلی انتخاب نشده است.");
+      return;
+    }
+    setBusy(mode);
+    setError("");
+    setNotice("");
+    try {
+      const from = selected.path;
+      const to = filesNormalizePath(moveTo);
+      if (!to) throw new Error("مسیر مقصد را وارد کنید.");
+      if (to === from) throw new Error("مسیر مقصد با مسیر فعلی یکسان است.");
+      const isMove = mode === "move";
+      await withApproval(
+        isMove ? "/files/move" : "/files/copy",
+        "POST",
+        { from, to },
+        (isMove ? "انتقال/تغییر نام" : "کپی") +
+          " «" +
+          from +
+          "» به «" +
+          to +
+          "» تأیید می‌شود؟",
+      );
+      if (isMove) {
+        setSelected(null);
+        setEditorText("");
+        setDirty(false);
+        setMoveTo("");
+      }
+      setNotice((isMove ? "منتقل شد: " : "کپی شد: ") + from + " → " + to);
+      await loadDir(currentDir);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const importFile = async () => {
+    const url = importUrl.trim();
+    if (!url) {
+      setError("نشانی فایل را وارد کنید.");
+      return;
+    }
+    if (!/^https:\/\//i.test(url)) {
+      setError("فقط نشانی‌های HTTPS مجاز هستند.");
+      return;
+    }
+    setBusy("import");
+    setError("");
+    setNotice("");
+    try {
+      const body = { url };
+      const destination = importPath.trim();
+      if (destination) body.path = filesResolveInDir(currentDir, destination);
+      await withApproval(
+        "/files/import",
+        "POST",
+        body,
+        "دریافت فایل از نشانی «" + url + "» تأیید می‌شود؟",
+      );
+      setImportUrl("");
+      setImportPath("");
+      setNotice("فایل از نشانی دریافت شد.");
+      await loadDir(currentDir);
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return html`
+    <div class="stack files-page">
+      ${notice ? html`<div class="notice">${notice}</div>` : null}
+      ${error ? html`<div class="error-box">${error}</div>` : null}
+
+      <section class="card stack files-browser">
+        <div class="row-between">
+          <h2>فایل‌ها</h2>
+          <div class="row">
+            <button
+              type="button"
+              class="btn btn-ghost btn-small"
+              disabled=${!!busy || loading || !currentDir}
+              onClick=${() => enterDir(filesParentPath(currentDir))}
+            >
+              ⬆ بالا
+            </button>
+            <button
+              type="button"
+              class="btn btn-ghost btn-small"
+              disabled=${!!busy || loading}
+              onClick=${() => loadDir(currentDir)}
+            >
+              ${loading ? "در حال بارگذاری…" : "به‌روزرسانی"}
+            </button>
+          </div>
+        </div>
+        <div class="files-path">
+          <span class="muted">مسیر جاری:</span>
+          <code dir="ltr">${currentDir || "/"}</code>
+        </div>
+        <form class="row files-search" onSubmit=${runSearch}>
+          <input
+            class="input grow"
+            type="search"
+            aria-label="جستجو در فایل‌ها"
+            placeholder="جستجو در پوشهٔ جاری…"
+            value=${searchQuery}
+            disabled=${!!busy || searching}
+            onInput=${(event) => setSearchQuery(event.currentTarget.value)}
+          />
+          <button
+            type="submit"
+            class="btn btn-small"
+            disabled=${!!busy || searching}
+          >
+            ${searching ? "در حال جستجو…" : "جستجو"}
+          </button>
+          ${searchResults !== null
+            ? html`<button
+                type="button"
+                class="btn btn-ghost btn-small"
+                disabled=${searching}
+                onClick=${() => {
+                  setSearchResults(null);
+                  setSearchQuery("");
+                }}
+              >
+                پاک کردن نتایج
+              </button>`
+            : null}
+        </form>
+        ${searchResults !== null
+          ? html`
+              <div class="files-results">
+                <div class="item-title">
+                  نتایج جستجو (${faNumber(searchResults.length)})
+                </div>
+                ${searchResults.length === 0
+                  ? html`<div class="empty">موردی یافت نشد.</div>`
+                  : searchResults.map(
+                      (match, index) => html`
+                        <button
+                          key=${(match.path || "") +
+                          ":" +
+                          (match.line || 0) +
+                          ":" +
+                          index}
+                          type="button"
+                          class="files-match"
+                          disabled=${!!busy}
+                          onClick=${() =>
+                            openFile({
+                              path: match.path,
+                              size: undefined,
+                            })}
+                        >
+                          <span class="files-match-loc" dir="ltr">
+                            ${match.path}:${match.line}
+                          </span>
+                          <span class="files-match-preview" dir="auto">
+                            ${match.preview || ""}
+                          </span>
+                        </button>
+                      `,
+                    )}
+              </div>
+            `
+          : null}
+        ${loading && entries.length === 0
+          ? html`<p class="muted">در حال بارگذاری…</p>`
+          : entries.length === 0
+            ? html`<div class="empty">این پوشه خالی است.</div>`
+            : html`
+                <div class="files-list">
+                  ${entries.map((entry) => {
+                    const entryPath = entry.path || entry.name || "";
+                    const isDir = entry.kind === "dir";
+                    const isSelected =
+                      selected && selected.path === entry.path;
+                    return html`
+                      <div class="list-item files-row" key=${entryPath}>
+                        <button
+                          type="button"
+                          class=${"files-entry" +
+                          (isSelected ? " selected" : "")}
+                          disabled=${!!busy || loading}
+                          title=${isDir ? "باز کردن پوشه" : "باز کردن فایل"}
+                          onClick=${() =>
+                            isDir ? enterDir(entry.path) : openFile(entry)}
+                        >
+                          <span class="files-icon" aria-hidden="true">
+                            ${isDir ? "📁" : "📄"}
+                          </span>
+                          <span class="files-entry-body grow">
+                            <span class="files-entry-name" dir="auto">
+                              ${entry.name}
+                            </span>
+                            <span class="files-entry-meta">
+                              ${isDir ? "پوشه" : filesFormatSize(entry.size)}
+                            </span>
+                          </span>
+                        </button>
+                        ${isDir
+                          ? html`<button
+                              type="button"
+                              class="btn btn-small btn-danger"
+                              disabled=${!!busy}
+                              onClick=${() => deleteEntry(entry)}
+                            >
+                              حذف
+                            </button>`
+                          : null}
+                      </div>
+                    `;
+                  })}
+                </div>
+              `}
+      </section>
+
+      <section class="card stack files-create">
+        <h2>ساخت و بارگذاری</h2>
+        <div class="field">
+          <label for="files-new-folder">نام پوشهٔ جدید (در پوشهٔ جاری)</label>
+          <div class="row files-inline">
+            <input
+              id="files-new-folder"
+              class="input grow"
+              dir="auto"
+              placeholder="مثلاً backup"
+              value=${newFolder}
+              disabled=${!!busy}
+              onInput=${(event) => setNewFolder(event.currentTarget.value)}
+            />
+            <button
+              type="button"
+              class="btn btn-small"
+              disabled=${!!busy}
+              onClick=${createFolder}
+            >
+              ${busy === "mkdir" ? "در حال ساخت…" : "ساخت پوشه"}
+            </button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="files-new-file">نام فایل جدید (در پوشهٔ جاری)</label>
+          <div class="row files-inline">
+            <input
+              id="files-new-file"
+              class="input grow"
+              dir="auto"
+              placeholder="مثلاً notes.txt"
+              value=${newFileName}
+              disabled=${!!busy}
+              onInput=${(event) => setNewFileName(event.currentTarget.value)}
+            />
+            <button
+              type="button"
+              class="btn btn-small"
+              disabled=${!!busy}
+              onClick=${createFile}
+            >
+              ${busy === "create-file" ? "در حال ساخت…" : "ساخت فایل"}
+            </button>
+          </div>
+          <span class="hint">
+            فایل خالی ساخته می‌شود؛ سپس می‌توانید آن را برای ویرایش باز کنید.
+          </span>
+        </div>
+        <div class="field">
+          <label for="files-upload">بارگذاری فایل از دستگاه</label>
+          <input
+            id="files-upload"
+            class="files-upload"
+            type="file"
+            disabled=${!!busy}
+            onChange=${uploadFile}
+          />
+          <span class="hint">
+            فایل در پوشهٔ جاری بارگذاری می‌شود${busy === "upload" ? "…" : "."}
+          </span>
+        </div>
+      </section>
+
+      ${selected
+        ? html`
+            <section class="card stack files-editor">
+              <div class="row-between">
+                <h2>${selected.is_text ? "ویرایش فایل" : "فایل انتخاب‌شده"}</h2>
+                <span class="badge">${filesFormatSize(selected.size)}</span>
+              </div>
+              <div class="files-path">
+                <span class="muted">فایل:</span>
+                <code dir="ltr">${selected.path}</code>
+              </div>
+              ${selected.is_text
+                ? html`
+                    <div class="field">
+                      <label for="files-editor-text">
+                        محتوا
+                        ${dirty
+                          ? html`<span class="badge stopped">ذخیره‌نشده</span>`
+                          : html`<span class="badge ok">ذخیره‌شده</span>`}
+                      </label>
+                      <textarea
+                        id="files-editor-text"
+                        class="textarea files-textarea"
+                        dir="auto"
+                        spellcheck="false"
+                        value=${editorText}
+                        disabled=${!!busy}
+                        onInput=${(event) => {
+                          setEditorText(event.currentTarget.value);
+                          setDirty(true);
+                        }}
+                      ></textarea>
+                    </div>
+                  `
+                : html`<div class="warn-box">
+                    این فایل باینری است و امکان ویرایش متنی ندارد. می‌توانید آن
+                    را دانلود، در Downloads ذخیره یا حذف کنید.
+                  </div>`}
+              <div class="row files-actions">
+                ${selected.is_text
+                  ? html`<button
+                      type="button"
+                      class="btn btn-primary btn-small"
+                      disabled=${!!busy}
+                      onClick=${saveSelected}
+                    >
+                      ${busy === "save" ? "در حال ذخیره…" : "ذخیره"}
+                    </button>`
+                  : null}
+                <button
+                  type="button"
+                  class="btn btn-small"
+                  disabled=${!!busy}
+                  onClick=${downloadSelected}
+                >
+                  دانلود
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-small"
+                  disabled=${!!busy}
+                  onClick=${exportSelected}
+                >
+                  ${busy === "export"
+                    ? "در حال ذخیره در Downloads…"
+                    : "ذخیره در Downloads"}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-small btn-danger"
+                  disabled=${!!busy}
+                  onClick=${deleteSelected}
+                >
+                  حذف
+                </button>
+              </div>
+              <div class="files-move stack">
+                <div class="field">
+                  <label for="files-move-target">
+                    مسیر مقصد برای انتقال / کپی (نسبت به ریشهٔ فایل‌ها)
+                  </label>
+                  <input
+                    id="files-move-target"
+                    class="input"
+                    dir="ltr"
+                    placeholder="archive/notes.txt"
+                    value=${moveTo}
+                    disabled=${!!busy}
+                    onInput=${(event) => setMoveTo(event.currentTarget.value)}
+                  />
+                  <span class="hint">
+                    برای تغییر نام در همین پوشه، بخش نام فایل را تغییر دهید.
+                  </span>
+                </div>
+                <div class="row">
+                  <button
+                    type="button"
+                    class="btn btn-small"
+                    disabled=${!!busy}
+                    onClick=${() => moveOrCopySelected("move")}
+                  >
+                    ${busy === "move"
+                      ? "در حال انتقال…"
+                      : "انتقال / تغییر نام"}
+                  </button>
+                  <button
+                    type="button"
+                    class="btn btn-small"
+                    disabled=${!!busy}
+                    onClick=${() => moveOrCopySelected("copy")}
+                  >
+                    ${busy === "copy" ? "در حال کپی…" : "کپی"}
+                  </button>
+                </div>
+              </div>
+            </section>
+          `
+        : html`<div class="empty files-empty-editor">
+            برای ویرایش یا دانلود، روی یک فایل کلیک کنید.
+          </div>`}
+
+      <section class="card stack files-import">
+        <h2>دریافت از نشانی</h2>
+        <div class="field">
+          <label for="files-import-url">نشانی HTTPS فایل</label>
+          <input
+            id="files-import-url"
+            class="input"
+            dir="ltr"
+            type="url"
+            placeholder="https://example.com/file.zip"
+            value=${importUrl}
+            disabled=${!!busy}
+            onInput=${(event) => setImportUrl(event.currentTarget.value)}
+          />
+          <span class="hint">فقط میزبان‌های مجاز پشتیبانی می‌شوند.</span>
+        </div>
+        <div class="field">
+          <label for="files-import-path">
+            مسیر مقصد (اختیاری؛ نسبت به پوشهٔ جاری)
+          </label>
+          <input
+            id="files-import-path"
+            class="input"
+            dir="ltr"
+            placeholder="مثلاً downloads/file.zip"
+            value=${importPath}
+            disabled=${!!busy}
+            onInput=${(event) => setImportPath(event.currentTarget.value)}
+          />
+        </div>
+        <button
+          type="button"
+          class="btn btn-primary"
+          disabled=${!!busy}
+          onClick=${importFile}
+        >
+          ${busy === "import" ? "در حال دریافت…" : "دریافت فایل"}
+        </button>
+      </section>
+
+      ${confirmDialog.pending
+        ? html`<${ConfirmDialog}
+            message=${confirmDialog.pending}
+            onDecide=${confirmDialog.decide}
+          />`
+        : null}
+    </div>
+  `;
+}
+
+/* ------------------------------------------------------------------ */
 /* App shell                                                           */
 /* ------------------------------------------------------------------ */
 
 const TABS = [
   ["chat", "💬", "چت"],
   ["store", "🛍️", "فروشگاه"],
+  ["files", "📁", "فایل‌ها"],
   ["plugins", "🧩", "افزونه‌ها"],
+  ["packages", "📦", "بسته‌ها"],
   ["settings", "⚙️", "تنظیمات"],
 ];
 
@@ -1519,7 +2981,9 @@ function App() {
         ${page === "store"
           ? html`<${StorePage} run=${runner.run} onStatus=${refreshHealth} />`
           : null}
+        ${page === "files" ? html`<${FilesPage} />` : null}
         ${page === "plugins" ? html`<${PluginsPage} />` : null}
+        ${page === "packages" ? html`<${PackagesPage} />` : null}
         ${page === "settings"
           ? html`<${SettingsPage}
               model=${model}

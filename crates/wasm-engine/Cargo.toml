@@ -1,0 +1,27 @@
+[package]
+name = "wasm-engine"
+version = "0.1.0"
+edition = "2024"
+description = "Native wasmtime-backed engine for wasm plugins and the updatable core"
+
+[dependencies]
+# wasmtime 50.0.5 — no default features to keep Android builds and binary size sane.
+wasmtime = { version = "=50.0.5", default-features = false, features = [
+    "cranelift",
+    "runtime",
+    "std",
+] }
+# WASI preview 1 support (extism plugins and the core are built for wasm32-wasip1).
+wasmtime-wasi = { version = "=50.0.5", default-features = false, features = ["p1"] }
+
+plugin-sdk = { path = "../plugin-sdk", features = ["wasm"] }
+raishop-core = { path = "../core" }
+kernel = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+base64 = "0.23.1"
+sha2 = "0.11.0"
+
+[dev-dependencies]
+wat = "1.258.3"
+tempfile = "3.27.0"

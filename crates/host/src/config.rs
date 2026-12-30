@@ -8,7 +8,7 @@
 //!
 //! ```toml
 //! [storage]
-//! backend = "jsonl"      # "jsonl" (default) or "sqlite"
+//! backend = "sqlite"     # "sqlite" (default); "jsonl" is a legacy alias
 //!
 //! [secrets]
 //! source = "unavailable" # "unavailable" (default) or "env"
@@ -20,7 +20,7 @@
 //! (`deny_unknown_fields`) so a typo like `backed` fails loudly instead of
 //! silently keeping the default behaviour, while missing tables and keys
 //! fall back to defaults so a file only states what differs from them.
-
+//!
 //! Re-export the shared config crate implementation.
 pub use config::{
     Config, ConfigError, DEFAULT_CONFIG_FILE, SecretsSection, SecretsSource, StorageBackend, load,

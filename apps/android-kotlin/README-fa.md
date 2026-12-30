@@ -1,78 +1,150 @@
-# اپلیکیشن اندروید Kotlin — rust-ai-shop
+# پوستهٔ اندروید (WebView) — rust-ai-shop
 
-پوستهٔ Compose/Material3 برای هاست Rust (`crates/host/src/serve.rs`).
-این README فقط هستهٔ شبکه و مدل‌های داده را پوشش می‌دهد (فاز UI جدا).
+این اپ یک پوستهٔ ثابت و نازک است، نه یک UI کامپایل‌شده. هیچ صفحهٔ Compose یا
+منطق دامنه‌ای در Kotlin نیست: WebView ابتدا `boot.html` را از `assets` باز
+می‌کند، موتور native Rust (`crates/host-android` + `host`) سرور HTTP محلی را
+روی `http://127.0.0.1:8080` بالا می‌آورد و پس از آن همهٔ UI از دیسک
+(`<filesDir>/ui/current/`) سرو می‌شود. `core`، `ui` و پلاگین‌ها در زمان اجرا از
+کاتالوگ v2 نصب می‌شوند؛ APK هیچ‌کدام را در خود ندارد.
 
 ## ساختار
 
-```
+```text
 apps/android-kotlin/
-  build.gradle.kts            (root, apply false)
-  settings.gradle.kts
-  gradle/libs.versions.toml   AGP 9.4.1 / Kotlin 2.3.21 / Compose BOM 2024.10.01
-  app/
-    build.gradle.kts          minSdk 26, targetSdk 34, compileSdk 35*
-    src/main/java/ai/rustaishop/core/
-      ApiClient.kt            OkHttp + sealed ApiError + SSE
-      Models.kt               kotlinx.serialization DTOها
-      KeystoreBridge.kt       Android Keystore (AES-GCM) — سکرت‌ها فقط اینجا
-    src/main/res/xml/network_security_config.xml
-    src/test/java/ai/rustaishop/core/
-      ApiClientTest.kt        MockWebServer: mint/confirm, 401/403/404/502, SSE
-      SseParsingTest.kt       parseSseLine + validateBaseUrl
+├── build.gradle.kts                  (root)
+├── settings.gradle.kts
+├── gradle/libs.versions.toml         AGP 8.13.2 / Kotlin 2.0.21
+├── gradle/wrapper/                   Gradle wrapper
+└── app/
+    ├── build.gradle.kts              minSdk 26، targetSdk 34، compileSdk 35، JVM 17
+    └── src/main/
+        ├── AndroidManifest.xml
+        ├── assets/boot.html          تنها asset؛ صفحهٔ راه‌انداز/تعمیر
+        ├── java/ai/rustaishop/
+        │   ├── MainActivity.kt       WebView، محدودسازی URLها، بک‌باتن
+        │   └── core/
+        │       ├── AndroidBridge.kt  پل JS با نام `android`
+        │       ├── KeystoreBridge.kt رازها با AES-GCM در Android Keystore
+        │       └── NativeBackend.kt  فراخوانی JNI و چرخهٔ بوت/نصب
+        ├── res/xml/network_security_config.xml   cleartext فقط برای loopback
+        └── res/...                   آیکون و تم
 ```
 
-* در این محیط فقط `android-35` نصب بود (`/tmp/opencode/sdk/android-sdk`)،
-  پس `compileSdk = 35` و `targetSdk = 34` است. روی ماشین با android-34
-  نصب‌شده، compileSdk را هم 34 بگذارید.
+`libhost_android.so` (خروجی `cargo build -p host-android --release --target
+aarch64-linux-android`) و `libc++_shared.so` (از NDK) هنگام بیلد CI در
+`app/src/main/jniLibs/arm64-v8a/` قرار می‌گیرند. این دو کتابخانه در APK هستند،
+اما هیچ plugin/ui/core/کد دامنه‌ای در APK نیست.
 
-## قرارداد API (از serve.rs)
+## جریان راه‌اندازی
 
-| متد | مسیر | احراز | پاسخ |
-|---|---|---|---|
-| GET | `/health` | ندارد | `HealthStatus` (`{ok,upstream,via,models,source}` یا `{status:"ok"}`)؛ 503 وقتی پلاگین ناسالم است |
-| GET | `/tools` | Bearer | `{tools:[{name,description,input_schema,writes?}]}` |
-| POST | `/call` | Bearer | `{result}` یا `{error}`؛ ابزار نوشتاری بدون `approval` → `{requires_approval:true,approval,tool,input,expires_in:600}` (هیچ کاری اجرا نمی‌شود) |
-| GET | `/v1/models` | Bearer | OpenAI list: `{object:"list",data:[{id,object,created,owned_by}]}` |
-| POST | `/v1/chat/completions` | Bearer | OpenAI chat.completion؛ با `stream:true` فریم‌های SSE (`data: ...` + `[DONE]`) |
+1. `MainActivity` یک `WebView` می‌سازد و `file:///android_asset/boot.html` را
+   بارگذاری می‌کند. ناوبری فقط به `http://127.0.0.1:8080/`،
+   `http://localhost:8080/` و `file:///android_asset/` مجاز است.
+2. `boot.html` با `window.android.bootStatus()` وضعیت موتور/core/ui را
+   می‌پرسد و در صورت نیاز `bootStart()`، `bootInstallCore()` و
+   `bootInstallUi()` را صدا می‌زند. `NativeBackend` موتور Rust را روی پورت
+   ۸۰۸۰ راه می‌اندازد و در نصب تازه `core`/`ui` را از کاتالوگ v2 نصب می‌کند.
+3. وقتی `<filesDir>/ui/current/index.html` آماده شد، `boot.html` با
+   `window.android.openUi()` به `http://127.0.0.1:8080/ui/index.html`
+   می‌رود. از این به بعد UI از دیسک می‌آید و می‌توان بدون بیلد APK ویرایشش کرد.
+4. UI توکن Bearer را از `window.android.token()` می‌گیرد و همهٔ درخواست‌ها
+   (از جمله `/call`، `/plugins`، `/packages`، `/ui/status`) را با
+   `Authorization: Bearer` به همان سرور محلی می‌فرستد.
 
-مسیرهای پلاگین store-woo (از `plugin.toml`، همه از طریق همان `/call` در کلاینت):
-`GET /products`, `GET /products/{id}`, `POST /products`, `PUT /products/{id}`,
-`DELETE /products/{id}`, `GET /orders`, `GET /orders/{id}`, `PUT /orders/{id}`,
-`PUT /inventory/{id}`, `GET /categories`.
-ابزارهای نوشتاری: `store.products.create/update/delete`, `store.orders.update`,
-`store.inventory.update` — همه زیر گیت تأیید دومرحله‌ای.
+## پل `window.android` و watchdog
 
-### جریان تأیید (دو مرحله)
+`AndroidBridge` فقط چیزهایی را عبور می‌دهد که WebView از HTTP نمی‌گیرد:
 
-1. `mintApproval(tool, input)` → `CallResult.ApprovalRequired(ApprovalRequest)` — توکن فقط در حافظه نگه داشته می‌شود.
-2. `confirmApproved(request, serializer)` با **دقیقاً همان** input → سرور توکن را مصرف می‌کند (تک‌مصرف، ۱۰ دقیقه).
-   توکن اشتباه/منقضی → `403 {"error":"approval token ..."}` → `ApiError.Forbidden`.
+- `token()` — توکن Bearer که Rust ساخته است؛
+- `uiReady(version)` — UI پس از اولین رندر صدا می‌زند؛
+- `reload()`، `openUi()` و `bootStart()`؛
+- `bootInstallCore()`، `bootInstallUi()` و `bootStatus()` (JSON رشته‌ای)؛
+- `secretHas(name)` و `secretSet(name, value)` — رازها فقط نوشته یا بررسی
+  می‌شوند و هرگز خوانده یا لاگ نمی‌شوند.
 
-### خطاها (`ApiError` sealed)
+پس از شروع بارگذاری هر صفحهٔ `/ui/`، `onUiPageStarted` یک watchdog پنج‌ثانیه‌ای
+را دوباره فعال می‌کند. اگر `uiReady` تا آن موقع نرسد، پوسته پیام خطا نشان
+می‌دهد، از طریق `NativeBackend.rollbackUi` نسخهٔ `previous` را به `current`
+برمی‌گرداند، دوباره `ui/index.html` را بار می‌کند و خطا را گزارش می‌دهد.
 
-`Unauthorized(401)`, `Forbidden(403)`, `NotFound(404)`, `BadGateway(502)`,
-`Unavailable(503)`, `Server(other)`, `BadRequest(400)`, `Network`,
-`InvalidResponse`, `MissingApprovalToken`. هیچ پیام خطایی سکرت/توکن را در بر ندارد.
+`KeystoreBridge` رازها را با کلید AES-GCM نگهداری‌شده در Android Keystore
+رمز می‌کند و ciphertext را در SharedPreferences خصوصی اپ نگه می‌دارد. مقدار
+خام راز هرگز به UI یا لاگ نمی‌رود. `NativeBackend` فقط تابع‌های JNI زیر را از
+`host-android` صدا می‌زند: شروع سرور، خواندن توکن، `uiReady`، نصب core/ui، و
+rollback رابط کاربری.
 
-## تنظیمات اتصال
+## workspace و export به Downloads (فاز ۲۰)
 
-- Base URL پیش‌فرض: `http://127.0.0.1:8080` (فقط لوکال).
-- قابل تغییر در تنظیمات کاربر؛ `validateBaseUrl()` اعتبارسنجی می‌کند:
-  HTTP فقط برای لوکال (`127.0.0.1`/`localhost`/`10.0.2.2`)، سرور راه‌دور فقط HTTPS.
-  در `network_security_config.xml` هم cleartext فقط برای لوکال باز است.
-- توکن Bearer از `KeystoreBridge` خوانده می‌شود (`bridge_token`)؛ هرگز در لاگ/UI نمایش داده نمی‌شود.
+- موتور، workspace را در `<filesDir>/workspace` نگه می‌دارد (`dataDir` برابر
+  `<filesDir>/data` است). پلاگین `tool-fs` همهٔ عملیات فایل را از طریق HTTP و
+  host function `fs` روی همین ریشه انجام می‌دهد؛ Kotlin هیچ منطق فهرست/جست‌وجو/
+  ویرایش فایل ندارد.
+- دکمهٔ «ذخیره در Downloads» در صفحهٔ «فایل‌ها» فقط `POST /files/export` را صدا
+  می‌زند. `host-android` این درخواست را از طریق `AndroidExportSink` به متد
+  استاتیک `AndroidBridge.exportToDownloads(name, mime, bytes)` می‌رساند (این
+  متد در `window.android` نیست و UI مستقیماً آن را صدا نمی‌زند). `null` یعنی
+  موفقیت و رشتهٔ غیرnull پیام خطای قابل نمایش است.
+- **API 29+:** نوشتن با `MediaStore.Downloads` و
+  `RELATIVE_PATH = Download/rustaishop/`، با `IS_PENDING` و حذف ردیف در صورت
+  خطا؛ هیچ مجوز حافظه‌ای لازم نیست. **API 26–28:** نوشتن در
+  `Environment.DIRECTORY_DOWNLOADS/rustaishop/` با مجوز
+  `WRITE_EXTERNAL_STORAGE` که در مانیفست فقط تا `maxSdkVersion="28"` اعلام شده
+  است. `MANAGE_EXTERNAL_STORAGE` و `READ_EXTERNAL_STORAGE` وجود ندارند.
+- نام فایل پیش از نوشتن در Kotlin (و همچنین در host) sanitize می‌شود؛ مسیر مقصد
+  در مسیر مجاز بررسی می‌شود و موفقیت/خطا در Logcat با نام امن فایل ثبت می‌شود.
+  پیام نتیجه/خطا از طریق پاسخ HTTP به UI برمی‌گردد.
+- ورود فایل از سرور/دسکتاپ با `POST /files/import` و فقط HTTPS و میزبان‌های
+  allowlist انجام می‌شود؛ فایل روی گوشی در `filesDir/workspace` می‌نشیند و سپس
+  قابل export است. تست واقعی MediaStore/مسیر قدیمی نیازمند دستگاه یا امولاتور
+  است و در این تغییرات اجرا نشده است.
+
+## تأیید و مجوزها
+
+- مسیرهای نوشتن حساس (storage write، `ui.apply/rollback`، مدیریت پلاگین،
+  نصب/rollback بسته‌ها و نوشتن/حذف/export/import فایل) از گیت تأیید دومرحله‌ای
+  می‌گذرند و توکن فقط در HTTP
+  (`POST /call` یا `/plugins/*` و `/packages/*`) پذیرفته می‌شود. ایجنت از طریق
+  `tool.call` نمی‌تواند این نوشتن‌ها را انجام دهد (پل سرویس fail-closed است).
+- `ui.apply` و `ui.rollback` در صفحهٔ پلاگین‌ها/بسته‌ها با دیالوگ تأیید UI
+  انجام می‌شوند.
+- cleartext فقط برای `127.0.0.1`/`localhost`/`10.0.2.2` مجاز است؛ هر میزبان
+  دیگری باید HTTPS باشد (`network_security_config.xml`).
+
+## تونل دیباگ
+
+برای دسترسی از کامپیوتر به سرور دستگاه:
+
+```bash
+adb forward tcp:18080 tcp:8080
+curl http://127.0.0.1:18080/health
+```
+
+مسیرهای محافظت‌شده توکن Bearer می‌خواهند. برای تست محلی، توکن را از
+`window.android.token()` (مثلاً با `chrome://inspect` روی WebView دیباگ) بگیرید
+یا از یک تونل احراز هویت‌شده استفاده کنید. توکن را مثل هر رمز دیگری محافظت
+کنید و آن را در لاگ یا URL قرار ندهید.
 
 ## بیلد و تست
 
-پیش‌نیاز: JDK 17+، Android SDK (پلتفرم android-35 + build-tools 35.0.0 در این محیط).
+پیش‌نیاز: JDK 17+، Android SDK با platform `android-35` و build-tools
+`35.0.0`، و NDK با `libc++_shared.so` برای `arm64-v8a`.
 
 ```bash
 cd apps/android-kotlin
-# sdk.dir را در local.properties بگذارید (در این محیط: /tmp/opencode/sdk/android-sdk)
-./gradlew :app:testDebugUnitTest   # تست‌های واحد (MockWebServer)
-./gradlew :app:assembleDebug       # APK دیباگ
+./gradlew :app:assembleDebug
 ```
 
-> نکتهٔ محیط: دانلود از `dl.google.com` در این sandbox ناپایدار بود
-> (گاهی 404/قطعی)؛ اگر اولین بیلد به‌خاطر شبکه خطا داد، دوباره اجرا کنید.
+در CI (job `android-app`) ترتیب کارها چنین است:
+
+1. `cargo build -p host-android --release --target aarch64-linux-android`
+2. audit پوسته: منابع فقط چهار فایل Kotlin و `assets/boot.html` باشند و
+   `.wasm/.zip/.toml/.so` یا پیکربندی native در Gradle نباشد؛
+3. stage کردن `libhost_android.so` و `libc++_shared.so` در `jniLibs`؛
+4. `./gradlew :app:assembleDebug`؛
+5. audit محتوای APK: فقط `assets/boot.html`، چهار کلاس Kotlin (در dex) و دو
+   کتابخانهٔ native؛ هر plugin/ui/core یا فایل بسته‌بندی‌شده باعث خطا می‌شود.
+
+`gradlew :app:testDebugUnitTest` را می‌توان اجرا کرد، اما در حال حاضر تست واحد
+Kotlin در این پوسته وجود ندارد؛ تست‌های واقعی در سمت Rust/HTTP و تست‌های
+end-to-end در `crates/host/src/serve.rs` هستند. `compileSdk = 35` است چون در
+محیط توسعه فقط `android-35` نصب بود؛ با نصب `android-34` می‌توان آن را ۳۴ کرد.

@@ -3,7 +3,8 @@
 //! The ABI is documented in `plugin_sdk::wasm`. The host calls the five
 //! `plugin_*` exports; the plugin calls two `host_*` imports from the
 //! `extism:host/user` namespace: `host_log` for the lifecycle log lines and
-//! `host_fs` for the file read/write operations. The other imports of the
+//! `host_fs` for every filesystem operation (list, read, write, edit,
+//! search, ...), all over one JSON request. The other imports of the
 //! ABI (`host_kv_*`, `host_http`, `host_secret`, `host_spawn`,
 //! `host_require`, `host_call_service`) are not declared because the manifest
 //! asks for none of `kv`, `http`, `secrets` or `process`.
@@ -17,10 +18,11 @@
 //! ```
 //!
 //! `input` may be omitted or `null` for a tool without arguments. The
-//! plugin writes the tool's raw output bytes — for `fs.read` the file's
-//! contents, for `fs.write` `{"ok":true}` — as the Extism output. A failed
-//! call sets the Extism error and returns the matching [`Status`] code, so
-//! the host can tell a bad argument from a missing capability.
+//! plugin writes the tool's raw output bytes as the Extism output — for
+//! `fs.read` the file's contents, for the other filesystem tools the host's
+//! JSON reply. A failed call sets the Extism error and returns the matching
+//! [`Status`] code, so the host can tell a bad argument from a missing
+//! capability.
 //!
 //! # Host imports
 //!
@@ -61,8 +63,8 @@ use crate::ToolFsPlugin;
 unsafe extern "C" {
     /// Host log sink; returns `0` on success.
     fn host_log(level: u32, ptr: u32, len: u32) -> u32;
-    /// Read or write a file described by a JSON blob; same out-pair
-    /// convention as `host_call_service`.
+    /// Run one filesystem operation described by a JSON blob (`op`, `path`,
+    /// ...); same out-pair convention as `host_call_service`.
     fn host_fs(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64;
 }
 
@@ -84,7 +86,12 @@ thread_local! {
 fn capabilities() -> &'static [Capability] {
     static CAPABILITIES: OnceLock<Vec<Capability>> = OnceLock::new();
     CAPABILITIES
-        .get_or_init(|| vec![Capability::Log, Capability::Fs(vec![])])
+        .get_or_init(|| {
+            vec![
+                Capability::Log,
+                Capability::Fs(vec!["workspace".to_string()]),
+            ]
+        })
         .as_slice()
 }
 
@@ -160,7 +167,8 @@ impl Context for ExtismContext {
         path: &str,
         content: Option<&[u8]>,
     ) -> Result<Vec<u8>, PluginError> {
-        // Build the JSON request for host_fs.
+        // Legacy pair-style call: build the old `{"mode","path","content"}`
+        // JSON and send it through the same host function as `fs_request`.
         let mut request = serde_json::json!({
             "mode": mode,
             "path": path,
@@ -168,9 +176,14 @@ impl Context for ExtismContext {
         if let Some(bytes) = content {
             request["content"] = Value::String(STANDARD.encode(bytes));
         }
-        let payload = request.to_string();
-        let response = self.host_call("fs", host_fs, &payload)?;
-        Ok(response)
+        self.fs_request(request.to_string().as_bytes())
+    }
+
+    fn fs_request(&mut self, request: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let payload = std::str::from_utf8(request).map_err(|error| {
+            PluginError::invalid_input("fs", format!("fs request is not valid UTF-8: {error}"))
+        })?;
+        self.host_call("fs", host_fs, payload)
     }
 }
 

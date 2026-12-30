@@ -11,14 +11,14 @@ use host::{
     runtime::{BuiltinsServices, ServiceBridge, WasmRuntime, WasmToolService},
     secrets::{EnvSecrets, Secrets, UnavailableSecrets},
     services,
-    sidecar::{SidecarRuntime, SidecarStorage},
+    sidecar::SidecarRuntime,
     signing::{parse_verifying_key, verify_manifest},
     status_lines,
     trust::TrustStore,
 };
 use kernel::{Capability, Manifest, PluginId, Registry};
 use plugin_sdk::{Module, PluginInstance, PluginRuntime, RuntimeServices, Sandbox, SidecarModule};
-use semver::{Version, VersionReq};
+use semver::Version;
 
 const USAGE: &str = "\
 rust-ai-shop - registry-only kernel host
@@ -92,11 +92,10 @@ struct InstallArgs {
     sha256: Option<String>,
 }
 
-/// Map the typed [`config::Config`] onto the built-in install options:
-/// the `[secrets] source` decides which secret source the builtins hand to
-/// plugins. The `[storage] backend` selection lands with the storage
-/// sidecar (agent-5); until then the built-in JSONL store serves every
-/// backend request.
+/// Map the typed [`config::Config`] onto the built-in install options.
+/// `[secrets] source` chooses the secret source; storage is always the native
+/// SQLite store (`config.storage.backend` is kept only for config
+/// compatibility, with `jsonl` as a legacy alias).
 fn install_options(config: &config::Config) -> builtin::InstallOptions {
     let secrets: Arc<dyn Secrets> = match config.secrets.source {
         config::SecretsSource::Env => Arc::new(EnvSecrets::with_default_prefix()),
@@ -127,69 +126,6 @@ impl Secrets for KeystoreUnavailable {
     }
     fn source(&self) -> &'static str {
         "keystore"
-    }
-}
-
-/// The storage the `kv` command talks to: the built-in JSONL store, or the
-/// storage sidecar spawned for this one command when config selects
-/// `sqlite`. Both expose the same `get`/`set`/`remove` surface.
-enum KvStore {
-    Jsonl(Arc<builtin::Storage>),
-    Sidecar(Arc<SidecarStorage>),
-}
-
-impl KvStore {
-    /// Resolve the active backend. The sidecar variant spawns the storage
-    /// provider discovered in the plugins directory; the kernel keeps its
-    /// proxy alive until the process exits.
-    fn open(
-        registry: &Registry,
-        discovered: &[DiscoveredPlugin],
-        builtins: &builtin::Builtins,
-        data: &Path,
-    ) -> Result<KvStore, Box<dyn std::error::Error>> {
-        if let Some(storage) = &builtins.storage {
-            return Ok(KvStore::Jsonl(storage.clone()));
-        }
-        let provider = discovered
-            .iter()
-            .find(|plugin| plugin.manifest.provides.contains_key("storage"))
-            .ok_or_else(|| {
-                "config selects storage backend `sqlite` but no plugin in the plugins \
-                      directory provides `storage`"
-                    .to_string()
-            })?;
-        let runtime = SidecarRuntime::new(data.join("sidecar"));
-        let services: Arc<dyn RuntimeServices> = Arc::new(BuiltinsServices::new(builtins.clone()));
-        // The proxy published by `spawn_registered` is what the registry
-        // (and this command) hold; the returned handle can be dropped.
-        let _ = runtime.spawn_registered(registry, provider, services)?;
-        let storage: Arc<SidecarStorage> = registry.require(
-            "storage",
-            &VersionReq::parse("^1").expect("static requirement"),
-        )?;
-        Ok(KvStore::Sidecar(storage))
-    }
-
-    fn get(&self, key: &str) -> Option<String> {
-        match self {
-            KvStore::Jsonl(storage) => storage.get(key),
-            KvStore::Sidecar(storage) => storage.get(key),
-        }
-    }
-
-    fn set(&self, key: &str, value: &str) -> std::io::Result<()> {
-        match self {
-            KvStore::Jsonl(storage) => storage.set(key, value),
-            KvStore::Sidecar(storage) => storage.set(key, value),
-        }
-    }
-
-    fn remove(&self, key: &str) -> std::io::Result<()> {
-        match self {
-            KvStore::Jsonl(storage) => storage.remove(key),
-            KvStore::Sidecar(storage) => storage.remove(key),
-        }
     }
 }
 
@@ -374,10 +310,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let registry = Registry::new();
     let builtins = builtin::install_with(&registry, &data, install_options(&config))?;
+    builtin::migrate_legacy_sidecar(&builtins.storage, &plugins)?;
     let discovered = discover(&plugins)?;
-    // The config decides which storage provider may exist: with `jsonl` a
-    // discovered plugin promising `storage` is skipped (the bootstrap owns
-    // it), with `sqlite` at least one such plugin must exist.
+    // Storage is always host-owned native SQLite now; a discovered sidecar
+    // still promising `storage` is skipped with a note.
     let discovered = apply_storage_backend(discovered, config.storage.backend, &plugins)?;
     let state = ops::PluginStateFile::load(&plugins)?;
     register_all_with_state(&registry, &discovered, &state)?;
@@ -401,17 +337,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Err(error) => return Err(error.into()),
         },
         "kv" => {
-            // The active storage: the built-in JSONL store, or — with the
-            // sqlite backend — the storage sidecar spawned for this command
-            // (the registry keeps its proxy alive until the host exits).
-            let store = KvStore::open(&registry, &discovered, &builtins, &data)?;
+            // Storage is always the native SQLite store in `<data>/shop.db`.
+            let store = &builtins.storage;
             match rest
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>()
                 .as_slice()
             {
-                ["get", key] => match store.get(key) {
+                ["get", key] => match store.try_get(key)? {
                     Some(value) => println!("{value}"),
                     None => {
                         eprintln!("no value for `{key}`");
@@ -449,7 +383,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // providers must be running before boot resolves the target's
             // `requires`, and their bridge answers the target's calls.
             let runtime = SidecarRuntime::new(data.join("sidecar"));
-            let builtins_services = BuiltinsServices::new(builtins.clone());
+            let builtins_services = BuiltinsServices::new(builtins.clone())
+                .with_workspace_dir(host::serve::default_workspace_dir(&data));
             let bridge = builtins_services.bridge();
             let services: Arc<dyn RuntimeServices> = Arc::new(builtins_services);
             let _sidecars = runtime.spawn_all(&registry, &discovered, services.clone());
@@ -483,7 +418,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             // binding keeps the processes alive for the whole command;
             // dropping it kills them.
             let runtime = SidecarRuntime::new(data.join("sidecar"));
-            let builtins_services = BuiltinsServices::new(builtins.clone());
+            let builtins_services = BuiltinsServices::new(builtins.clone())
+                .with_workspace_dir(host::serve::default_workspace_dir(&data));
             let bridge = builtins_services.bridge();
             let sidecar_services: Arc<dyn RuntimeServices> = Arc::new(builtins_services);
             let _sidecars = runtime.spawn_all(&registry, &discovered, sidecar_services.clone());
@@ -520,10 +456,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Run the HTTP bridge server for the selected plugin.
 ///
-/// This bootstraps the plugin via `WasmBridge` and starts the minimal
-/// HTTP/1.1 server on the given address, exposing the plugin's tools
-/// over `/health`, `/tools`, and `/call` (with the two-step approval
-/// gate for write tools). Flags: `--plugin ID --port PORT --host HOST
+/// This bootstraps the plugin via `WasmBridge`, boots the updatable core
+/// (`<data>/core/current/core.wasm`) and starts the minimal HTTP/1.1 server
+/// on the given address; routing, auth, the approval gate and every `/…`
+/// route belong to the core. Flags: `--plugin ID --port PORT --host HOST
 /// --token TOKEN --ui DIR`. The token may also come from the
 /// `RUST_AI_SHOP_SERVER_TOKEN` environment variable; the editable UI is
 /// served on `/ui/*` from `DIR` (default `<data>/ui`).
@@ -576,7 +512,21 @@ fn serve_command(plugins: &Path, data: &Path, rest: &[String]) -> ! {
     let backend: Arc<dyn host::serve::ToolBackend> = Arc::new(wasm_bridge);
     let server_token: Option<String> =
         token.or_else(|| std::env::var("RUST_AI_SHOP_SERVER_TOKEN").ok());
-    let server = host::serve::Server::new(backend, server_token, Some(data)).with_ui_dir(ui_path);
+    let token = server_token.unwrap_or_default();
+    let core_dir = data.join("core");
+    let roots = host::core_host::CoreRoots::new(&core_dir, data, plugins, &ui_path);
+    let core = host::serve::boot_core(
+        backend,
+        roots,
+        &token,
+        "server",
+        host::bootstrap::DEFAULT_CATALOG_URL,
+    )
+    .unwrap_or_else(|error| {
+        eprintln!("rust-ai-shop: {error}");
+        std::process::exit(1);
+    });
+    let server = host::serve::Server::new(core);
     let addr = format!("{host}:{port}");
     eprintln!("starting server: http://{addr}");
     server.run(&addr).expect("server run failed");
@@ -1079,7 +1029,11 @@ fn sidecar_command(
 
     let registry = Registry::new();
     let builtins = builtin::install_with(&registry, data, install_options(config))?;
-    let services: Arc<dyn RuntimeServices> = Arc::new(BuiltinsServices::new(builtins));
+    builtin::migrate_legacy_sidecar(&builtins.storage, plugins)?;
+    let services: Arc<dyn RuntimeServices> = Arc::new(
+        BuiltinsServices::new(builtins)
+            .with_workspace_dir(host::serve::default_workspace_dir(data)),
+    );
 
     let runtime = SidecarRuntime::new(data.join("sidecar"));
     let module = Module::Sidecar(Box::new(SidecarModule {

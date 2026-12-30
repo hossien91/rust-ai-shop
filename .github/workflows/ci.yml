@@ -38,6 +38,16 @@ jobs:
           (cd plugins/store-woo && cargo build -p store-woo --release --target wasm32-wasip1)
           (cd plugins/zenproxy && cargo build -p zenproxy --release --target wasm32-wasip1)
           (cd plugins/ui && cargo build -p ui --release --target wasm32-wasip1)
+      - name: Build the core for wasm32-wasip1
+        run: |
+          rustup target add wasm32-wasip1
+          (cd crates/core && cargo build -p raishop-core --release --target wasm32-wasip1)
+          ls -la target/wasm32-wasip1/release/raishop_core.wasm
+      - name: Stage the core for the server smoke test
+        run: |
+          mkdir -p /tmp/ci-server-data/core/current
+          cp crates/core/core.toml /tmp/ci-server-data/core/current/core.toml
+          cp target/wasm32-wasip1/release/raishop_core.wasm /tmp/ci-server-data/core/current/core.wasm
       - name: Server smoke test (HTTP bridge + store-woo plugin)
         run: |
           cargo build -p host
@@ -118,7 +128,10 @@ jobs:
           java-version: 17
       - uses: ./.github/actions/setup-android
       - name: Build for Android arm64
-        run: cargo build --workspace --target aarch64-linux-android
+        # storage-sqlite's library is linked into the native host, but its
+        # desktop sidecar binary / Android sidecar transport is gone in
+        # Phase 18; exclude the package's binaries from the device build.
+        run: cargo build --workspace --exclude storage-sqlite --target aarch64-linux-android
 
   android-apk:
     name: build Android APK
@@ -197,8 +210,9 @@ jobs:
   wasm-plugins:
     name: build WASM plugins
     runs-on: ubuntu-latest
-    # Publishing the rolling `plugins` release updates assets on the same tag;
-    # the default token needs explicit write access to do that.
+    # Publishing the rolling `plugins` (stable) and `plugins-dev` releases
+    # updates assets on the same tags; the default token needs explicit write
+    # access to do that.
     permissions:
       contents: write
     steps:
@@ -222,6 +236,9 @@ jobs:
             (cd "plugins/$p" && cargo build -p "$p" --release --target wasm32-wasip1)
             echo "::endgroup::"
           done
+          echo "::group::crates/core"
+          (cd crates/core && cargo build -p raishop-core --release --target wasm32-wasip1)
+          echo "::endgroup::"
       - name: Package plugin directories
         # The host loads a plugin from a directory holding plugin.toml plus a
         # file named plugin.wasm, so ship exactly that shape. A plugin lands in
@@ -251,29 +268,58 @@ jobs:
             cp "$wasm" "plugin-pack/$id/plugin.wasm"
             echo "packed $id <- $wasm ($(stat -c%s "$wasm") bytes)"
           done
+          mkdir -p core-pack
+          cp crates/core/core.toml core-pack/core.toml
+          cp target/wasm32-wasip1/release/raishop_core.wasm core-pack/core.wasm
+          echo "packed core <- target/wasm32-wasip1/release/raishop_core.wasm ($(stat -c%s core-pack/core.wasm) bytes)"
           echo "--- bundle ---"
           du -sh plugin-pack
           find plugin-pack -type f | sort
-      - name: Build plugin bundles and the runtime catalog
+      - name: Build plugin bundles and the runtime catalogs
         # The APK ships no plugin bundles: these <id>.zip assets (manifest +
-        # module at the archive root) and catalog.json are what the Android
-        # shell installs from at runtime. Every catalog entry pins the archive
-        # SHA-256, so the host verifies the download before unpacking it.
+        # module at the archive root) and the catalogs are what the Android
+        # shell installs from at runtime. Build the same inputs into the stable
+        # channel (rolling `plugins` release) and the dev channel (rolling
+        # `plugins-dev` release); each catalog has its own base URL and every
+        # v2 package entry repeats its channel. Every catalog entry pins the
+        # archive SHA-256, so the host verifies the download before unpacking.
         run: |
           set -euo pipefail
           python3 scripts/plugin-catalog.py package \
             --input plugin-pack \
-            --out plugin-dist \
+            --out plugin-dist/stable \
             --ui-dir ui \
+            --core-pack core-pack \
+            --channel stable \
             --base-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/plugins"
+          python3 scripts/plugin-catalog.py package \
+            --input plugin-pack \
+            --out plugin-dist/dev \
+            --ui-dir ui \
+            --core-pack core-pack \
+            --channel dev \
+            --base-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/releases/download/plugins-dev"
+          # Keep the stable v2 and v1 catalogs at the artifact root as well, so
+          # existing artifact consumers still find them at the old paths.
+          cp plugin-dist/stable/catalog-v2.json plugin-dist/catalog-v2.json
+          cp plugin-dist/stable/catalog.json plugin-dist/catalog.json
+          echo "--- plugin-dist ---"
           find plugin-dist -type f | sort
-          python3 -m json.tool plugin-dist/catalog.json > /dev/null
+          for channel in stable dev; do
+            python3 -m json.tool "plugin-dist/$channel/catalog.json" > /dev/null
+            python3 -m json.tool "plugin-dist/$channel/catalog-v2.json" > /dev/null
+          done
           python3 -m json.tool plugin-dist/catalog-v2.json > /dev/null
+          python3 -m json.tool plugin-dist/catalog.json > /dev/null
       - uses: actions/upload-artifact@v4
         with:
           name: plugin-bundles
-          path: plugin-dist/
-      - name: Publish plugin bundles to the rolling release
+          path: |
+            plugin-dist/stable/
+            plugin-dist/dev/
+            plugin-dist/catalog-v2.json
+            plugin-dist/catalog.json
+      - name: Publish stable plugin bundles to the rolling release
         # main only: a fixed tag/asset URL keeps the app's default catalog URL
         # stable while every push refreshes the bundles. PRs only get the
         # artifact above, so a pull request never changes what devices install.
@@ -287,9 +333,25 @@ jobs:
               --prerelease \
               --target "$GITHUB_SHA" \
               --title "Plugin bundles (rolling)" \
-              --notes "Runtime-installable WASM plugin bundles for rust-ai-shop. Rebuilt from main on every push; \`catalog-v2.json\` lists the UI and plugin packages the Android app installs at runtime (\`catalog.json\` stays for older builds). The APK itself ships no plugins."
+              --notes "Runtime-installable WASM plugin bundles for rust-ai-shop. Rebuilt from main on every push; \`catalog-v2.json\` lists the stable-channel UI, core, and plugin packages the Android app installs at runtime (\`catalog.json\` stays for older builds). The APK itself ships no plugins."
           fi
-          gh release upload plugins plugin-dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload plugins plugin-dist/stable/* --repo "$GITHUB_REPOSITORY" --clobber
+      - name: Publish dev plugin bundles to the rolling release
+        # The same commit's bundles are also published under `plugins-dev` for
+        # devices that opt into the dev channel; stable stays on `plugins`.
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if ! gh release view plugins-dev --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create plugins-dev --repo "$GITHUB_REPOSITORY" \
+              --prerelease \
+              --target "$GITHUB_SHA" \
+              --title "Plugin bundles (dev, rolling)" \
+              --notes "Development-channel runtime-installable WASM plugin bundles for rust-ai-shop. Rebuilt from main on every push; \`catalog-v2.json\` lists the dev-channel UI, core, and plugin packages, with every package entry tagged \`dev\`. Stable packages are published from the same commit to the \`plugins\` release."
+          fi
+          gh release upload plugins-dev plugin-dist/dev/* --repo "$GITHUB_REPOSITORY" --clobber
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-plugins
@@ -303,7 +365,6 @@ jobs:
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           toolchain: stable
-          target: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
         with:
           key: sidecars
@@ -313,17 +374,6 @@ jobs:
         with:
           name: sidecar-linux-x86_64
           path: target/release/storage-sidecar
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: ./.github/actions/setup-android
-      - name: Build storage-sidecar (device, aarch64-linux-android)
-        run: cargo build -p storage-sqlite --release --bin storage-sidecar --target aarch64-linux-android
-      - uses: actions/upload-artifact@v4
-        with:
-          name: sidecar-android-arm64
-          path: target/aarch64-linux-android/release/storage-sidecar
 
   android-app:
     name: build single APK (Kotlin UI + Rust backend)
@@ -348,6 +398,59 @@ jobs:
         # host-android links host::serve, so this compiles the HTTP bridge,
         # the WASM runtime and the plugin host into one JNI library.
         run: cargo build -p host-android --release --target aarch64-linux-android
+      - name: Audit the Android shell
+        # The APK is a fixed WebView shell: only boot.html, four Kotlin
+        # sources and the JNI library. Plugins, the editable UI and core
+        # updates are installed at runtime from the catalog and must never
+        # be baked back into the APK.
+        run: |
+          set -euo pipefail
+          shell=apps/android-kotlin/app/src/main
+          assets=$(find "$shell/assets" -type f | sort)
+          test "$assets" = "$shell/assets/boot.html" || {
+            echo "unexpected shell assets:"
+            echo "$assets"
+            exit 1
+          }
+          sources=$(find "$shell/java" -type f -name '*.kt' | sort)
+          expected=$(printf '%s\n' \
+            "$shell/java/ai/rustaishop/MainActivity.kt" \
+            "$shell/java/ai/rustaishop/core/AndroidBridge.kt" \
+            "$shell/java/ai/rustaishop/core/KeystoreBridge.kt" \
+            "$shell/java/ai/rustaishop/core/NativeBackend.kt")
+          test "$sources" = "$expected" || {
+            echo "unexpected Kotlin sources:"
+            echo "$sources"
+            exit 1
+          }
+          bundled=$(find "$shell" -type f \( -name '*.wasm' -o -name '*.zip' -o -name '*.tar.gz' -o -name '*.toml' -o -name '*.so' \))
+          test -z "$bundled" || {
+            echo "the shell source tree must not bundle runtime payloads:"
+            echo "$bundled"
+            exit 1
+          }
+          if grep -nE 'externalNativeBuild|ndk|jniLibs|sourceSets|abiFilters' apps/android-kotlin/app/build.gradle.kts; then
+            echo "Gradle must not compile or bundle native code on its own"
+            exit 1
+          fi
+          # Phase 20 export: API 29+ uses MediaStore.Downloads; only the
+          # legacy API <= 28 path may request WRITE_EXTERNAL_STORAGE. Broad
+          # storage permissions must never enter the shell.
+          if grep -rnE 'MANAGE_EXTERNAL_STORAGE|READ_EXTERNAL_STORAGE' "$shell"; then
+            echo "the shell must not request broad storage permissions"
+            exit 1
+          fi
+          grep -q 'android:name="android.permission.WRITE_EXTERNAL_STORAGE"' \
+            "$shell/AndroidManifest.xml"
+          grep -q 'android:maxSdkVersion="28"' "$shell/AndroidManifest.xml"
+          bridge="$shell/java/ai/rustaishop/core/AndroidBridge.kt"
+          for marker in 'MediaStore.Downloads' 'RELATIVE_PATH' \
+            'Environment.DIRECTORY_DOWNLOADS' 'exportToDownloads'; do
+            if ! grep -q "$marker" "$bridge"; then
+              echo "AndroidBridge.kt is missing the export marker: $marker"
+              exit 1
+            fi
+          done
       - name: Stage jniLibs
         # The APK carries the Kotlin shell plus the Rust host and no plugin
         # bundles: plugins are installed at runtime from the catalog (see the
@@ -370,6 +473,32 @@ jobs:
       - name: Build the APK
         working-directory: apps/android-kotlin
         run: ./gradlew :app:assembleDebug --stacktrace
+      - name: Audit APK contents
+        run: |
+          set -euo pipefail
+          apk=$(find apps/android-kotlin/app/build/outputs/apk/debug -name '*.apk' | head -1)
+          test -n "$apk"
+          echo "APK: $apk"
+          entries=$(unzip -Z1 "$apk" | sort)
+          assets=$(printf '%s\n' "$entries" | grep '^assets/' || true)
+          test "$assets" = "assets/boot.html" || {
+            echo "unexpected assets in APK:"
+            echo "$assets"
+            exit 1
+          }
+          if printf '%s\n' "$entries" | grep -E '\.(wasm|zip|tar|gz|toml)$|(^|/)(plugin\.toml|core\.toml)$|^assets/(plugins|ui|core)/'; then
+            echo "the APK must not bundle plugins, the editable UI or core updates"
+            exit 1
+          fi
+          libs=$(printf '%s\n' "$entries" | grep '^lib/' || true)
+          expected=$(printf '%s\n' \
+            "lib/arm64-v8a/libhost_android.so" \
+            "lib/arm64-v8a/libc++_shared.so")
+          test "$libs" = "$expected" || {
+            echo "unexpected native libraries in APK:"
+            echo "$libs"
+            exit 1
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: android-app-apk

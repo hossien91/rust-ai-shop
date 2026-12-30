@@ -122,6 +122,7 @@ fn install_from_dir_copies_the_tree() {
         id: installed_id,
         path,
         version,
+        ..
     } = install_from_dir(&source, &plugins).unwrap();
 
     assert_eq!(installed_id, id("hello"));
@@ -683,4 +684,35 @@ fn helpers_are_consistent() {
     assert_eq!(options.verify, Some(digest));
     // And the module itself is reachable from the crate root.
     assert_eq!(installer::hash_bytes(b"x"), hash_bytes(b"x"));
+}
+
+// Phase 18: the server/router install path refuses sidecar bundles; the
+// explicit desktop installer (which backs `sidecar run`) still accepts them.
+#[test]
+fn wasm_only_install_rejects_sidecar_manifests() {
+    let workspace = tempdir().unwrap();
+    let plugins = workspace.path().join("plugins");
+    let source = workspace.path().join("src-sidecar");
+    write(
+        &source.join("plugin.toml"),
+        r#"id = "echo-sidecar"
+name = "Echo sidecar"
+version = "0.1.0"
+
+[sidecar]
+command = "echo"
+args = []
+"#,
+    );
+
+    let error = install_from_dir_with(&source, &plugins, &InstallOptions::new().wasm_only(true))
+        .unwrap_err();
+    assert!(
+        matches!(error, HostError::SidecarNotAllowed { ref plugin } if plugin == "echo-sidecar"),
+        "expected SidecarNotAllowed, got {error:?}"
+    );
+    assert!(!plugins.join("echo-sidecar").exists());
+
+    let installed = install_from_dir_with(&source, &plugins, &InstallOptions::new()).unwrap();
+    assert_eq!(installed.id, id("echo-sidecar"));
 }

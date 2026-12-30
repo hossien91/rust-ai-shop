@@ -2,7 +2,8 @@
 //!
 //! Everything here is real. Manifests are written to temporary directories
 //! with `std::fs`, discovered by the host and driven through the kernel; the
-//! built-ins write actual JSONL files. No mocks, no network and no sleeping.
+//! built-ins write real JSONL log lines and a real SQLite database. No
+//! mocks, no network and no sleeping.
 
 use std::{fs, path::Path, sync::Arc};
 
@@ -37,7 +38,7 @@ fn builtin_install_is_idempotent() {
 
     // Both built-ins exist exactly once and are still running.
     assert_eq!(registry.plugins().len(), 2);
-    for plugin in ["log-jsonl", "storage-jsonl"] {
+    for plugin in ["log-jsonl", "storage-sqlite"] {
         let summary = registry.plugin(&id(plugin)).unwrap();
         assert_eq!(summary.state, PluginState::Started, "{plugin}");
         assert_eq!(summary.version, Version::new(0, 1, 0), "{plugin}");
@@ -51,15 +52,13 @@ fn builtin_install_is_idempotent() {
         .collect();
     assert_eq!(names, vec!["log", "storage"]);
     assert_eq!(offered[0].provider, id("log-jsonl"));
-    assert_eq!(offered[1].provider, id("storage-jsonl"));
+    assert_eq!(offered[1].provider, id("storage-sqlite"));
     assert_eq!(offered[1].version, Version::new(1, 0, 0));
 
     // The second call hands back handles on the same files.
     assert_eq!(second.log.path(), first.log.path());
-    assert_eq!(
-        second.storage.as_deref().expect("jsonl backend").path(),
-        first.storage.as_deref().expect("jsonl backend").path()
-    );
+    assert_eq!(second.storage.path(), first.storage.path());
+    assert_eq!(second.storage.path(), data.path().join("shop.db"));
 
     // Exactly one registration event per built-in: the second install did
     // not register anything again.
@@ -71,12 +70,12 @@ fn builtin_install_is_idempotent() {
     assert_eq!(registered, 2);
 }
 
-// 2. Storage keeps values in memory and in the JSON file, and a fresh handle
-//    on the same path reads them back.
+// 2. Storage keeps values in the SQLite file, lists them by key, and a fresh
+//    handle on the same path reads them back.
 #[test]
-fn storage_round_trips_through_the_json_file() {
+fn storage_round_trips_through_the_sqlite_file() {
     let directory = tempdir().unwrap();
-    let path = directory.path().join("storage.json");
+    let path = directory.path().join("shop.db");
 
     let storage = builtin::Storage::open(&path).unwrap();
     assert_eq!(storage.get("theme"), None);
@@ -85,11 +84,8 @@ fn storage_round_trips_through_the_json_file() {
     storage.set("lang", "fa").unwrap();
     assert_eq!(storage.get("theme").as_deref(), Some("dark"));
 
-    // The file is a JSON object and holds both values.
-    let on_disk: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(on_disk["theme"], "dark");
-    assert_eq!(on_disk["lang"], "fa");
+    // It is a real SQLite database, not a JSON sidecar file.
+    assert!(fs::read(&path).unwrap().starts_with(b"SQLite format 3\0"));
 
     // A second `open` on the same path sees the persisted values.
     let reopened = builtin::Storage::open(&path).unwrap();
@@ -99,12 +95,11 @@ fn storage_round_trips_through_the_json_file() {
     storage.remove("theme").unwrap();
     assert_eq!(storage.get("theme"), None);
 
-    // The removal is persisted too, and the atomic write left no temp file.
-    let after_remove: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
-    assert!(after_remove.get("theme").is_none());
-    assert_eq!(after_remove["lang"], "fa");
-    assert!(!path.with_extension("json.tmp").exists());
+    // The removal is persisted too, and listing is sorted by key.
+    assert_eq!(
+        storage.try_list("").unwrap(),
+        vec![("lang".to_string(), "fa".to_string())]
+    );
     assert_eq!(builtin::Storage::open(&path).unwrap().get("theme"), None);
 }
 
@@ -178,15 +173,7 @@ storage = "^1"
         .require("storage", &VersionReq::parse("^1").unwrap())
         .unwrap();
     storage.set("agent.ready", "yes").unwrap();
-    assert_eq!(
-        builtins
-            .storage
-            .as_deref()
-            .expect("jsonl backend")
-            .get("agent.ready")
-            .as_deref(),
-        Some("yes")
-    );
+    assert_eq!(builtins.storage.get("agent.ready").as_deref(), Some("yes"));
 }
 
 // 5. A plugin that is held up at start time fails, is recorded as Failed
@@ -398,10 +385,10 @@ fn events_json_is_one_json_object_per_event() {
             capability: Capability::Log,
         },
         LifecycleEvent::Started {
-            plugin: id("storage-jsonl"),
+            plugin: id("storage-sqlite"),
         },
         LifecycleEvent::ServiceProvided {
-            plugin: id("storage-jsonl"),
+            plugin: id("storage-sqlite"),
             service: "storage".to_owned(),
             version: Version::new(1, 0, 0),
         },
@@ -772,4 +759,81 @@ version = "0.2.0"
         Some(Version::new(0, 2, 0))
     );
     assert!(!plugins.path().join("store-woo.previous-0.1.0").exists());
+}
+
+// 15. The legacy `<data>/storage.json` is imported into `shop.db` once; a
+//     newer value in the live store wins and later edits to the legacy file
+//     are ignored.
+#[test]
+fn legacy_json_is_imported_once_without_overwriting_newer_values() {
+    let data = tempdir().unwrap();
+    fs::write(
+        data.path().join("storage.json"),
+        r#"{"legacy.only":"old","overlap":"from legacy"}"#,
+    )
+    .unwrap();
+
+    let registry = Registry::new();
+    let builtins = builtin::install(&registry, data.path()).unwrap();
+    assert_eq!(builtins.storage.get("legacy.only").as_deref(), Some("old"));
+    assert_eq!(
+        builtins.storage.get("overlap").as_deref(),
+        Some("from legacy")
+    );
+
+    builtins.storage.set("overlap", "newer").unwrap();
+    fs::write(
+        data.path().join("storage.json"),
+        r#"{"overlap":"from legacy","written.later":"ignored"}"#,
+    )
+    .unwrap();
+    let imported = builtin::migrate_legacy_json(&builtins.storage, data.path()).unwrap();
+    assert!(!imported, "the marker makes the import one-time");
+    assert_eq!(builtins.storage.get("overlap").as_deref(), Some("newer"));
+    assert_eq!(builtins.storage.get("written.later"), None);
+
+    // Re-installing the builtins on the same data dir does not re-import.
+    let second = builtin::install(&Registry::new(), data.path()).unwrap();
+    assert_eq!(second.storage.get("overlap").as_deref(), Some("newer"));
+    assert_eq!(second.storage.get("written.later"), None);
+}
+
+// 16. The old storage sidecar database beside the plugins is imported once
+//     into the native store; existing native keys are preserved.
+#[test]
+fn legacy_sidecar_database_is_imported_once_without_overwriting() {
+    let plugins = tempdir().unwrap();
+    let data = tempdir().unwrap();
+    let legacy_dir = plugins.path().join("storage-sqlite");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_path = legacy_dir.join("storage.sqlite");
+    {
+        let legacy = builtin::Storage::open(&legacy_path).unwrap();
+        legacy.set("sidecar.only", "old").unwrap();
+        legacy.set("overlap", "from sidecar").unwrap();
+    }
+
+    let registry = Registry::new();
+    let builtins = builtin::install(&registry, data.path()).unwrap();
+    assert_eq!(builtins.storage.get("sidecar.only"), None);
+
+    let imported = builtin::migrate_legacy_sidecar(&builtins.storage, plugins.path()).unwrap();
+    assert!(imported);
+    assert_eq!(builtins.storage.get("sidecar.only").as_deref(), Some("old"));
+    assert_eq!(
+        builtins.storage.get("overlap").as_deref(),
+        Some("from sidecar")
+    );
+
+    builtins.storage.set("overlap", "newer").unwrap();
+    {
+        let legacy = builtin::Storage::open(&legacy_path).unwrap();
+        legacy.set("sidecar.only", "changed").unwrap();
+        legacy.set("written.later", "ignored").unwrap();
+    }
+    let imported = builtin::migrate_legacy_sidecar(&builtins.storage, plugins.path()).unwrap();
+    assert!(!imported, "the marker makes the import one-time");
+    assert_eq!(builtins.storage.get("overlap").as_deref(), Some("newer"));
+    assert_eq!(builtins.storage.get("sidecar.only").as_deref(), Some("old"));
+    assert_eq!(builtins.storage.get("written.later"), None);
 }

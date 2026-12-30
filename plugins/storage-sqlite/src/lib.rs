@@ -25,11 +25,14 @@
 //!
 //! ```sql
 //! CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+//! CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 //! ```
 //!
-//! One table, no extra indexes: the primary key *is* the lookup path, which
-//! keeps `get` a single b-tree walk. Keeping the table name `kv` also makes the
-//! file easy to inspect with the `sqlite3` CLI.
+//! The primary key *is* the lookup path, which keeps `get` a single b-tree
+//! walk. `meta` records one-time migration markers (for example the legacy
+//! JSONL file already imported), so restarting never imports the same data
+//! twice. Keeping the table name `kv` also makes the file easy to inspect with
+//! the `sqlite3` CLI.
 //!
 //! Keys and values are plain `TEXT`. SQLite only forbids `NULL` inside a
 //! `PRIMARY KEY`, so the empty string is a valid key — deliberately at parity
@@ -149,7 +152,8 @@ impl SqliteStorage {
             .execute_batch(
                 "PRAGMA journal_mode=WAL;\n\
                  PRAGMA synchronous=FULL;\n\
-                 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+                 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);\n\
+                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
             )
             .map_err(|source| SqliteError::Open {
                 path: path.display().to_string(),
@@ -213,9 +217,81 @@ impl SqliteStorage {
         Ok(())
     }
 
+    /// List every `(key, value)` whose key starts with `prefix`, sorted by
+    /// key. An empty prefix lists the whole store.
+    pub fn try_list(&self, prefix: &str) -> Result<Vec<(String, String)>, SqliteError> {
+        let connection = self.lock()?;
+        let mut statement = connection.prepare(
+            "SELECT key, value FROM kv \
+             WHERE substr(key, 1, length(?1)) = ?1 ORDER BY key",
+        )?;
+        let rows = statement.query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    }
+
+    /// Whether a one-time import from `source` has already been recorded.
+    pub fn is_imported(&self, source: &str) -> Result<bool, SqliteError> {
+        let connection = self.lock()?;
+        let marker = import_marker(source);
+        let marker: Option<String> = connection
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [marker.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(marker.is_some())
+    }
+
+    /// Import `entries` exactly once for `source`.
+    ///
+    /// The marker check, the inserts and the marker write share one
+    /// transaction. Existing keys in the live store win (`INSERT OR IGNORE`),
+    /// so a migration can never clobber newer data. Returns `true` only when
+    /// this call performed the import.
+    pub fn import_once(
+        &self,
+        source: &str,
+        entries: &[(String, String)],
+    ) -> Result<bool, SqliteError> {
+        let mut connection = self.lock()?;
+        let transaction = connection.transaction()?;
+        let marker = import_marker(source);
+        let already: Option<String> = transaction
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [marker.as_str()],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if already.is_some() {
+            return Ok(false);
+        }
+        for (key, value) in entries {
+            transaction.execute(
+                "INSERT OR IGNORE INTO kv (key, value) VALUES (?1, ?2)",
+                params![key, value],
+            )?;
+        }
+        transaction.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, '1')",
+            [marker.as_str()],
+        )?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     /// Lock the connection, turning a poisoned mutex into
     /// [`SqliteError::Locked`] rather than panicking mid-request.
     fn lock(&self) -> Result<MutexGuard<'_, Connection>, SqliteError> {
         self.connection.lock().map_err(|_| SqliteError::Locked)
     }
+}
+
+fn import_marker(source: &str) -> String {
+    format!("import:{source}")
 }

@@ -355,6 +355,25 @@ pub trait Context {
     /// Write a value. Needs `Kv`.
     fn kv_set(&mut self, key: &str, value: &[u8]) -> Result<(), PluginError>;
 
+    /// Delete a key. Needs `Kv`/`Storage`.
+    fn kv_delete(&mut self, key: &str) -> Result<(), PluginError> {
+        let _ = key;
+        Err(PluginError::Host {
+            operation: "kv_delete",
+            message: String::from("this context does not support deleting keys"),
+        })
+    }
+
+    /// List `(key, value)` pairs starting with `prefix`, sorted by key.
+    /// Needs `Kv`/`Storage`.
+    fn kv_list(&mut self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, PluginError> {
+        let _ = prefix;
+        Err(PluginError::Host {
+            operation: "kv_list",
+            message: String::from("this context does not support listing keys"),
+        })
+    }
+
     /// Perform an HTTP request. Needs `Http` for the URL's host.
     fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError>;
 
@@ -370,6 +389,21 @@ pub trait Context {
         content: Option<&[u8]>,
     ) -> Result<Vec<u8>, PluginError> {
         let _ = (mode, path, content);
+        Err(PluginError::Host {
+            operation: "fs",
+            message: String::from("no fs access is wired into this context"),
+        })
+    }
+
+    /// Run one scoped workspace filesystem request.
+    ///
+    /// `request` is the JSON object documented by the host's `fs` host
+    /// function (`{"op":"list","path":"."}`, `{"op":"write",...}`, ...).
+    /// The host confining the operation to the workspace root and the
+    /// capability checks both happen there; a plugin should treat this as an
+    /// opaque request/response pair.
+    fn fs_request(&mut self, request: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let _ = request;
         Err(PluginError::Host {
             operation: "fs",
             message: String::from("no fs access is wired into this context"),

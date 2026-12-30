@@ -42,8 +42,8 @@ fn missing_file_yields_defaults() {
 
     let config = load_or_default(&path).unwrap();
 
-    assert_eq!(config.summary(), "storage=jsonl secrets=unavailable");
-    assert_eq!(config.storage.backend, StorageBackend::Jsonl);
+    assert_eq!(config.summary(), "storage=sqlite secrets=unavailable");
+    assert_eq!(config.storage.backend, StorageBackend::Sqlite);
     assert_eq!(config.secrets.source, SecretsSource::Unavailable);
 }
 
@@ -178,13 +178,13 @@ fn summary_and_as_str_describe_the_config() {
     assert_eq!(config.secrets.source.as_str(), "env");
 
     let default = Config::default();
-    assert_eq!(default.summary(), "storage=jsonl secrets=unavailable");
-    assert_eq!(default.storage.backend.as_str(), "jsonl");
+    assert_eq!(default.summary(), "storage=sqlite secrets=unavailable");
+    assert_eq!(default.storage.backend.as_str(), "sqlite");
     assert_eq!(default.secrets.source.as_str(), "unavailable");
 
     assert_ne!(config.storage.backend, StorageBackend::Jsonl);
     assert_ne!(config.secrets.source, SecretsSource::Unavailable);
-    assert_eq!(default.storage.backend, StorageBackend::Jsonl);
+    assert_eq!(default.storage.backend, StorageBackend::Sqlite);
     assert_eq!(default.secrets.source, SecretsSource::Unavailable);
     assert_eq!(StorageBackend::Sqlite, StorageBackend::Sqlite);
     assert_eq!(SecretsSource::Env, SecretsSource::Env);

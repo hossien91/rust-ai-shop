@@ -323,3 +323,60 @@ fn history_reads_a_hand_written_file() {
     assert_eq!(entries[0].to_version, Some(version("0.1.0")));
     assert_eq!(entries[0].backup, None);
 }
+
+// 10. A filtered rollback removes only that plugin's entry, so a later
+//     global rollback still undoes the other plugin.
+#[test]
+fn filtered_rollback_leaves_other_plugins_pending() {
+    let plugins = tempdir().unwrap();
+    let history = History::open(plugins.path()).unwrap();
+
+    write_plugin(plugins.path(), "agent", "0.1.0");
+    let mut agent_install = entry(Op::Install, "agent");
+    agent_install.to_version = Some(version("0.1.0"));
+    history.record(agent_install).unwrap();
+
+    write_plugin(plugins.path(), "store-woo", "1.0.0");
+    let mut store_install = entry(Op::Install, "store-woo");
+    store_install.to_version = Some(version("1.0.0"));
+    history.record(store_install).unwrap();
+
+    let done = history::rollback_plugin(plugins.path(), "agent", 1).unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].plugin, id("agent"));
+    assert!(!plugins.path().join("agent").exists());
+    assert!(plugins.path().join("store-woo").exists());
+
+    // No agent entry is pending any more, and the rollback entry must not
+    // consume the newer store-woo entry.
+    assert!(
+        history::rollback_plugin(plugins.path(), "agent", 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(plugins.path().join("store-woo").exists());
+
+    let done = history::rollback(plugins.path(), 1).unwrap();
+    assert_eq!(done.len(), 1);
+    assert_eq!(done[0].plugin, id("store-woo"));
+    assert!(!plugins.path().join("store-woo").exists());
+}
+
+// 11. An externally created backup can be imported into the history backup
+//     directory and reports the same relative path layout as `backup`.
+#[test]
+fn import_backup_moves_an_external_directory_into_history() {
+    let plugins = tempdir().unwrap();
+    let history = History::open(plugins.path()).unwrap();
+    let external = plugins.path().join(".bak-agent");
+    write_plugin(plugins.path(), ".bak-agent", "0.1.0");
+
+    let imported = history
+        .import_backup(&id("agent"), &version("0.1.0"), &external)
+        .unwrap();
+    assert!(imported.starts_with(Path::new(history::BACKUP_DIR)));
+    assert!(!external.exists());
+    let resolved = history.resolve(&imported);
+    assert!(resolved.is_dir());
+    assert_eq!(manifest_version(&resolved), "0.1.0");
+}

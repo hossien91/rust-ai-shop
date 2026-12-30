@@ -120,7 +120,7 @@
     <div class="spinner" id="spinner" aria-hidden="true"></div>
     <pre id="detail" dir="ltr" hidden></pre>
     <button id="retry" type="button" hidden>تلاش مجدد</button>
-    <p class="hint">در نصب تازه، رابط کاربری از کاتالوگ نسخهٔ ۲ دریافت و روی دیسک نصب می‌شود.</p>
+    <p class="hint">در نصب تازه، هستهٔ برنامه و رابط کاربری از کاتالوگ نسخهٔ ۲ دریافت و روی دیسک نصب می‌شوند.</p>
   </main>
   <script>
     (function () {
@@ -133,7 +133,13 @@
       var timer = null;
       var retryKind = "start";
       var installRequested = false;
+      var coreInstallRequested = false;
+      var coreRepairPending = false;
       var opened = false;
+
+      function setRetryLabel(kind) {
+        retry.textContent = kind === "core" ? "تعمیر/دانلود core" : "تلاش مجدد";
+      }
 
       function show(text, diagnostic, canRetry) {
         message.textContent = text;
@@ -170,6 +176,9 @@
         }
 
         if (status.engine === "running") {
+          coreRepairPending = false;
+          coreInstallRequested = false;
+          setRetryLabel("install");
           if (status.uiInstalled) {
             opened = true;
             show("رابط کاربری آماده است؛ در حال باز کردن…", "", false);
@@ -204,18 +213,59 @@
           return;
         }
 
-        if (status.engine === "error") {
-          retryKind = "start";
-          show("موتور داخلی اجرا نشد.", status.engineError || "", true);
-          return;
-        }
-
         if (status.engine === "starting") {
+          setRetryLabel("start");
           show("در حال راه‌اندازی موتور…", "", false);
           schedule(350);
           return;
         }
 
+        var coreInstalled = !!status.coreInstalled;
+        var coreBroken = !coreInstalled || !!status.coreError;
+        if (coreBroken) {
+          retryKind = "core";
+          setRetryLabel("core");
+          if (status.coreInstalling) {
+            show("دریافت کاتالوگ v2 و نصب هستهٔ برنامه…", "", false);
+            schedule(400);
+            return;
+          }
+          if (status.coreError) {
+            show("هستهٔ برنامه در دسترس نیست یا خراب است.", status.coreError, true);
+            return;
+          }
+          if (!coreInstallRequested) {
+            coreInstallRequested = true;
+            coreRepairPending = true;
+            show("دریافت کاتالوگ v2 و نصب هستهٔ برنامه…", "", false);
+            window.android.bootInstallCore();
+            schedule(400);
+            return;
+          }
+          show("در حال آماده‌سازی نصب هستهٔ برنامه…", "", false);
+          schedule(250);
+          return;
+        }
+
+        if (coreRepairPending) {
+          coreRepairPending = false;
+          coreInstallRequested = false;
+          retryKind = "start";
+          setRetryLabel("start");
+          show("هسته نصب شد؛ در حال راه‌اندازی موتور…", "", false);
+          window.android.bootStart();
+          schedule(400);
+          return;
+        }
+
+        if (status.engine === "error") {
+          retryKind = "start";
+          setRetryLabel("start");
+          show("موتور داخلی اجرا نشد.", status.engineError || "", true);
+          return;
+        }
+
+        setRetryLabel("start");
         show("در حال شروع موتور…", "", false);
         if (typeof window.android.bootStart === "function") {
           window.android.bootStart();
@@ -228,10 +278,18 @@
         retry.hidden = true;
         if (retryKind === "install") {
           installRequested = true;
+          setRetryLabel("install");
           show("در حال تلاش مجدد برای نصب رابط کاربری…", "", false);
           window.android.bootInstallUi();
+        } else if (retryKind === "core") {
+          coreInstallRequested = true;
+          coreRepairPending = true;
+          setRetryLabel("core");
+          show("در حال تلاش مجدد برای نصب هستهٔ برنامه…", "", false);
+          window.android.bootInstallCore();
         } else {
           installRequested = false;
+          setRetryLabel("start");
           show("در حال تلاش مجدد برای راه‌اندازی موتور…", "", false);
           window.android.bootStart();
         }
@@ -242,8 +300,7 @@
         show("این صفحه باید داخل اپ اندروید باز شود.", "", false);
         return;
       }
-      window.android.bootStart();
-      schedule(350);
+      schedule(0);
     })();
   </script>
 </body>

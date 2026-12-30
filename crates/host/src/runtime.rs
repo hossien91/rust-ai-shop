@@ -1,44 +1,14 @@
-//! WASM plugin runtime backed by extism/wasmtime.
+//! Plugin runtime glue for the host.
 //!
-//! This is the first implementation of [`PluginRuntime`] for [`Module::Wasm`].
-//! It builds the module with wasmtime through extism, always links the eight
-//! `host_*` imports from the plugin ABI ([`plugin_sdk::wasm`]) and exposes the
-//! five lifecycle exports as [`PluginInstance`] methods.
+//! The WASM sandbox lives in the `wasm-engine` crate: [`WasmRuntime`] is a
+//! re-export of its `PluginEngine`, which links the vendored extism kernel and
+//! the `extism:host/user` host functions without the extism host crate. This
+//! module keeps the host-side [`BuiltinsServices`] (log, storage, secrets,
+//! HTTP, UI, service bridge) and the service bridge itself.
 //!
-//! Registration is unconditional on purpose: a guest that imports `host_log`
-//! without the `log` grant must fail with a typed
-//! [`PluginError::PermissionDenied`], not with a linker "unknown import"
-//! trap. Every host function therefore checks the sandbox grants first and
-//! only then calls [`RuntimeServices`].
-//!
-//! Sandbox mapping:
-//!
-//! - `fuel` → `PluginBuilder::with_fuel_limit`
-//! - `timeout` → extism manifest `timeout_ms` (epoch interruption)
-//! - `project_root` → extism manifest `allowed_paths`, read-only (`ro:`
-//!   prefix) mounted at `/project` for WASI guests
-//! - `http` grants → extism manifest `allowed_hosts` (defence in depth for
-//!   the PDK `http_request` function; our own `host_http` checks the same
-//!   grants and routes through [`RuntimeServices::http`])
-//! - `service:<name>` grants → `host_call_service` checks the caller's
-//!   sandbox before it touches the [`ServiceBridge`], which routes to the
-//!   installed provider through [`RuntimeServices::call_service`])
-//!
-//! Host-function return conventions (see `plugin_sdk::wasm`):
-//!
-//! - `host_log` returns `0` on success, otherwise the positive
-//!   [`Status`](plugin_sdk::wasm::Status) code of the failure.
-//! - The other imports return `0`/`>= 0` on success (bytes written for the
-//!   `out` pair functions), otherwise `-Status`. When the guest buffer is
-//!   too small the pair is written as `(0, needed)` and `-needed` is
-//!   returned; a magnitude above 5 therefore means "needed capacity", not
-//!   a status code. On failure the guest error message is set with extism's
-//!   `error_set`, so the host reads the reason back from the call error.
-//!
-//! Guest `(ptr, len)` arguments must describe an extism allocation (which
-//! is what the PDK `Memory` values are): the host verifies the block length
-//! against the extism kernel before reading, instead of trusting raw
-//! offsets into linear memory.
+//! `host_call_service` checks the caller's sandbox before it touches the
+//! [`ServiceBridge`], which routes to the installed provider through
+//! [`RuntimeServices::call_service`].
 
 use std::collections::BTreeMap;
 #[allow(unused_imports)]
@@ -49,21 +19,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
-use base64::{Engine as _, engine::general_purpose::STANDARD};
-use extism::convert::MemoryHandle;
-use extism::{CurrentPlugin, Plugin, PluginBuilder, UserData, Val, ValType};
-use kernel::{Capability, Manifest};
 use plugin_sdk::{
-    HttpMethod, HttpRequest, HttpResponse, LogLevel, Module, PluginError, PluginInstance,
-    PluginRuntime, RuntimeServices, Sandbox, Secret, ToolService, wasm::Status,
+    HttpRequest, HttpResponse, LogLevel, PluginError, PluginInstance, RuntimeServices, Secret,
+    ToolService,
 };
-use sha2::{Digest, Sha256};
 use ureq::RequestExt;
 
-use crate::builtin::Builtins;
+use crate::builtin::{Builtins, Storage};
 
-const HOST_NAMESPACE: &str = "extism:host/user";
-const PROJECT_GUEST_PATH: &str = "/project";
+/// The wasmtime-backed runtime for `Module::Wasm` plugins.
+pub use wasm_engine::PluginEngine as WasmRuntime;
+
 /// Whole-request budget for one plugin HTTP call. LLM endpoints are slow:
 /// a large chat completion can legitimately take a minute.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(120);
@@ -74,483 +40,76 @@ const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// call is a typed error instead of unbounded memory growth.
 const MAX_HTTP_BODY: u64 = 8 * 1024 * 1024;
 
-/// WASM runtime backed by extism/wasmtime.
-pub struct WasmRuntime;
+/// Service name the native SQLite store is published under.
+pub const STORAGE_SERVICE: &str = "storage";
 
-impl PluginRuntime for WasmRuntime {
-    fn name(&self) -> &'static str {
-        "wasm"
-    }
-
-    fn supports(&self, module: &Module) -> bool {
-        matches!(module, Module::Wasm(_))
-    }
-
-    fn instantiate(
-        &self,
-        module: Module,
-        sandbox: Sandbox,
-        services: Arc<dyn RuntimeServices>,
-    ) -> Result<Box<dyn PluginInstance>, PluginError> {
-        let Module::Wasm(bytes) = module else {
-            return Err(PluginError::Host {
-                operation: "instantiate",
-                message: "WasmRuntime only supports Module::Wasm".to_string(),
-            });
-        };
-        let instance = WasmInstance::new(bytes, sandbox, services)?;
-        Ok(Box::new(instance))
-    }
-}
-
-/// A running WASM plugin behind the extism ABI.
-pub struct WasmInstance {
-    plugin: Plugin,
-    // Kept for diagnostics (fuel, limits); the executable limits were already
-    // copied into the extism builder/manifest at instantiation time.
-    #[allow(dead_code)]
-    sandbox: Sandbox,
-    #[allow(dead_code)]
-    services: Arc<dyn RuntimeServices>,
-    manifest: Option<Manifest>,
-}
-
-impl WasmInstance {
-    fn new(
-        bytes: Vec<u8>,
-        sandbox: Sandbox,
-        services: Arc<dyn RuntimeServices>,
-    ) -> Result<Self, PluginError> {
-        let mut extism_manifest =
-            extism::Manifest::new([extism::Wasm::from(bytes)]).disallow_all_hosts();
-        if let Some(timeout) = sandbox.timeout {
-            extism_manifest = extism_manifest.with_timeout(timeout);
-        }
-        if !sandbox.project_root.is_empty() {
-            extism_manifest = extism_manifest.with_allowed_path(
-                format!("ro:{}", sandbox.project_root),
-                PathBuf::from(PROJECT_GUEST_PATH),
-            );
-        }
-        let http_hosts: Vec<String> = sandbox
-            .capabilities
-            .iter()
-            .flat_map(|capability| match capability {
-                Capability::Http(hosts) => hosts.clone(),
-                _ => Vec::new(),
-            })
-            .collect();
-        if !http_hosts.is_empty() {
-            extism_manifest = extism_manifest.with_allowed_hosts(http_hosts.into_iter());
-        }
-
-        // wasmtime's default compilation cache resolves its config path via
-        // `ProjectDirs`, which returns `None` on Android (no $HOME) and fails
-        // instantiation with "config file not specified and failed to get the
-        // default". Disable the cache: one plugin per process recompiles
-        // cheaply, and the host stays honest on every platform.
-        let mut builder = PluginBuilder::new(extism_manifest)
-            .with_wasi(true)
-            .with_cache_disabled();
-        if let Some(fuel) = sandbox.fuel {
-            builder = builder.with_fuel_limit(fuel);
-        }
-
-        let capabilities = Arc::new(sandbox.capabilities.clone());
-
-        // host_log(level: i32, ptr: i32, len: i32) -> i32
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_log",
-                [ValType::I32, ValType::I32, ValType::I32],
-                [ValType::I32],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I32(host_log_impl(plugin, &services, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_kv_get(key_ptr: i64, key_len: i64, out: i64, cap: i64) -> i64
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_kv_get",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_kv_get_impl(plugin, &services, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_kv_set(key_ptr: i64, key_len: i64, val_ptr: i64, val_len: i64) -> i64
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_kv_set",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_kv_set_impl(plugin, &services, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_http(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_http",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_http_impl(plugin, &services, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_secret(name_ptr: i64, name_len: i64, out: i64, cap: i64) -> i64
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_secret",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_secret_impl(plugin, &services, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_spawn(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_spawn",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_spawn_impl(plugin, &services, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_require(cap_ptr: i64, cap_len: i64) -> i64
-        {
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_require",
-                [ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_require_impl(plugin, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_call_service(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_call_service",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_call_service_impl(
-                        plugin,
-                        &services,
-                        &capabilities,
-                        args,
-                    ));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_fs(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
-        {
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_fs",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_fs_impl(plugin, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_exec(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
-        {
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_exec",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_exec_impl(plugin, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_log_read(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_log_read",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] =
-                        Val::I64(host_log_read_impl(plugin, &services, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_system(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_system",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_system_impl(plugin, &services, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_list_services(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
-        {
-            let services = services.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_list_services",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_list_services_impl(plugin, &services, args));
-                    Ok(())
-                },
-            );
-        }
-
-        // host_ui(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64
-        {
-            let services = services.clone();
-            let capabilities = capabilities.clone();
-            builder = builder.with_function_in_namespace(
-                HOST_NAMESPACE,
-                "host_ui",
-                [ValType::I64, ValType::I64, ValType::I64, ValType::I64],
-                [ValType::I64],
-                UserData::new(()),
-                move |plugin: &mut CurrentPlugin,
-                      args: &[Val],
-                      results: &mut [Val],
-                      _user_data: UserData<()>| {
-                    results[0] = Val::I64(host_ui_impl(plugin, &services, &capabilities, args));
-                    Ok(())
-                },
-            );
-        }
-
-        let plugin = builder.build().map_err(|error| PluginError::Host {
-            operation: "instantiate",
-            message: error.to_string(),
-        })?;
-
-        Ok(Self {
-            plugin,
-            sandbox,
-            services,
-            manifest: None,
-        })
-    }
-
-    /// Call one export and translate a non-zero guest exit code back into
-    /// the typed [`PluginError`] variant the guest reported.
-    fn invoke(
-        &mut self,
-        export: &'static str,
-        input: &str,
-        tool: Option<&str>,
-    ) -> Result<Vec<u8>, PluginError> {
-        if !self.plugin.function_exists(export) {
-            return Err(PluginError::Host {
-                operation: export,
-                message: format!("plugin does not export `{export}`"),
-            });
-        }
-        match self
-            .plugin
-            .call_get_error_code::<&str, Vec<u8>>(export, input)
-        {
-            Ok(output) => Ok(output),
-            Err((error, code)) => Err(status_error(export, tool, code, error.to_string())),
-        }
+/// Whether a tool reached through [`RuntimeServices::call_service`] is one of
+/// the sensitive writes that must go through the core's two-step approval
+/// gate instead. The plugin service bridge has no way to show a confirmation
+/// or bind a token to the exact input, so it fails closed: the caller gets
+/// `ApprovalDenied` and the user performs the operation over HTTP (`/call`,
+/// `/plugins/*`, `/packages/*`) where the core mints and consumes the token.
+fn service_tool_requires_approval(service: &str, tool: &str) -> bool {
+    match service {
+        STORAGE_SERVICE => storage_tool_is_write(tool),
+        "ui" => matches!(tool, "ui.apply" | "ui.rollback"),
+        "plugin" => matches!(
+            tool,
+            "plugin.install"
+                | "plugin.uninstall"
+                | "plugin.enable"
+                | "plugin.disable"
+                | "plugin.reload"
+                | "plugin.rollback"
+        ),
+        "fs" => matches!(
+            tool,
+            "fs.write"
+                | "write"
+                | "fs.edit"
+                | "edit"
+                | "fs.mkdir"
+                | "mkdir"
+                | "fs.move"
+                | "move"
+                | "fs.copy"
+                | "copy"
+                | "fs.delete"
+                | "delete"
+                | "fs.export"
+                | "export"
+                | "fs.import"
+                | "import"
+        ),
+        _ => false,
     }
 }
 
-impl PluginInstance for WasmInstance {
-    fn manifest(&mut self) -> Result<Manifest, PluginError> {
-        if let Some(manifest) = &self.manifest {
-            return Ok(manifest.clone());
-        }
-        let bytes = self.invoke("plugin_manifest", "", None)?;
-        let text = String::from_utf8(bytes).map_err(|error| PluginError::Host {
-            operation: "plugin_manifest",
-            message: format!("manifest is not valid UTF-8: {error}"),
-        })?;
-        let manifest: Manifest =
-            serde_json::from_str(&text).map_err(|error| PluginError::Host {
-                operation: "plugin_manifest",
-                message: format!("invalid manifest JSON: {error}"),
-            })?;
-        self.manifest = Some(manifest.clone());
-        Ok(manifest)
-    }
-
-    fn load(&mut self) -> Result<(), PluginError> {
-        self.invoke("plugin_load", "", None)?;
-        Ok(())
-    }
-
-    fn start(&mut self) -> Result<(), PluginError> {
-        self.invoke("plugin_start", "", None)?;
-        Ok(())
-    }
-
-    fn stop(&mut self) -> Result<(), PluginError> {
-        self.invoke("plugin_stop", "", None)?;
-        Ok(())
-    }
-
-    fn call(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        // The guest envelope carries the input as JSON when it parses as
-        // JSON (the common case: tool arguments are JSON), and as a string
-        // otherwise, so binary-ish input still reaches the guest intact as
-        // text instead of being mangled by a lossy conversion.
-        let input_value = if input.is_empty() {
-            serde_json::Value::Null
-        } else {
-            serde_json::from_slice::<serde_json::Value>(input).unwrap_or_else(|_| {
-                serde_json::Value::String(String::from_utf8_lossy(input).into_owned())
-            })
-        };
-        let envelope = serde_json::json!({ "tool": tool, "input": input_value }).to_string();
-        self.invoke("plugin_call", &envelope, Some(tool))
-    }
-}
-
-/// [`RuntimeServices`] adapter over the host's built-in services.
-///
-/// `log`, `kv_get` and `kv_set` come from the builtins, `secret` from the
-/// configured secrets source, and `http` from a shared ureq client that only
-/// ever runs after `host_http` has already checked the plugin's `http:`
-/// grants (see [`http_agent`]). `call_service` routes through the
-/// [`ServiceBridge`] these services were built with. The approver stays
-/// deny-by-default: the builtins cannot approve anything, so a plugin asking
-/// for approval gets a typed refusal instead of silent success.
 pub struct BuiltinsServices {
     builtins: Builtins,
     bridge: ServiceBridge,
     ui_dir: Option<PathBuf>,
+    workspace: Arc<crate::workspace::Workspace>,
 }
 
 impl BuiltinsServices {
     /// Wrap the installed builtins, with an empty service bridge.
     pub fn new(builtins: Builtins) -> Self {
-        Self {
+        let storage = Arc::clone(&builtins.storage);
+        let services = Self {
             builtins,
             bridge: ServiceBridge::default(),
             ui_dir: None,
-        }
+            workspace: Arc::new(crate::workspace::Workspace::new(
+                std::env::current_dir()
+                    .unwrap_or_default()
+                    .join("workspace"),
+            )),
+        };
+        services
+            .bridge
+            .provide(STORAGE_SERVICE, Arc::new(NativeStorageService { storage }));
+        services
     }
 
     /// Serve `host_ui` operations out of `ui_dir` (`filesDir/ui`).
@@ -559,10 +118,32 @@ impl BuiltinsServices {
         self
     }
 
+    /// Serve `host_fs` workspace operations out of `workspace_dir`.
+    pub fn with_workspace_dir(mut self, workspace_dir: impl Into<PathBuf>) -> Self {
+        self.workspace = Arc::new(crate::workspace::Workspace::new(workspace_dir));
+        self
+    }
+
+    /// Install the destination used by `fs.export` (Android MediaStore).
+    pub fn with_export_sink(mut self, sink: Arc<dyn crate::workspace::ExportSink>) -> Self {
+        self.workspace.set_export_sink(sink);
+        self
+    }
+
+    /// The workspace root these services expose through `host_fs`.
+    pub fn workspace_root(&self) -> PathBuf {
+        self.workspace.root().to_path_buf()
+    }
+
     /// The bridge these services route `call_service` through; publish
     /// providers into it as they start.
     pub fn bridge(&self) -> ServiceBridge {
         self.bridge.clone()
+    }
+
+    /// The native SQLite store shared by this services object.
+    pub fn storage(&self) -> Arc<Storage> {
+        Arc::clone(&self.builtins.storage)
     }
 }
 
@@ -618,7 +199,7 @@ impl ServiceBridge {
 
 /// A [`ToolService`] backed by one running WASM instance.
 ///
-/// The instance sits behind a mutex because extism calls need `&mut self`
+/// The instance sits behind a mutex because plugin calls need `&mut self`
 /// while the bridge may be reached from any plugin at any time; a provider
 /// therefore serves one caller at a time, which matches the model endpoints
 /// it fronts.
@@ -656,34 +237,54 @@ impl RuntimeServices for BuiltinsServices {
     }
 
     fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
-        let Some(storage) = &self.builtins.storage else {
-            return Err(PluginError::Host {
+        self.builtins
+            .storage
+            .try_get(key)
+            .map(|value| value.map(String::into_bytes))
+            .map_err(|error| PluginError::Host {
                 operation: "kv_get",
-                message: "kv needs the built-in JSONL store, but config selects storage \
-                          backend \"sqlite\", where kv is served by the storage sidecar"
-                    .to_owned(),
-            });
-        };
-        Ok(storage.get(key).map(String::into_bytes))
+                message: error.to_string(),
+            })
     }
 
     fn kv_set(&self, key: &str, value: &[u8]) -> Result<(), PluginError> {
-        let Some(storage) = &self.builtins.storage else {
-            return Err(PluginError::Host {
-                operation: "kv_set",
-                message: "kv needs the built-in JSONL store, but config selects storage \
-                          backend \"sqlite\", where kv is served by the storage sidecar"
-                    .to_owned(),
-            });
-        };
         let text = std::str::from_utf8(value).map_err(|error| PluginError::Host {
             operation: "kv_set",
             message: format!("value for `{key}` is not valid UTF-8: {error}"),
         })?;
-        storage.set(key, text).map_err(|error| PluginError::Host {
-            operation: "kv_set",
-            message: error.to_string(),
-        })
+        self.builtins
+            .storage
+            .set(key, text)
+            .map_err(|error| PluginError::Host {
+                operation: "kv_set",
+                message: error.to_string(),
+            })
+    }
+
+    fn kv_delete(&self, key: &str) -> Result<(), PluginError> {
+        self.builtins
+            .storage
+            .remove(key)
+            .map_err(|error| PluginError::Host {
+                operation: "kv_delete",
+                message: error.to_string(),
+            })
+    }
+
+    fn kv_list(&self, prefix: &str) -> Result<Vec<(String, Vec<u8>)>, PluginError> {
+        self.builtins
+            .storage
+            .try_list(prefix)
+            .map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|(key, value)| (key, value.into_bytes()))
+                    .collect()
+            })
+            .map_err(|error| PluginError::Host {
+                operation: "kv_list",
+                message: error.to_string(),
+            })
     }
 
     fn secret(&self, name: &str) -> Result<Secret, PluginError> {
@@ -765,12 +366,67 @@ impl RuntimeServices for BuiltinsServices {
         })
     }
 
+    fn fs_request(
+        &self,
+        request: &[u8],
+        capabilities: &[kernel::Capability],
+    ) -> Result<Vec<u8>, PluginError> {
+        let parsed = serde_json::from_slice::<serde_json::Value>(request).ok();
+        let op = parsed
+            .as_ref()
+            .and_then(|value| {
+                value
+                    .get("op")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .or_else(
+                        || match value.get("mode").and_then(serde_json::Value::as_str) {
+                            Some("read") => Some("read".to_string()),
+                            Some("write") => Some("write".to_string()),
+                            _ => None,
+                        },
+                    )
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        let outcome = self.workspace.dispatch(request, capabilities);
+        if matches!(
+            op.as_str(),
+            "write" | "edit" | "mkdir" | "move" | "copy" | "delete" | "import" | "export"
+        ) {
+            let target = parsed
+                .as_ref()
+                .and_then(|value| {
+                    value
+                        .get("path")
+                        .or_else(|| value.get("from"))
+                        .and_then(serde_json::Value::as_str)
+                })
+                .unwrap_or("");
+            let target: String = target.chars().take(200).collect();
+            let message = match &outcome {
+                Ok(_) => format!("fs.{op} succeeded for `{target}`"),
+                Err(error) => format!("fs.{op} failed for `{target}`: {error}"),
+            };
+            let level = if outcome.is_ok() { "info" } else { "warn" };
+            let _ = self.builtins.log.write(level, &message);
+        }
+        outcome
+    }
+
     fn call_service(
         &self,
         service: &str,
         tool: &str,
         input: &[u8],
     ) -> Result<Vec<u8>, PluginError> {
+        // Fail closed for every sensitive write: service callers cannot
+        // bypass the core's two-step approval gate. HTTP `/call`, `/plugins/*`
+        // and `/packages/*` reach these operations through that gate instead.
+        if service_tool_requires_approval(service, tool) {
+            return Err(PluginError::ApprovalDenied {
+                action: format!("{tool} on the `{service}` service"),
+            });
+        }
         // The lock is dropped before the provider runs: a model request can
         // take a minute and must not block other bridge lookups.
         let provider = self.bridge.provider(service);
@@ -865,6 +521,152 @@ impl RuntimeServices for BuiltinsServices {
     }
 }
 
+/// Tools published by the native storage service.
+pub fn storage_tool_definitions() -> Vec<serde_json::Value> {
+    use serde_json::json;
+    vec![
+        json!({
+            "name": "storage.tools.list",
+            "description": "List the storage service tools.",
+            "input_schema": { "type": "object", "properties": {} },
+        }),
+        json!({
+            "name": "storage.get",
+            "description": "Read one value from the durable store by key.",
+            "input_schema": {
+                "type": "object",
+                "properties": { "key": { "type": "string" } },
+                "required": ["key"],
+            },
+        }),
+        json!({
+            "name": "storage.list",
+            "description": "List stored entries whose key starts with `prefix`, sorted by key.",
+            "input_schema": {
+                "type": "object",
+                "properties": { "prefix": { "type": "string" } },
+            },
+        }),
+        json!({
+            "name": "storage.put",
+            "description": "Write a string value under a key (requires approval).",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "key": { "type": "string" },
+                    "value": { "type": "string" },
+                },
+                "required": ["key", "value"],
+            },
+        }),
+        json!({
+            "name": "storage.delete",
+            "description": "Delete a key (requires approval).",
+            "input_schema": {
+                "type": "object",
+                "properties": { "key": { "type": "string" } },
+                "required": ["key"],
+            },
+        }),
+    ]
+}
+
+fn storage_operation(tool: &str) -> Option<&'static str> {
+    match tool {
+        "storage.tools.list" => Some("tools.list"),
+        "storage.get" => Some("get"),
+        "storage.list" => Some("list"),
+        "storage.put" | "storage.set" => Some("put"),
+        "storage.delete" | "storage.del" | "storage.remove" => Some("delete"),
+        _ => None,
+    }
+}
+
+/// Whether `tool` is a host-owned storage tool.
+pub fn is_storage_tool(tool: &str) -> bool {
+    storage_operation(tool).is_some()
+}
+
+/// Whether `tool` mutates the store and must pass the approval gate.
+pub fn storage_tool_is_write(tool: &str) -> bool {
+    matches!(storage_operation(tool), Some("put" | "delete"))
+}
+
+/// Dispatch one `storage.*` call against the native store. Shared by the
+/// service bridge and the HTTP router's host-tool fallback.
+pub fn call_storage_tool(
+    storage: &Storage,
+    tool: &str,
+    input: &[u8],
+) -> Result<Vec<u8>, PluginError> {
+    use serde_json::{Value, json};
+    let operation = storage_operation(tool).ok_or_else(|| PluginError::UnsupportedTool {
+        tool: tool.to_string(),
+    })?;
+    let args: Value = if input.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(tool, format!("invalid `{tool}` input: {error}"))
+        })?
+    };
+    let string_arg = |name: &str| -> Result<&str, PluginError> {
+        args.get(name).and_then(Value::as_str).ok_or_else(|| {
+            PluginError::invalid_input(tool, format!("`{tool}` needs a string `{name}`"))
+        })
+    };
+    let host_error = |error: storage_sqlite::SqliteError| PluginError::Host {
+        operation: "storage",
+        message: error.to_string(),
+    };
+    let result = match operation {
+        "tools.list" => json!({ "tools": storage_tool_definitions() }),
+        "get" => {
+            let key = string_arg("key")?;
+            match storage.try_get(key).map_err(host_error)? {
+                Some(value) => json!({ "found": true, "key": key, "value": value }),
+                None => json!({ "found": false, "key": key, "value": null }),
+            }
+        }
+        "list" => {
+            let prefix = args.get("prefix").and_then(Value::as_str).unwrap_or("");
+            let entries = storage.try_list(prefix).map_err(host_error)?;
+            let entries: Vec<Value> = entries
+                .into_iter()
+                .map(|(key, value)| json!({ "key": key, "value": value }))
+                .collect();
+            json!({ "prefix": prefix, "count": entries.len(), "entries": entries })
+        }
+        "put" => {
+            let key = string_arg("key")?;
+            let value = string_arg("value")?;
+            storage.set(key, value).map_err(host_error)?;
+            json!({ "ok": true, "key": key })
+        }
+        "delete" => {
+            let key = string_arg("key")?;
+            let existed = storage.try_get(key).map_err(host_error)?.is_some();
+            storage.remove(key).map_err(host_error)?;
+            json!({ "key": key, "deleted": existed })
+        }
+        _ => unreachable!("storage_operation only returns known operations"),
+    };
+    serde_json::to_vec(&result).map_err(|error| PluginError::Internal {
+        message: format!("encoding `{tool}` result: {error}"),
+    })
+}
+
+/// [`ToolService`] adapter around [`call_storage_tool`].
+struct NativeStorageService {
+    storage: Arc<Storage>,
+}
+
+impl ToolService for NativeStorageService {
+    fn call(&self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        call_storage_tool(&self.storage, tool, input)
+    }
+}
+
 /// The shared HTTP client behind [`RuntimeServices::http`].
 ///
 /// One agent for the whole process, so an agent loop calling the model
@@ -890,1068 +692,12 @@ fn http_agent() -> &'static ureq::Agent {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Guest → host functions
-// ---------------------------------------------------------------------------
-
-fn status_code(error: &PluginError) -> i32 {
-    let result: Result<Vec<u8>, PluginError> = Err(error.clone());
-    Status::from_result(&result) as i32
-}
-
-/// Turn a guest exit code + extism error message into a typed error.
-fn status_error(
-    operation: &'static str,
-    tool: Option<&str>,
-    code: i32,
-    message: String,
-) -> PluginError {
-    match code {
-        2 => PluginError::PermissionDenied {
-            capability: message,
-        },
-        3 => PluginError::UnsupportedTool {
-            tool: tool.unwrap_or_default().to_string(),
-        },
-        4 => PluginError::InvalidInput {
-            tool: tool.unwrap_or(operation).to_string(),
-            reason: message,
-        },
-        5 => PluginError::ApprovalDenied { action: message },
-        _ => PluginError::Host { operation, message },
-    }
-}
-
-fn granted(capabilities: &[Capability], needed: &Capability) -> bool {
-    capabilities
-        .iter()
-        .any(|held| plugin_sdk::allows(held, needed))
-}
-
-/// Set the guest-visible error message and return the positive status code.
-fn fail(plugin: &mut CurrentPlugin, code: i32, message: impl AsRef<str>) -> i32 {
-    let _ = plugin.set_error(message.as_ref());
-    code
-}
-
-/// Like [`fail`] for the negative-return imports: `-Status`.
-fn fail_neg(plugin: &mut CurrentPlugin, code: i32, message: impl AsRef<str>) -> i64 {
-    -(fail(plugin, code, message) as i64)
-}
-
-fn fail_plugin_error(plugin: &mut CurrentPlugin, error: &PluginError) -> i64 {
-    fail_neg(plugin, status_code(error), error_slot_message(error))
-}
-
-/// What a failure puts into the guest's error slot.
-///
-/// A [`PluginError::Host`] already reads "host function `op` failed: …",
-/// and the guest wraps whatever it reads back into its own typed error
-/// under the operation it called — carrying the inner message keeps the
-/// prefix from appearing twice on the way out to the CLI.
-fn error_slot_message(error: &PluginError) -> String {
-    match error {
-        PluginError::Host { message, .. } => message.clone(),
-        other => other.to_string(),
-    }
-}
-
-fn val_i64(value: &Val) -> i64 {
-    value
-        .i64()
-        .or_else(|| value.i32().map(i64::from))
-        .unwrap_or(0)
-}
-
-fn val_i32(value: &Val) -> i32 {
-    value
-        .i32()
-        .or_else(|| value.i64().map(|v| v as i32))
-        .unwrap_or(0)
-}
-
-fn level_from_code(code: i32) -> Option<LogLevel> {
-    match code {
-        0 => Some(LogLevel::Trace),
-        1 => Some(LogLevel::Debug),
-        2 => Some(LogLevel::Info),
-        3 => Some(LogLevel::Warn),
-        4 => Some(LogLevel::Error),
-        _ => None,
-    }
-}
-
-/// Read a guest `(ptr, len)` buffer, verifying that it describes an extism
-/// allocation (the PDK `Memory` contract) so a rogue guest cannot make the
-/// host read arbitrary offsets of its own linear memory.
-fn read_guest_bytes(plugin: &mut CurrentPlugin, ptr: u64, len: u64) -> Result<Vec<u8>, String> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    if ptr == 0 {
-        return Err("null guest pointer with a non-zero length".to_string());
-    }
-    let block_len = plugin
-        .memory_length(ptr)
-        .map_err(|error| error.to_string())?;
-    if block_len == 0 {
-        return Err(format!("invalid guest memory pointer {ptr}"));
-    }
-    if len > block_len {
-        return Err(format!(
-            "guest buffer length {len} exceeds the allocation of {block_len} bytes at {ptr}"
-        ));
-    }
-    let handle = MemoryHandle {
-        offset: ptr,
-        length: len,
-    };
-    let bytes = plugin
-        .memory_bytes(handle)
-        .map_err(|error| error.to_string())?;
-    Ok(bytes.to_vec())
-}
-
-fn read_guest_text(plugin: &mut CurrentPlugin, ptr: u64, len: u64) -> Result<String, String> {
-    let bytes = read_guest_bytes(plugin, ptr, len)?;
-    String::from_utf8(bytes).map_err(|error| format!("guest text is not valid UTF-8: {error}"))
-}
-
-/// Write the 16-byte `(offset: u64 LE, length: u64 LE)` pair at `out_ptr`.
-fn write_out_pair(
-    plugin: &mut CurrentPlugin,
-    out_ptr: u64,
-    offset: u64,
-    length: u64,
-) -> Result<(), String> {
-    if out_ptr == 0 {
-        return Err("null guest out pointer".to_string());
-    }
-    let handle = MemoryHandle {
-        offset: out_ptr,
-        length: 16,
-    };
-    let mut pair = [0u8; 16];
-    pair[..8].copy_from_slice(&offset.to_le_bytes());
-    pair[8..].copy_from_slice(&length.to_le_bytes());
-    let bytes = plugin
-        .memory_bytes_mut(handle)
-        .map_err(|error| format!("invalid guest out pointer {out_ptr}: {error}"))?;
-    bytes.copy_from_slice(&pair);
-    Ok(())
-}
-
-/// Write `payload` into a fresh guest allocation and describe it through
-/// the out pair at `out_ptr`.
-///
-/// Returns the number of bytes written (`>= 0`). When `cap` is too small,
-/// writes `(0, needed)` and returns `-needed` so the guest can grow its
-/// buffer and retry; magnitudes above 5 are therefore capacities, not
-/// status codes.
-fn write_guest_result(
-    plugin: &mut CurrentPlugin,
-    out_ptr: u64,
-    cap: u64,
-    payload: &[u8],
-) -> Result<i64, String> {
-    let needed = payload.len() as u64;
-    if needed > cap {
-        write_out_pair(plugin, out_ptr, 0, needed)?;
-        return Ok(-(needed as i64));
-    }
-    if payload.is_empty() {
-        write_out_pair(plugin, out_ptr, 0, 0)?;
-        return Ok(0);
-    }
-    let handle = plugin
-        .memory_alloc(needed)
-        .map_err(|error| error.to_string())?;
-    plugin
-        .memory_bytes_mut(handle)
-        .map_err(|error| error.to_string())?
-        .copy_from_slice(payload);
-    write_out_pair(plugin, out_ptr, handle.offset(), needed)?;
-    Ok(needed as i64)
-}
-fn host_log_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i32 {
-    let level_code = val_i32(&args[0]);
-    let ptr = val_i64(&args[1]) as u64;
-    let len = val_i64(&args[2]) as u64;
-    if !granted(capabilities, &Capability::Log) {
-        return fail(
-            plugin,
-            Status::PermissionDenied as i32,
-            "capability `log` was not granted",
-        );
-    }
-    let Some(level) = level_from_code(level_code) else {
-        return fail(plugin, Status::InvalidInput as i32, "invalid log level");
-    };
-    let message = match read_guest_text(plugin, ptr, len) {
-        Ok(message) => message,
-        Err(error) => return fail(plugin, Status::Error as i32, error),
-    };
-    match services.log(level, &message) {
-        Ok(()) => Status::Ok as i32,
-        Err(error) => fail(plugin, status_code(&error), error_slot_message(&error)),
-    }
-}
-
-fn host_kv_get_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
-    let key_ptr = val_i64(&args[0]) as u64;
-    let key_len = val_i64(&args[1]) as u64;
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    if !granted(capabilities, &Capability::Kv) {
-        return fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            "capability `kv` was not granted",
-        );
-    }
-    let key = match read_guest_text(plugin, key_ptr, key_len) {
-        Ok(key) => key,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    match services.kv_get(&key) {
-        Ok(Some(value)) => match write_guest_result(plugin, out_ptr, cap, &value) {
-            Ok(written) => written,
-            Err(error) => fail_neg(plugin, Status::Error as i32, error),
-        },
-        Ok(None) => match write_guest_result(plugin, out_ptr, cap, &[]) {
-            Ok(_) => 0,
-            Err(error) => fail_neg(plugin, Status::Error as i32, error),
-        },
-        Err(error) => fail_plugin_error(plugin, &error),
-    }
-}
-
-fn host_kv_set_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
-    let key_ptr = val_i64(&args[0]) as u64;
-    let key_len = val_i64(&args[1]) as u64;
-    let val_ptr = val_i64(&args[2]) as u64;
-    let val_len = val_i64(&args[3]) as u64;
-    if !granted(capabilities, &Capability::Kv) {
-        return fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            "capability `kv` was not granted",
-        );
-    }
-    let key = match read_guest_text(plugin, key_ptr, key_len) {
-        Ok(key) => key,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    let value = match read_guest_bytes(plugin, val_ptr, val_len) {
-        Ok(value) => value,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    match services.kv_set(&key, &value) {
-        Ok(()) => 0,
-        Err(error) => fail_plugin_error(plugin, &error),
-    }
-}
-
-/// Host extracted from an absolute URL (`scheme://host[:port]/...`).
-fn url_host(url: &str) -> Option<String> {
-    let authority = url.split("://").nth(1)?;
-    let authority = authority
-        .split(['/', '?', '#'])
-        .next()
-        .filter(|authority| !authority.is_empty())?;
-    let host = authority
-        .rsplit('@')
-        .next()?
-        .split(':')
-        .next()
-        .filter(|host| !host.is_empty())?;
-    Some(host.to_ascii_lowercase())
-}
-
-fn http_method(text: &str) -> Option<HttpMethod> {
-    match text.to_ascii_uppercase().as_str() {
-        "GET" => Some(HttpMethod::Get),
-        "POST" => Some(HttpMethod::Post),
-        "PUT" => Some(HttpMethod::Put),
-        "PATCH" => Some(HttpMethod::Patch),
-        "DELETE" => Some(HttpMethod::Delete),
-        _ => None,
-    }
-}
-
-fn host_http_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
-    let req_ptr = val_i64(&args[0]) as u64;
-    let req_len = val_i64(&args[1]) as u64;
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
-        Ok(bytes) => bytes,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                format!("expected a JSON http request: {error}"),
-            );
-        }
-    };
-    let Some(url) = request_json.get("url").and_then(serde_json::Value::as_str) else {
-        return fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            "http request needs a `url` string",
-        );
-    };
-    let url = url.to_string();
-    let method_text = request_json
-        .get("method")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("GET");
-    let Some(method) = http_method(method_text) else {
-        return fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            format!("unknown http method `{method_text}`"),
-        );
-    };
-    let mut headers_owned: Vec<(String, String)> = Vec::new();
-    if let Some(headers) = request_json.get("headers") {
-        let Some(object) = headers.as_object() else {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                "`headers` must be a JSON object",
-            );
-        };
-        for (name, value) in object {
-            let Some(value) = value.as_str() else {
-                return fail_neg(
-                    plugin,
-                    Status::InvalidInput as i32,
-                    format!("header `{name}` must be a string"),
-                );
-            };
-            headers_owned.push((name.clone(), value.to_string()));
-        }
-    }
-    // `body_base64` wins over the UTF-8 `body` when both are present.
-    let body: Vec<u8> = if let Some(encoded) = request_json
-        .get("body_base64")
-        .and_then(serde_json::Value::as_str)
-    {
-        match STANDARD.decode(encoded) {
-            Ok(body) => body,
-            Err(error) => {
-                return fail_neg(
-                    plugin,
-                    Status::InvalidInput as i32,
-                    format!("`body_base64` is not valid base64: {error}"),
-                );
-            }
-        }
-    } else {
-        request_json
-            .get("body")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default()
-            .as_bytes()
-            .to_vec()
-    };
-    let Some(host) = url_host(&url) else {
-        return fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            format!("`url` is not an absolute URL: {url}"),
-        );
-    };
-    if !capabilities
-        .iter()
-        .any(|held| plugin_sdk::allows_http(held, &host))
-    {
-        return fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            format!("capability `http:{host}` was not granted"),
-        );
-    }
-    let header_refs: Vec<(&str, &str)> = headers_owned
-        .iter()
-        .map(|(name, value)| (name.as_str(), value.as_str()))
-        .collect();
-    let request = HttpRequest {
-        method,
-        url: &url,
-        headers: &header_refs,
-        body: &body,
-    };
-    match services.http(request) {
-        Ok(response) => {
-            let headers: serde_json::Map<String, serde_json::Value> = response
-                .headers
-                .iter()
-                .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
-                .collect();
-            let payload = serde_json::json!({
-                "status": response.status,
-                "headers": headers,
-                "body_base64": STANDARD.encode(&response.body),
-            })
-            .to_string();
-            match write_guest_result(plugin, out_ptr, cap, payload.as_bytes()) {
-                Ok(written) => written,
-                Err(error) => fail_neg(plugin, Status::Error as i32, error),
-            }
-        }
-        Err(error) => fail_plugin_error(plugin, &error),
-    }
-}
-
-fn host_fs_impl(plugin: &mut CurrentPlugin, capabilities: &[Capability], args: &[Val]) -> i64 {
-    let req_ptr = val_i64(&args[0]) as u64;
-    let req_len = val_i64(&args[1]) as u64;
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
-        Ok(bytes) => bytes,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                format!("expected a JSON fs request: {error}"),
-            );
-        }
-    };
-    // The request JSON has: {"mode":"read"|"write","path":"...","content":...}
-    let mode = request_json
-        .get("mode")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("read");
-    let Some(path) = request_json.get("path").and_then(serde_json::Value::as_str) else {
-        return fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            "fs request needs a `path` string",
-        );
-    };
-    let path = path.to_string();
-    // Resolve relative paths against the host's CWD (the project root).
-    let abs_path = std::path::Path::new(&path);
-    let abs_path = if abs_path.is_absolute() {
-        abs_path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map(|cwd| cwd.join(abs_path))
-            .unwrap_or_else(|_| std::path::PathBuf::from(&path))
-    };
-    // Read is free within the project root (CWD); write needs `fs` capability.
-    match mode {
-        "read" => {
-            // Check: path must be under the project root (CWD).
-            let cwd = std::env::current_dir().unwrap_or_default();
-            let cwd_str = cwd.to_string_lossy().to_string();
-            let path_str = abs_path.to_string_lossy().to_string();
-            if !plugin_sdk::is_under(&path_str, &cwd_str) {
-                return fail_neg(
-                    plugin,
-                    Status::PermissionDenied as i32,
-                    format!("read `{path}` is outside the project root"),
-                );
-            }
-            // Read the file; fall back gracefully if it doesn't exist.
-            let content = std::fs::read(&abs_path);
-            let content = match content {
-                Ok(data) => data,
-                Err(_) => {
-                    match write_guest_result(plugin, out_ptr, cap, &[]) {
-                        Ok(_) => {}
-                        Err(error) => return fail_neg(plugin, Status::Error as i32, error),
-                    };
-                    return 0;
-                }
-            };
-            match write_guest_result(plugin, out_ptr, cap, &content) {
-                Ok(_written) => content.len() as i64,
-                Err(error) => fail_neg(plugin, Status::Error as i32, error),
-            }
-        }
-        "write" => {
-            // Write needs `fs` capability covering the absolute path.
-            let path_str = abs_path.to_string_lossy().to_string();
-            if !capabilities
-                .iter()
-                .any(|held| plugin_sdk::allows_fs(held, &path_str))
-            {
-                return fail_neg(
-                    plugin,
-                    Status::PermissionDenied as i32,
-                    format!("capability `fs:{}` was not granted", path_str),
-                );
-            }
-            let Some(content_b64) = request_json
-                .get("content")
-                .and_then(serde_json::Value::as_str)
-            else {
-                return fail_neg(
-                    plugin,
-                    Status::InvalidInput as i32,
-                    "fs write request needs a `content` string (base64)",
-                );
-            };
-            let content = match STANDARD.decode(content_b64) {
-                Ok(data) => data,
-                Err(error) => {
-                    return fail_neg(
-                        plugin,
-                        Status::InvalidInput as i32,
-                        format!("`content` is not valid base64: {error}"),
-                    );
-                }
-            };
-            // Write the file; parent directories are created if needed.
-            let result: i32 = {
-                if let Some(parent) = abs_path.parent() {
-                    let _ = std::fs::create_dir_all(parent);
-                }
-                match std::fs::write(&abs_path, &content) {
-                    Ok(()) => 0,
-                    Err(_) => -1,
-                }
-            };
-            match write_guest_result(plugin, out_ptr, cap, &[result as u8]) {
-                Ok(_written) => result as i64,
-                Err(error) => fail_neg(plugin, Status::Error as i32, error),
-            }
-        }
-        _ => fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            format!("unknown fs mode `{mode}`, expected `read` or `write`"),
-        ),
-    }
-}
-
-fn host_exec_impl(plugin: &mut CurrentPlugin, capabilities: &[Capability], args: &[Val]) -> i64 {
-    let req_ptr = val_i64(&args[0]) as u64;
-    let req_len = val_i64(&args[1]) as u64;
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
-        Ok(bytes) => bytes,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                format!("expected a JSON exec request: {error}"),
-            );
-        }
-    };
-    let Some(command) = request_json
-        .get("command")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            "exec request needs a `command` string",
-        );
-    };
-    let command = command.to_string();
-    let args_vec: Vec<String> = request_json
-        .get("args")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let cwd = request_json
-        .get("cwd")
-        .and_then(serde_json::Value::as_str)
-        .map(String::from);
-    // `Process` capability check: exec needs `process` capability.
-    if !capabilities
-        .iter()
-        .any(|held| plugin_sdk::allows(held, &Capability::Process))
-    {
-        return fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            "capability `process` was not granted",
-        );
-    }
-    // Execute the command.
-    let mut cmd = std::process::Command::new(&command);
-    cmd.args(&args_vec);
-    if let Some(ref work_dir) = cwd {
-        cmd.current_dir(work_dir);
-    }
-    let output = match cmd.output() {
-        Ok(out) => out,
-        Err(error) => {
-            return fail_neg(
-                plugin,
-                Status::Error as i32,
-                format!("exec failed: {error}"),
-            );
-        }
-    };
-    let result = serde_json::json!({
-        "status": output.status.code().unwrap_or(-1),
-        "stdout": String::from_utf8_lossy(&output.stdout),
-        "stderr": String::from_utf8_lossy(&output.stderr),
-    })
-    .to_string();
-    match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => result.len() as i64,
-        Err(error) => fail_neg(plugin, Status::Error as i32, error),
-    }
-}
-
-fn host_log_read_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
-    let req_ptr = val_i64(&args[0]) as u64;
-    let req_len = val_i64(&args[1]) as u64;
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
-        Ok(bytes) => bytes,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                format!("expected a JSON log_read request: {error}"),
-            );
-        }
-    };
-    let limit = request_json
-        .get("limit")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or(100) as usize;
-    // `Log` capability check: reading logs needs `log` capability.
-    if !capabilities
-        .iter()
-        .any(|held| plugin_sdk::allows(held, &Capability::Log))
-    {
-        return fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            "capability `log` was not granted",
-        );
-    }
-    // Read logs from the host's log store.
-    let entries = services.log_read(limit);
-    let result = serde_json::json!({
-        "entries": entries.iter().map(|e| serde_json::json!({
-            "level": e.level.as_str(),
-            "message": e.message,
-            "timestamp": e.timestamp,
-        })).collect::<Vec<_>>(),
-    })
-    .to_string();
-    match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => result.len() as i64,
-        Err(error) => fail_neg(plugin, Status::Error as i32, error),
-    }
-}
-
-/// `host_list_services`: the service roles the bridge publishes right now.
-///
-/// Discovery for an orchestrator (`agent`): answers
-/// `{"services":["model","store",...]}` so the guest can build its own
-/// tool catalog (`<service>.tools.list` through `call_service`) instead of
-/// the host pushing one in. Read-only, so no capability — the same rule
-/// `host_system` follows.
-fn host_list_services_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    args: &[Val],
-) -> i64 {
-    // args[0..2] are the ABI request (ptr/len, ignored: the list takes no
-    // input) plus the out pair.
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    let result = serde_json::json!({ "services": services.list_services() }).to_string();
-    match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => result.len() as i64,
-        Err(error) => fail_neg(plugin, Status::Error as i32, error),
-    }
-}
-
-/// `host_ui`: run one UI store operation for the `ui` plugin.
-///
-/// Request JSON: `{"op":"list"|"read"|"write"|"apply"|"rollback"|"status"|
-/// "reload","input":{...}}`. The `ui` capability is checked before the store
-/// is touched; the store itself confines every path to `<filesDir>/ui`.
-fn host_ui_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
-    let req_ptr = val_i64(&args[0]) as u64;
-    let req_len = val_i64(&args[1]) as u64;
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
-        Ok(bytes) => bytes,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                format!("expected a JSON ui request: {error}"),
-            );
-        }
-    };
-    if !capabilities
-        .iter()
-        .any(|held| plugin_sdk::allows(held, &Capability::Ui))
-    {
-        return fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            "capability `ui` was not granted",
-        );
-    }
-    let Some(operation) = request_json.get("op").and_then(serde_json::Value::as_str) else {
-        return fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            "ui request needs an `op` string",
-        );
-    };
-    let input = request_json
-        .get("input")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
-    let input_bytes = serde_json::to_vec(&input).unwrap_or_else(|_| b"{}".to_vec());
-    let result = match services.ui_op(operation, &input_bytes) {
-        Ok(result) => result,
-        Err(error) => {
-            let status = match &error {
-                PluginError::InvalidInput { .. } | PluginError::UnsupportedTool { .. } => {
-                    Status::InvalidInput
-                }
-                _ => Status::Error,
-            };
-            return fail_neg(plugin, status as i32, error.to_string());
-        }
-    };
-    match write_guest_result(plugin, out_ptr, cap, &result) {
-        Ok(_written) => result.len() as i64,
-        Err(error) => fail_neg(plugin, Status::Error as i32, error),
-    }
-}
-
-fn host_system_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    _capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
-    // args[0..2] are the ABI request (ptr/len) plus the out pair; system
-    // info takes no request payload, so only the out pair is consumed.
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    // System info is read-only; no capability needed.
-    let info = services.system_info();
-    let result = serde_json::json!({
-        "os": info.os,
-        "arch": info.arch,
-        "hostname": info.hostname,
-        "path_separator": info.path_separator,
-    })
-    .to_string();
-    match write_guest_result(plugin, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => result.len() as i64,
-        Err(error) => fail_neg(plugin, Status::Error as i32, error),
-    }
-}
-
-fn host_secret_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
-    let name_ptr = val_i64(&args[0]) as u64;
-    let name_len = val_i64(&args[1]) as u64;
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    if !granted(capabilities, &Capability::Secrets) {
-        return fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            "capability `secrets` was not granted",
-        );
-    }
-    let name = match read_guest_text(plugin, name_ptr, name_len) {
-        Ok(name) => name,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    match services.secret(&name) {
-        // The secret bytes go straight into guest memory; they are never
-        // logged or included in an error message on this path.
-        Ok(secret) => match write_guest_result(plugin, out_ptr, cap, secret.expose()) {
-            Ok(written) => written,
-            Err(error) => fail_neg(plugin, Status::Error as i32, error),
-        },
-        Err(error) => fail_plugin_error(plugin, &error),
-    }
-}
-
-fn host_spawn_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
-    let req_ptr = val_i64(&args[0]) as u64;
-    let req_len = val_i64(&args[1]) as u64;
-    // The out pair is part of the ABI even though no spawn can succeed
-    // today (see below); keep the arguments so the signature stays stable.
-    let _out_ptr = val_i64(&args[2]) as u64;
-    let _cap = val_i64(&args[3]) as u64;
-    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
-        Ok(bytes) => bytes,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    let request_json: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                format!("expected a JSON spawn request: {error}"),
-            );
-        }
-    };
-    let Some(program) = request_json
-        .get("program")
-        .and_then(serde_json::Value::as_str)
-    else {
-        return fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            "spawn request needs a `program` string",
-        );
-    };
-    let program = program.to_string();
-    let mut spawn_args: Vec<String> = Vec::new();
-    if let Some(args_value) = request_json.get("args") {
-        let Some(array) = args_value.as_array() else {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                "`args` must be an array of strings",
-            );
-        };
-        for arg in array {
-            let Some(arg) = arg.as_str() else {
-                return fail_neg(
-                    plugin,
-                    Status::InvalidInput as i32,
-                    "`args` must be an array of strings",
-                );
-            };
-            spawn_args.push(arg.to_string());
-        }
-    }
-    let cwd = request_json
-        .get("cwd")
-        .and_then(serde_json::Value::as_str)
-        .map(str::to_string);
-    if !granted(capabilities, &Capability::Process) {
-        return fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            "capability `process` was not granted",
-        );
-    }
-    // The approval is bound to a hash of the exact spawn request, the same
-    // rule the native `Context::spawn` uses.
-    let canonical = serde_json::json!({
-        "program": program,
-        "args": spawn_args,
-        "cwd": cwd,
-    })
-    .to_string();
-    let hash = Sha256::digest(canonical.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    let mut action = format!("spawn {program}");
-    if !spawn_args.is_empty() {
-        action.push(' ');
-        action.push_str(&spawn_args.join(" "));
-    }
-    match services.approve(&action, &hash) {
-        Ok(()) => fail_neg(
-            plugin,
-            Status::Error as i32,
-            "process spawn was approved but no executor is configured",
-        ),
-        Err(error) => fail_plugin_error(plugin, &error),
-    }
-}
-
-fn host_require_impl(plugin: &mut CurrentPlugin, capabilities: &[Capability], args: &[Val]) -> i64 {
-    let cap_ptr = val_i64(&args[0]) as u64;
-    let cap_len = val_i64(&args[1]) as u64;
-    let text = match read_guest_text(plugin, cap_ptr, cap_len) {
-        Ok(text) => text,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    // `Capability` deserialises from its manifest string spelling, which is
-    // exactly what the guest sends.
-    let needed: Capability = match serde_json::from_value(serde_json::Value::String(text.clone())) {
-        Ok(capability) => capability,
-        Err(_) => {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                format!("invalid capability `{text}`"),
-            );
-        }
-    };
-    if granted(capabilities, &needed) {
-        0
-    } else {
-        fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            format!("capability `{needed}` was not granted"),
-        )
-    }
-}
-
-/// `host_call_service`: route one tool call to another plugin.
-///
-/// The guest sends `{"service","tool","input" | "input_base64"}`; the
-/// `service:` capability gate runs before the bridge is touched, so a
-/// plugin can only reach roles its sandbox granted. The output comes back
-/// through the same out-pair convention as `host_kv_get`.
-fn host_call_service_impl(
-    plugin: &mut CurrentPlugin,
-    services: &Arc<dyn RuntimeServices>,
-    capabilities: &[Capability],
-    args: &[Val],
-) -> i64 {
-    let req_ptr = val_i64(&args[0]) as u64;
-    let req_len = val_i64(&args[1]) as u64;
-    let out_ptr = val_i64(&args[2]) as u64;
-    let cap = val_i64(&args[3]) as u64;
-    let bytes = match read_guest_bytes(plugin, req_ptr, req_len) {
-        Ok(bytes) => bytes,
-        Err(error) => return fail_neg(plugin, Status::InvalidInput as i32, error),
-    };
-    let request: serde_json::Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
-        Err(error) => {
-            return fail_neg(
-                plugin,
-                Status::InvalidInput as i32,
-                format!("expected a JSON service request: {error}"),
-            );
-        }
-    };
-    let Some(service) = request.get("service").and_then(serde_json::Value::as_str) else {
-        return fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            "service request needs a `service` string",
-        );
-    };
-    let Some(tool) = request.get("tool").and_then(serde_json::Value::as_str) else {
-        return fail_neg(
-            plugin,
-            Status::InvalidInput as i32,
-            "service request needs a `tool` string",
-        );
-    };
-    if !granted(capabilities, &Capability::Service(service.to_owned())) {
-        return fail_neg(
-            plugin,
-            Status::PermissionDenied as i32,
-            format!("capability `service:{service}` was not granted"),
-        );
-    }
-    // `input_base64` wins over the JSON `input`, same as `host_http`.
-    let input: Vec<u8> = if let Some(encoded) = request
-        .get("input_base64")
-        .and_then(serde_json::Value::as_str)
-    {
-        match STANDARD.decode(encoded) {
-            Ok(input) => input,
-            Err(error) => {
-                return fail_neg(
-                    plugin,
-                    Status::InvalidInput as i32,
-                    format!("`input_base64` is not valid base64: {error}"),
-                );
-            }
-        }
-    } else {
-        match request.get("input") {
-            Some(value) if !value.is_null() => value.to_string().into_bytes(),
-            _ => Vec::new(),
-        }
-    };
-    match services.call_service(service, tool, &input) {
-        Ok(output) => match write_guest_result(plugin, out_ptr, cap, &output) {
-            Ok(written) => written,
-            Err(error) => fail_neg(plugin, Status::Error as i32, error),
-        },
-        Err(error) => fail_plugin_error(plugin, &error),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use kernel::Capability;
+    use plugin_sdk::{Module, PluginRuntime, Sandbox};
 
     /// No-op services: everything denied except log/kv, which succeed
     /// silently (the real recording double is below for the hello test).
@@ -2345,6 +1091,212 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].0, "model.chat");
         assert_eq!(calls[0].1, br#"{"messages":[]}"#);
+    }
+
+    fn call_storage_json(
+        storage: &Storage,
+        tool: &str,
+        input: serde_json::Value,
+    ) -> Result<serde_json::Value, PluginError> {
+        let output = call_storage_tool(storage, tool, input.to_string().as_bytes())?;
+        Ok(serde_json::from_slice(&output).expect("storage reply is JSON"))
+    }
+
+    #[test]
+    fn storage_tools_cover_reads_writes_and_the_write_flag() {
+        let (services, _data) = call_service_services();
+        let storage = services.storage();
+
+        let listed = call_storage_json(&storage, "storage.tools.list", serde_json::json!({}))
+            .expect("tools.list");
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "storage.tools.list",
+                "storage.get",
+                "storage.list",
+                "storage.put",
+                "storage.delete",
+            ]
+        );
+
+        let put = call_storage_json(
+            &storage,
+            "storage.put",
+            serde_json::json!({ "key": "agent/1", "value": "one" }),
+        )
+        .expect("put");
+        assert_eq!(put, serde_json::json!({ "ok": true, "key": "agent/1" }));
+        call_storage_json(
+            &storage,
+            "storage.set",
+            serde_json::json!({ "key": "agent/2", "value": "two" }),
+        )
+        .expect("set alias");
+
+        let get = call_storage_json(
+            &storage,
+            "storage.get",
+            serde_json::json!({ "key": "agent/1" }),
+        )
+        .expect("get");
+        assert_eq!(
+            get,
+            serde_json::json!({ "found": true, "key": "agent/1", "value": "one" })
+        );
+        let missing = call_storage_json(
+            &storage,
+            "storage.get",
+            serde_json::json!({ "key": "agent/missing" }),
+        )
+        .expect("get missing");
+        assert_eq!(
+            missing,
+            serde_json::json!({ "found": false, "key": "agent/missing", "value": null })
+        );
+
+        let list = call_storage_json(
+            &storage,
+            "storage.list",
+            serde_json::json!({ "prefix": "agent/" }),
+        )
+        .expect("list");
+        assert_eq!(
+            list,
+            serde_json::json!({
+                "prefix": "agent/",
+                "count": 2,
+                "entries": [
+                    { "key": "agent/1", "value": "one" },
+                    { "key": "agent/2", "value": "two" },
+                ],
+            })
+        );
+
+        let deleted = call_storage_json(
+            &storage,
+            "storage.delete",
+            serde_json::json!({ "key": "agent/1" }),
+        )
+        .expect("delete");
+        assert_eq!(
+            deleted,
+            serde_json::json!({ "key": "agent/1", "deleted": true })
+        );
+        let again = call_storage_json(
+            &storage,
+            "storage.del",
+            serde_json::json!({ "key": "agent/1" }),
+        )
+        .expect("delete missing");
+        assert_eq!(
+            again,
+            serde_json::json!({ "key": "agent/1", "deleted": false })
+        );
+
+        assert!(is_storage_tool("storage.get"));
+        assert!(!is_storage_tool("store.products.list"));
+        for tool in [
+            "storage.put",
+            "storage.set",
+            "storage.delete",
+            "storage.del",
+        ] {
+            assert!(storage_tool_is_write(tool), "{tool} must ask for approval");
+        }
+        for tool in [
+            "storage.tools.list",
+            "storage.get",
+            "storage.list",
+            "store.products.create",
+        ] {
+            assert!(!storage_tool_is_write(tool), "{tool} must stay a read");
+        }
+
+        let error = call_storage_tool(&storage, "storage.get", b"{}").expect_err("get needs a key");
+        assert!(
+            matches!(error, PluginError::InvalidInput { .. }),
+            "expected InvalidInput, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn call_service_denies_storage_writes_and_allows_reads() {
+        let (services, _data) = call_service_services();
+        let read = services
+            .call_service("storage", "storage.get", br#"{"key":"answer"}"#)
+            .expect("reads pass through the native storage service");
+        let value: serde_json::Value = serde_json::from_slice(&read).expect("reply");
+        assert_eq!(value["found"], false);
+
+        let error = services
+            .call_service(
+                "storage",
+                "storage.put",
+                br#"{"key":"answer","value":"42"}"#,
+            )
+            .expect_err("service callers cannot bypass storage approvals");
+        assert!(
+            matches!(error, PluginError::ApprovalDenied { .. }),
+            "expected ApprovalDenied, got {error:?}"
+        );
+        assert_eq!(services.storage().get("answer"), None);
+
+        // The same fail-closed rule covers the other sensitive writes: a
+        // plugin cannot apply/roll back the UI or manage plugins through the
+        // service bridge, because no approval token can be bound there.
+        for (service, tool) in [
+            ("ui", "ui.apply"),
+            ("ui", "ui.rollback"),
+            ("plugin", "plugin.install"),
+            ("plugin", "plugin.uninstall"),
+            ("plugin", "plugin.enable"),
+            ("plugin", "plugin.disable"),
+            ("plugin", "plugin.reload"),
+            ("plugin", "plugin.rollback"),
+            ("fs", "fs.write"),
+            ("fs", "fs.edit"),
+            ("fs", "fs.mkdir"),
+            ("fs", "fs.move"),
+            ("fs", "fs.copy"),
+            ("fs", "fs.delete"),
+            ("fs", "fs.export"),
+            ("fs", "fs.import"),
+        ] {
+            let error = services
+                .call_service(service, tool, b"{}")
+                .expect_err("sensitive writes are refused on the service bridge");
+            assert!(
+                matches!(error, PluginError::ApprovalDenied { .. }),
+                "{service}/{tool}: expected ApprovalDenied, got {error:?}"
+            );
+        }
+        // Read-only UI/plugin diagnostics still pass the gate check (they
+        // fail later with a plain host error when no provider is published).
+        for (service, tool) in [
+            ("ui", "ui.read"),
+            ("plugin", "plugin.invoke"),
+            ("fs", "fs.list"),
+            ("fs", "fs.read"),
+            ("fs", "fs.content"),
+            ("fs", "fs.stat"),
+            ("fs", "fs.search"),
+            ("fs", "fs.tools.list"),
+        ] {
+            let error = services
+                .call_service(service, tool, b"{}")
+                .expect_err("no provider is published in this fixture");
+            assert!(
+                !matches!(error, PluginError::ApprovalDenied { .. }),
+                "{service}/{tool}: reads must not be refused as approvals, got {error:?}"
+            );
+        }
     }
 
     #[test]

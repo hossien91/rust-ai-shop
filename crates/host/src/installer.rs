@@ -95,6 +95,13 @@ pub struct InstallOptions {
     /// directory the digest is [`hash_dir`]; for an archive or URL it is the
     /// SHA-256 of the archive bytes, exactly what `sha256sum file` prints.
     pub verify: Option<Sha256>,
+    /// Keep the replaced plugin directory instead of deleting it after an
+    /// overwrite, and report its path in [`Installed::backup`]. The caller
+    /// owns the backup and can move or remove it afterwards.
+    pub keep_backup: bool,
+    /// Refuse sidecar (`[sidecar]`) bundles; the server/router path only
+    /// runs WASM plugins from Phase 18 on.
+    pub wasm_only: bool,
 }
 
 impl InstallOptions {
@@ -111,6 +118,16 @@ impl InstallOptions {
         self.verify = Some(digest);
         self
     }
+
+    pub fn keep_backup(mut self, keep: bool) -> Self {
+        self.keep_backup = keep;
+        self
+    }
+
+    pub fn wasm_only(mut self, wasm_only: bool) -> Self {
+        self.wasm_only = wasm_only;
+        self
+    }
 }
 
 /// What an install produced.
@@ -119,6 +136,8 @@ pub struct Installed {
     pub id: PluginId,
     pub path: PathBuf,
     pub version: Version,
+    /// The previous plugin directory when an overwrite kept it.
+    pub backup: Option<PathBuf>,
 }
 
 /// Hash arbitrary bytes (an archive, a manifest, a file).
@@ -205,7 +224,7 @@ pub fn install_from_dir_with(
         let found = hash_dir(&content)?;
         ensure_digest(expected, found)?;
     }
-    staging.commit(&manifest, options.overwrite)
+    staging.commit(&manifest, options)
 }
 
 /// Install a plugin from a `.zip` or `.tar.gz` file.
@@ -243,7 +262,7 @@ pub fn install_from_archive_bytes(
     let content = staging.path().join("plugin");
     fs::rename(&root, &content).map_err(|source| io_error(&root, source))?;
     drop(unpack);
-    staging.commit(&manifest, options.overwrite)
+    staging.commit(&manifest, options)
 }
 
 /// Download a `.zip`/`.tar.gz` from `url` and install it.
@@ -549,11 +568,16 @@ impl Staging {
     }
 
     /// Swap the staged `plugin` directory into `plugins_dir/<id>`.
-    fn commit(self, manifest: &Manifest, overwrite: bool) -> Result<Installed, HostError> {
+    fn commit(self, manifest: &Manifest, options: &InstallOptions) -> Result<Installed, HostError> {
+        if options.wasm_only && manifest.sidecar.is_some() {
+            return Err(HostError::SidecarNotAllowed {
+                plugin: manifest.id.to_string(),
+            });
+        }
         let target = self.plugins_dir.join(manifest.id.as_str());
         let content = self.directory.join("plugin");
         let exists = target.exists();
-        if exists && !overwrite {
+        if exists && !options.overwrite {
             return Err(HostError::AlreadyInstalled {
                 id: manifest.id.to_string(),
                 path: target,
@@ -572,7 +596,9 @@ impl Staging {
             }
             return Err(io_error(&content, source));
         }
-        if let Some(backup) = backup {
+        if !options.keep_backup
+            && let Some(backup) = &backup
+        {
             // The new version is in place; a leftover backup is only junk.
             let _ = fs::remove_dir_all(backup);
         }
@@ -580,6 +606,7 @@ impl Staging {
             id: manifest.id.clone(),
             path: target,
             version: manifest.version.clone(),
+            backup: if options.keep_backup { backup } else { None },
         })
     }
 }

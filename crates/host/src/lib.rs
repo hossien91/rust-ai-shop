@@ -9,6 +9,8 @@
 pub mod bootstrap;
 pub mod builtin;
 pub mod config;
+pub mod core_host;
+pub mod core_store;
 pub mod diagnostics;
 pub mod history;
 pub mod installer;
@@ -22,6 +24,7 @@ pub mod tls_http;
 pub mod tool_fs;
 pub mod trust;
 pub mod ui_store;
+pub mod workspace;
 
 use std::{
     fs,
@@ -94,6 +97,8 @@ pub enum HostError {
     AlreadyInstalled { id: String, path: PathBuf },
     #[error("config selects storage backend `sqlite` but no plugin in {path} provides `storage`")]
     MissingStorageProvider { path: PathBuf },
+    #[error("plugin `{plugin}` uses the sidecar runtime; only WASM plugins are supported here")]
+    SidecarNotAllowed { plugin: String },
     #[error("plugin `{0}` is not installed")]
     NotInstalled(String),
     #[error("no {file} in the archive root or its top-level directory ({path})")]
@@ -196,47 +201,30 @@ pub fn discover(root: &Path) -> Result<Vec<DiscoveredPlugin>, HostError> {
     Ok(plugins)
 }
 
-/// Which storage provider may exist, per `config.storage.backend`.
+/// Keep discovered plugins from claiming the host-owned `storage` service.
 ///
-/// * `jsonl` — the bootstrap's built-in store owns `storage`, so a
-///   discovered plugin promising the same service is skipped with a note
-///   on stderr (registering it would fail with `ServiceAlreadyProvided`).
-/// * `sqlite` — the storage sidecar owns `storage`; at least one
-///   discovered plugin must promise it, otherwise the configuration
-///   cannot be honoured and this is [`HostError::MissingStorageProvider`].
+/// Since Phase 18 storage is always native SQLite, regardless of whether the
+/// config says `sqlite` or the legacy alias `jsonl`. A discovered provider
+/// promising `storage` (the old sidecar) is skipped with a note on stderr,
+/// exactly like a conflicting plugin, because the bootstrap already owns the
+/// service.
 pub fn apply_storage_backend(
     discovered: Vec<DiscoveredPlugin>,
-    backend: crate::config::StorageBackend,
-    plugins: &Path,
+    _backend: crate::config::StorageBackend,
+    _plugins: &Path,
 ) -> Result<Vec<DiscoveredPlugin>, HostError> {
-    match backend {
-        crate::config::StorageBackend::Jsonl => {
-            let mut kept = Vec::with_capacity(discovered.len());
-            for plugin in discovered {
-                if plugin.manifest.provides.contains_key("storage") {
-                    eprintln!(
-                        "note: `{}` provides `storage` but config selects storage backend \
-                         `jsonl` (the bootstrap provides it); skipped",
-                        plugin.manifest.id
-                    );
-                    continue;
-                }
-                kept.push(plugin);
-            }
-            Ok(kept)
+    let mut kept = Vec::with_capacity(discovered.len());
+    for plugin in discovered {
+        if plugin.manifest.provides.contains_key("storage") {
+            eprintln!(
+                "note: `{}` provides `storage` but the native SQLite store owns it; skipped",
+                plugin.manifest.id
+            );
+            continue;
         }
-        crate::config::StorageBackend::Sqlite => {
-            if !discovered
-                .iter()
-                .any(|plugin| plugin.manifest.provides.contains_key("storage"))
-            {
-                return Err(HostError::MissingStorageProvider {
-                    path: plugins.to_path_buf(),
-                });
-            }
-            Ok(discovered)
-        }
+        kept.push(plugin);
     }
+    Ok(kept)
 }
 
 /// Register every discovered plugin. Capabilities are not granted here: the

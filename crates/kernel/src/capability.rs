@@ -17,6 +17,9 @@ pub enum Capability {
     Log,
     /// Keep small values in the host key-value store.
     Kv,
+    /// Read and write durable records through the host storage API (Phase
+    /// 18); `kv` grants remain accepted as the legacy spelling.
+    Storage,
     /// Talk HTTP to the listed hosts only.
     Http(Vec<String>),
     /// Read and write files under the listed roots only.
@@ -53,6 +56,7 @@ impl Capability {
         match (kind.trim(), rest.is_empty()) {
             ("log", _) => Ok(Self::Log),
             ("kv", _) => Ok(Self::Kv),
+            ("storage", _) => Ok(Self::Storage),
             ("secrets", _) => Ok(Self::Secrets),
             ("process", _) => Ok(Self::Process),
             ("http", false) => Ok(Self::Http(list())),
@@ -70,6 +74,7 @@ impl fmt::Display for Capability {
         match self {
             Self::Log => f.write_str("log"),
             Self::Kv => f.write_str("kv"),
+            Self::Storage => f.write_str("storage"),
             Self::Http(hosts) => write!(f, "http:{}", hosts.join(",")),
             Self::Fs(roots) => write!(f, "fs:{}", roots.join(",")),
             Self::Listen(endpoints) => write!(f, "listen:{}", endpoints.join(",")),

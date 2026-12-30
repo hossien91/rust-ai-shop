@@ -1,0 +1,15 @@
+[package]
+name = "raishop-core"
+description = "Updatable brain crate for rust-ai-shop, shipped as core.wasm"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+
+[lib]
+name = "raishop_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+serde = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+base64 = "0.23.1"

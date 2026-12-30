@@ -21,6 +21,9 @@ pub fn allows(granted: &Capability, requested: &Capability) -> bool {
         (Capability::Service(_), Capability::Service(name)) => allows_service(granted, name),
         (Capability::Log, Capability::Log)
         | (Capability::Kv, Capability::Kv)
+        | (Capability::Kv, Capability::Storage)
+        | (Capability::Storage, Capability::Kv)
+        | (Capability::Storage, Capability::Storage)
         | (Capability::Secrets, Capability::Secrets)
         | (Capability::Process, Capability::Process)
         | (Capability::Ui, Capability::Ui) => true,
