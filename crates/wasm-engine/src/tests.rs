@@ -577,7 +577,8 @@ fn core_engine_routes_and_bridges_host_calls() {
 #[test]
 fn core_engine_rejects_a_foreign_abi_version() {
     let error = CoreEngine::new(&bare_core_wat(2, 0, 0), Arc::new(FakeCoreHost::default()))
-        .expect_err("ABI 2 must be refused");
+        .err()
+        .expect("ABI 2 must be refused");
     assert!(
         error.to_string().contains("ABI version 2"),
         "expected an ABI version error, got {error}"

@@ -173,7 +173,7 @@ fn add(
     results: &[ValType],
     handler: fn(&mut Caller<'_, HostState>, &[Val]) -> i64,
 ) -> wasmtime::Result<()> {
-    let ty = FuncType::new(engine, params.iter().copied(), results.iter().copied());
+    let ty = FuncType::new(engine, params.iter().cloned(), results.iter().cloned());
     linker.func_new(HOST_NAMESPACE, name, ty, move |mut caller, args, out| {
         out[0] = Val::I64(handler(&mut caller, args));
         Ok(())

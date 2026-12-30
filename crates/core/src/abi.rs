@@ -110,11 +110,9 @@ fn read_input(ptr: i32, len: i32) -> Option<Vec<u8>> {
     ARENA.with(|arena| {
         for buffer in arena.borrow().iter() {
             let base = buffer.as_ptr() as usize;
-            if start >= base {
+            if start >= base && end - base <= buffer.len() {
                 let offset = start - base;
-                if offset.checked_add(len)? <= buffer.len() {
-                    return Some(buffer[offset..offset + len].to_vec());
-                }
+                return Some(buffer[offset..end - base].to_vec());
             }
         }
         None

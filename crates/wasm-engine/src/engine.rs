@@ -254,7 +254,7 @@ impl WasmPlugin {
             .or_else(|| instance.get_func(&mut store, "_initialize"));
         if let Some(init) = init {
             let ty: FuncType = init.ty(&store);
-            if ty.params().is_empty() && ty.results().is_empty() {
+            if ty.params().next().is_none() && ty.results().next().is_none() {
                 store.set_fuel(budget).map_err(instantiate_error)?;
                 let deadline = arm_deadline(&mut store, timeout);
                 init.call(&mut store, &[], &mut [])
@@ -283,7 +283,7 @@ impl WasmPlugin {
         let instance = self.instance;
         let Some(func) = instance.get_func(&mut self.store, export).filter(|func| {
             let ty = func.ty(&self.store);
-            ty.params().is_empty()
+            ty.params().next().is_none()
                 && match ty.results().len() {
                     0 => true,
                     1 => matches!(ty.results().next(), Some(ValType::I32)),
