@@ -1002,7 +1002,7 @@ fn host_exec_impl(caller: &mut Caller<'_, HostState>, args: &[Val]) -> i64 {
     })
     .to_string();
     match write_guest_result(caller, &kernel, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => result.len() as i64,
+        Ok(written) => written,
         Err(error) => fail_neg(caller, &kernel, STATUS_ERROR, &error),
     }
 }
@@ -1063,7 +1063,7 @@ fn host_log_read_impl(caller: &mut Caller<'_, HostState>, args: &[Val]) -> i64 {
     })
     .to_string();
     match write_guest_result(caller, &kernel, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => result.len() as i64,
+        Ok(written) => written,
         Err(error) => fail_neg(caller, &kernel, STATUS_ERROR, &error),
     }
 }
@@ -1090,7 +1090,7 @@ fn host_list_services_impl(caller: &mut Caller<'_, HostState>, args: &[Val]) -> 
     let services = caller.data().services.clone();
     let result = serde_json::json!({ "services": services.list_services() }).to_string();
     match write_guest_result(caller, &kernel, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => result.len() as i64,
+        Ok(written) => written,
         Err(error) => fail_neg(caller, &kernel, STATUS_ERROR, &error),
     }
 }
@@ -1166,7 +1166,7 @@ fn host_ui_impl(caller: &mut Caller<'_, HostState>, args: &[Val]) -> i64 {
         }
     };
     match write_guest_result(caller, &kernel, out_ptr, cap, &result) {
-        Ok(_written) => result.len() as i64,
+        Ok(written) => written,
         Err(error) => fail_neg(caller, &kernel, STATUS_ERROR, &error),
     }
 }
@@ -1194,7 +1194,7 @@ fn host_system_impl(caller: &mut Caller<'_, HostState>, args: &[Val]) -> i64 {
     })
     .to_string();
     match write_guest_result(caller, &kernel, out_ptr, cap, result.as_bytes()) {
-        Ok(_written) => result.len() as i64,
+        Ok(written) => written,
         Err(error) => fail_neg(caller, &kernel, STATUS_ERROR, &error),
     }
 }

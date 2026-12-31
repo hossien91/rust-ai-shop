@@ -3584,6 +3584,15 @@ function logsLevel(level) {
   return { label: "اطلاع", tone: "" };
 }
 
+function logsLine(entry) {
+  const level = logsLevel(entry && entry.level);
+  const timestamp = String((entry && entry.timestamp) || "");
+  const message = String((entry && entry.message) || "");
+  return [timestamp, "[" + level.label + "]", message]
+    .filter((part) => part)
+    .join(" ");
+}
+
 /*
  * The host log viewer: reads `GET /logs?limit=N` (the `tool-logs` plugin's
  * route over host.log.jsonl) and shows the newest events first. A missing
@@ -3595,6 +3604,8 @@ function LogsPage() {
   const [limit, setLimit] = useState(100);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const [copied, setCopied] = useState("");
+  const copiedTimer = useRef(null);
 
   const load = useCallback(async (count) => {
     setLoading(true);
@@ -3613,7 +3624,7 @@ function LogsPage() {
       setError(
         "خواندن لاگ‌ها ناموفق بود: " +
           errorMessage(caught) +
-          " — پلاگین tool-logs باید نصب و فعال باشد.",
+          " — اگر پلاگین tool-logs نصب نیست، آن را از بسته‌ها نصب یا فعال کنید.",
       );
     } finally {
       setLoading(false);
@@ -3624,7 +3635,29 @@ function LogsPage() {
     load(limit);
   }, [load, limit]);
 
+  useEffect(
+    () => () => {
+      if (copiedTimer.current) clearTimeout(copiedTimer.current);
+    },
+    [],
+  );
+
+  const copyLog = async (key, text) => {
+    const ok = await copyText(text);
+    if (!ok) {
+      setError("کپی متن لاگ ممکن نشد.");
+      return;
+    }
+    setCopied(key);
+    if (copiedTimer.current) clearTimeout(copiedTimer.current);
+    copiedTimer.current = setTimeout(() => {
+      setCopied("");
+      copiedTimer.current = null;
+    }, 1500);
+  };
+
   const ordered = [...entries].reverse();
+  const copyLabel = (key, label) => (copied === key ? "کپی شد" : label);
 
   return html`
     <div class="stack" data-testid="logs-page">
@@ -3655,6 +3688,14 @@ function LogsPage() {
             >
               ${loading ? "در حال خواندن…" : "به‌روزرسانی"}
             </button>
+            <button
+              type="button"
+              class="btn btn-small"
+              disabled=${loading || ordered.length === 0}
+              onClick=${() => copyLog("all", ordered.map(logsLine).join("\n"))}
+            >
+              ${copyLabel("all", "کپی همه")}
+            </button>
           </div>
         </div>
         <p class="muted small">
@@ -3683,6 +3724,23 @@ function LogsPage() {
                         <span class="log-time" dir="ltr">
                           ${logsFormatTime(entry.timestamp)}
                         </span>
+                        <button
+                          type="button"
+                          class=${"copy-btn log-copy" +
+                          (copied === "row:" + index ? " copied" : "")}
+                          aria-label=${copyLabel(
+                            "row:" + index,
+                            "کپی این لاگ",
+                          )}
+                          title=${copyLabel("row:" + index, "کپی")}
+                          onClick=${() =>
+                            copyLog("row:" + index, logsLine(entry))}
+                        >
+                          <${Icon}
+                            name=${copied === "row:" + index ? "check" : "copy"}
+                            size=${12}
+                          />
+                        </button>
                       </div>
                       <div class="log-message">
                         ${String(entry.message || "")}

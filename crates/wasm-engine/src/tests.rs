@@ -48,6 +48,20 @@ impl RuntimeServices for RecordingServices {
         Ok(())
     }
 
+    fn log_read(&self, limit: usize) -> Vec<plugin_sdk::LogEntry> {
+        self.logs
+            .lock()
+            .expect("log mutex")
+            .iter()
+            .take(limit)
+            .map(|(level, message)| plugin_sdk::LogEntry {
+                level: *level,
+                message: message.clone(),
+                timestamp: "2026-01-01T00:00:00Z".to_string(),
+            })
+            .collect()
+    }
+
     fn secret(&self, name: &str) -> Result<Secret, PluginError> {
         Err(PluginError::Host {
             operation: "secret",
@@ -367,6 +381,108 @@ fn stale_error_slot_on_success_is_ignored() {
     instance
         .call("test", b"{}")
         .expect("a stale error slot must not fail a successful call");
+}
+
+/// Guest that asks `host_log_read` for the log with an 8-byte out buffer.
+/// The host must answer `-needed` so the guest can retry with a buffer of
+/// that size; if it answers `+needed` the pair at `out` still holds
+/// `(0, needed)` and the guest reads zeros instead of the JSON payload.
+fn log_read_capacity_wat() -> Vec<u8> {
+    wat::parse_str(
+        r#"
+        (module
+            (import "extism:host/env" "alloc" (func $alloc (param i64) (result i64)))
+            (import "extism:host/env" "load_u8" (func $load_u8 (param i64) (result i32)))
+            (import "extism:host/env" "output_set" (func $output_set (param i64 i64)))
+            (import "extism:host/env" "store_u8" (func $store_u8 (param i64 i32)))
+            (import "extism:host/user" "host_log_read"
+                (func $host_log_read (param i64 i64 i64 i64) (result i64)))
+            (memory (export "memory") 1)
+            (func $load_u64 (param $ptr i64) (result i64)
+                (local $i i64) (local $value i64)
+                (block $done
+                    (loop $next
+                        (br_if $done (i64.ge_u (local.get $i) (i64.const 8)))
+                        (local.set $value
+                            (i64.or
+                                (local.get $value)
+                                (i64.shl
+                                    (i64.extend_i32_u
+                                        (call $load_u8
+                                            (i64.add (local.get $ptr) (local.get $i))))
+                                    (i64.mul (local.get $i) (i64.const 8)))))
+                        (local.set $i (i64.add (local.get $i) (i64.const 1)))
+                        (br $next)))
+                (local.get $value))
+            (func (export "plugin_manifest") (result i32) (i32.const 0))
+            (func (export "plugin_load") (result i32) (i32.const 0))
+            (func (export "plugin_start") (result i32) (i32.const 0))
+            (func (export "plugin_stop") (result i32) (i32.const 0))
+            (func (export "plugin_call") (result i32)
+                (local $req i64) (local $out i64) (local $rc i64)
+                (local $needed i64) (local $payload i64)
+                ;; {"limit":5}
+                (local.set $req (call $alloc (i64.const 11)))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 0)) (i32.const 123))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 1)) (i32.const 34))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 2)) (i32.const 108))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 3)) (i32.const 105))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 4)) (i32.const 109))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 5)) (i32.const 105))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 6)) (i32.const 116))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 7)) (i32.const 34))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 8)) (i32.const 58))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 9)) (i32.const 53))
+                (call $store_u8 (i64.add (local.get $req) (i64.const 10)) (i32.const 125))
+                (local.set $out (call $alloc (i64.const 16)))
+                ;; Too-small buffer: the answer must be a negative capacity hint.
+                (local.set $rc
+                    (call $host_log_read
+                        (local.get $req) (i64.const 11)
+                        (local.get $out) (i64.const 8)))
+                (if (i64.ge_s (local.get $rc) (i64.const 0))
+                    (then (return (i32.const 1))))
+                (local.set $needed (i64.sub (i64.const 0) (local.get $rc)))
+                ;; Retry with the requested capacity: full JSON payload.
+                (local.set $rc
+                    (call $host_log_read
+                        (local.get $req) (i64.const 11)
+                        (local.get $out) (local.get $needed)))
+                (if (i64.ne (local.get $rc) (local.get $needed))
+                    (then (return (i32.const 2))))
+                (local.set $payload (call $load_u64 (local.get $out)))
+                (if (i32.ne (call $load_u8 (local.get $payload)) (i32.const 123))
+                    (then (return (i32.const 3))))
+                (call $output_set (local.get $payload) (local.get $rc))
+                (i32.const 0))
+        )
+        "#,
+    )
+    .expect("valid log_read capacity guest WAT")
+}
+
+#[test]
+fn log_read_answers_a_capacity_hint_when_the_out_buffer_is_too_small() {
+    let services = Arc::new(RecordingServices::default());
+    services
+        .logs
+        .lock()
+        .expect("log mutex")
+        .push((LogLevel::Info, "x".repeat(80)));
+    let mut instance = instantiate(
+        log_read_capacity_wat(),
+        Sandbox::new("")
+            .with_capability(Capability::Log)
+            .with_fuel(1_000_000),
+        services,
+    )
+    .expect("instantiate");
+    let output = instance
+        .call("logs.read", br#"{"limit":5}"#)
+        .expect("host_log_read must return -needed first, then the payload");
+    let value: serde_json::Value =
+        serde_json::from_slice(&output).expect("the host log JSON must reach the guest");
+    assert_eq!(value["entries"][0]["message"], "x".repeat(80));
 }
 
 #[test]

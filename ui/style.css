@@ -1557,6 +1557,7 @@ button { cursor: pointer; }
   gap: 8px;
   flex-wrap: wrap;
 }
+.log-meta .log-copy { margin-inline-start: auto; }
 .log-time {
   color: var(--muted);
   font-size: 11px;
