@@ -355,6 +355,7 @@ pub const BAKED_MODELS: &[&str] = &[
     "hy4-flash-free",
     "muse-ember-1.1-free",
     "flint-v1.1-free",
+    "crux-alpha-free",
 ];
 
 /// KV key holding the models chosen for the chat picker and the manually
@@ -1178,19 +1179,18 @@ impl<C: Context> ZenProxyPlugin<C> {
     }
 
     /// The next model to try after `current` failed: the next entry of the
-    /// saved chat-picker selection when there is one, otherwise the next
-    /// baked model not tried yet. `current` again when the chain is
-    /// exhausted (the attempt cap still bounds the loop).
+    /// saved chat-picker selection, then the remaining baked models not tried
+    /// yet. `current` again when the chain is exhausted (the attempt cap
+    /// still bounds the loop). Falling back to the baked catalog keeps a chat
+    /// usable when the only selected model was a deprecated custom id.
     fn next_model(&mut self, current: &str, tried: &[String]) -> String {
-        let models: Vec<String> = match self.stored_selection() {
-            Some(selection) if !selection.selected.is_empty() => selection.selected,
-            _ => BAKED_MODELS
-                .iter()
-                .map(|model| (*model).to_string())
-                .collect(),
-        };
-        models
+        let selected = self
+            .stored_selection()
+            .map(|selection| selection.selected)
+            .unwrap_or_default();
+        selected
             .into_iter()
+            .chain(BAKED_MODELS.iter().map(|model| (*model).to_string()))
             .find(|model| !tried.contains(model) && model.as_str() != current)
             .unwrap_or_else(|| current.to_string())
     }
@@ -1303,11 +1303,14 @@ impl<C: Context> ZenProxyPlugin<C> {
 
             attempts += 1;
             tried.push(current.clone());
-            // Upstream's fallback triggers: rate limit, server error, or a
-            // model the free tier reports unavailable (a stale 400 whose
-            // body says so). A plain 400 is a bad request, not a fallback.
+            // Upstream's fallback triggers: rate limit, server error, a
+            // deprecated model (410 `ModelDeprecated`, e.g. a manually added
+            // custom id that no longer exists), or a model the free tier
+            // reports unavailable (a stale 400 whose body says so). A plain
+            // 400 is a bad request, not a fallback.
             let retryable = response.status == 429
                 || response.status >= 500
+                || response.status == 410
                 || (response.status == 400 && body_hint.contains("unavailable"));
             let failure = AttemptFailure::from_response(&response);
             if !retryable || attempts >= MAX_CHAT_ATTEMPTS {
@@ -1662,7 +1665,7 @@ impl<C: Context> Plugin for ZenProxyPlugin<C> {
         Manifest {
             id: PluginId::new("zenproxy").expect("`zenproxy` is a valid plugin id"),
             name: "Zen proxy".to_string(),
-            version: "0.2.0".parse().expect("`0.2.0` is a valid version"),
+            version: "0.2.1".parse().expect("`0.2.1` is a valid version"),
             // The `model` role: callers bridge to the service, not to this
             // plugin id, so another provider can take the role over.
             provides: [("model".to_owned(), Version::new(1, 0, 0))].into(),
@@ -2648,6 +2651,38 @@ mod tests {
     }
 
     #[test]
+    fn a_deprecated_custom_model_falls_back_to_the_baked_catalog() {
+        // A manually added custom id can be removed upstream: the direct
+        // route answers 410 `ModelDeprecated`. Treat it like the gateway's
+        // auto-fallback and try the next available model.
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
+            response(
+                410,
+                br#"{"type":"error","error":{"type":"ModelDeprecated","message":"Model subq-savant-1.4-free has been deprecated."},"metadata":{"model":"subq-savant-1.4-free"}}"#,
+            ),
+            response(
+                200,
+                br#"{"choices":[{"message":{"content":"ok"}}],"model":"big-pickle"}"#,
+            ),
+        ]));
+        plugin
+            .call(
+                "proxy.selection.set",
+                br#"{"selected":["subq-savant-1.4-free"],"custom":["subq-savant-1.4-free"]}"#,
+            )
+            .unwrap();
+        let input =
+            br#"{"model":"subq-savant-1.4-free","messages":[{"role":"user","content":"hi"}]}"#;
+        let output = plugin.call("model.chat", input).unwrap();
+        assert_eq!(plugin.context.requests.len(), 2);
+        let second: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
+        assert_eq!(second["model"], json!(BAKED_MODELS[0]));
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], json!("ok"));
+        assert_eq!(value["model"], json!(BAKED_MODELS[0]));
+    }
+
+    #[test]
     fn an_empty_or_malformed_selection_is_invalid_input() {
         let mut plugin = plugin();
         let error = plugin
@@ -2756,7 +2791,7 @@ mod tests {
         let manifest = ZenProxyPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "zenproxy");
         assert_eq!(manifest.name, "Zen proxy");
-        assert_eq!(manifest.version.to_string(), "0.2.0");
+        assert_eq!(manifest.version.to_string(), "0.2.1");
         assert_eq!(
             manifest
                 .provides
