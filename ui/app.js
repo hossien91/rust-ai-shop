@@ -4981,6 +4981,8 @@ function FilesPage() {
   const [importPath, setImportPath] = useState("");
   const confirmDialog = useConfirm();
   const confirm = confirmDialog.confirm;
+  const errorRef = useRef(null);
+  const [accessMode, setAccessMode] = useState("");
 
   const loadDir = useCallback(async (dir) => {
     setLoading(true);
@@ -5016,6 +5018,35 @@ function FilesPage() {
   useEffect(() => {
     loadDir("");
   }, [loadDir]);
+
+  useEffect(() => {
+    let cancelled = false;
+    api("/access")
+      .then((data) => {
+        if (cancelled) return;
+        const mode = data && data.result && data.result.mode;
+        setAccessMode(typeof mode === "string" ? mode : "");
+      })
+      .catch(() => {
+        /* the file manager still works when /access is unavailable */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    // Writes are done from the form below the list; without this the error
+    // box at the top of the page can be off-screen on a phone, so a refused
+    // write looks like a tap that did nothing.
+    if (
+      error &&
+      errorRef.current &&
+      typeof errorRef.current.scrollIntoView === "function"
+    ) {
+      errorRef.current.scrollIntoView({ block: "nearest" });
+    }
+  }, [error]);
 
   const withApproval = useCallback(
     async (path, method, body, message) => {
@@ -5455,8 +5486,17 @@ function FilesPage() {
 
   return html`
     <div class="stack files-page">
-      ${notice ? html`<div class="notice">${notice}</div>` : null}
-      ${error ? html`<div class="error-box">${error}</div>` : null}
+      ${notice ? html`<div class="notice" role="status">${notice}</div>` : null}
+      ${error
+        ? html`<div class="error-box" role="alert" ref=${errorRef}>${error}</div>`
+        : null}
+      ${accessMode === "readonly"
+        ? html`<div class="warn-box">
+            حالت دسترسی روی «فقط‌خواندنی» است؛ ساخت، بارگذاری، ویرایش و حذف
+            فایل انجام نمی‌شود. برای فعال‌شدن، از آیکن سپر در صفحهٔ چت یا بخش
+            تنظیمات، حالت «بپرس» یا «کامل» را انتخاب کنید.
+          </div>`
+        : null}
 
       <section class="card stack files-browser">
         <div class="row-between">

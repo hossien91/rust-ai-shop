@@ -2,10 +2,15 @@ package ai.rustaishop
 
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.Bitmap
+import android.net.Uri
 import android.os.Bundle
 import android.view.ViewGroup
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
+import android.webkit.WebChromeClient.FileChooserParams
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -28,6 +33,11 @@ import ai.rustaishop.core.NativeBackend
 class MainActivity : Activity() {
     private lateinit var webView: WebView
     private lateinit var bridge: AndroidBridge
+    private var fileChooserCallback: ValueCallback<Array<Uri>>? = null
+
+    private companion object {
+        const val FILE_CHOOSER_REQUEST = 1001
+    }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -45,7 +55,10 @@ class MainActivity : Activity() {
             javaScriptEnabled = true
             domStorageEnabled = true
             allowFileAccess = true
-            allowContentAccess = false
+            // The file manager's upload button hands the WebView a
+            // `content://` URI from the system picker; without content access
+            // the page cannot read the chosen file.
+            allowContentAccess = true
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
             cacheMode = WebSettings.LOAD_NO_CACHE
             setSupportZoom(false)
@@ -76,6 +89,29 @@ class MainActivity : Activity() {
             }
         }
 
+        // Without a WebChromeClient an `<input type="file">` tap is a no-op
+        // in a WebView, so the files page could never upload anything. Wire
+        // it to the system document picker and return the chosen URI.
+        webView.webChromeClient = object : WebChromeClient() {
+            @Suppress("DEPRECATION")
+            override fun onShowFileChooser(
+                view: WebView,
+                callback: ValueCallback<Array<Uri>>,
+                params: FileChooserParams,
+            ): Boolean {
+                fileChooserCallback?.onReceiveValue(null)
+                fileChooserCallback = callback
+                return try {
+                    startActivityForResult(params.createIntent(), FILE_CHOOSER_REQUEST)
+                    true
+                } catch (_: Exception) {
+                    fileChooserCallback = null
+                    callback.onReceiveValue(null)
+                    false
+                }
+            }
+        }
+
         bridge = AndroidBridge(this, webView, applicationContext)
         webView.addJavascriptInterface(
             bridge,
@@ -86,6 +122,20 @@ class MainActivity : Activity() {
         // Start immediately; boot.html polls bootStatus and its own
         // bootStart() call is idempotent.
         NativeBackend.startAsync(applicationContext)
+    }
+
+    @Deprecated("Deprecated in Java")
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == FILE_CHOOSER_REQUEST) {
+            val callback = fileChooserCallback
+            fileChooserCallback = null
+            callback?.onReceiveValue(
+                WebChromeClient.FileChooserParams.parseResult(resultCode, data),
+            )
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     private fun isAllowed(url: String): Boolean =
@@ -103,6 +153,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        fileChooserCallback?.onReceiveValue(null)
+        fileChooserCallback = null
         bridge.dispose()
         webView.removeJavascriptInterface("android")
         webView.destroy()
