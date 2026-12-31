@@ -118,7 +118,15 @@ fn status_error(
 ) -> PluginError {
     match code {
         2 => PluginError::PermissionDenied {
-            capability: message,
+            // A guest typically reports `PluginError::PermissionDenied`'s
+            // `Display` text ("capability `http:x` was not granted") as its
+            // error message. Keep the capability spelling so formatting the
+            // host error does not wrap it a second time.
+            capability: message
+                .strip_prefix("capability `")
+                .and_then(|rest| rest.strip_suffix("` was not granted"))
+                .unwrap_or(&message)
+                .to_string(),
         },
         3 => PluginError::UnsupportedTool {
             tool: tool.unwrap_or_default().to_string(),
@@ -483,4 +491,34 @@ impl PluginInstance for WasmPlugin {
 
 fn instantiate_error(error: wasmtime::Error) -> PluginError {
     host_error("instantiate", error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn permission_status_does_not_double_wrap_the_guest_message() {
+        let formatted = status_error(
+            "plugin_call",
+            Some("model.list_models"),
+            2,
+            "capability `http:api.inferway.ai` was not granted".to_string(),
+        );
+        assert!(
+            matches!(
+                &formatted,
+                PluginError::PermissionDenied { capability }
+                    if capability == "http:api.inferway.ai"
+            ),
+            "unexpected error: {formatted:?}"
+        );
+        assert_eq!(
+            formatted.to_string(),
+            "capability `http:api.inferway.ai` was not granted"
+        );
+
+        let bare = status_error("plugin_call", None, 2, "kv".to_string());
+        assert_eq!(bare.to_string(), "capability `kv` was not granted");
+    }
 }

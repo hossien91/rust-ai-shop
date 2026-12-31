@@ -2,10 +2,10 @@
 //!
 //! The ABI is documented in `plugin_sdk::wasm`. The host calls the five
 //! `plugin_*` exports; the plugin calls the `host_*` imports. This plugin
-//! uses three of them: `host_log`, `host_secret` and `host_http` — the
-//! secret is the OpenAI API key, the HTTP call is the chat completion
-//! itself. `host_kv_*` and `host_spawn` are not imported because the
-//! manifest does not ask for `kv` or `process`.
+//! uses `host_log`, `host_kv_get`, `host_kv_set`, `host_secret`, `host_http`
+//! and `host_require` — KV holds the saved provider profiles, secrets hold
+//! the API keys and HTTP performs the chat/list calls. `host_spawn` is not
+//! imported because the manifest does not ask for `process`.
 //!
 //! # Framing of `plugin_call`
 //!
@@ -59,12 +59,21 @@ use crate::ModelPlugin;
 unsafe extern "C" {
     /// Host log sink; returns `0` on success.
     fn host_log(level: u32, ptr: u32, len: u32) -> u32;
+    /// Read one kv value into a host allocation; returns the byte count,
+    /// a negative status, or a negative "needed capacity".
+    fn host_kv_get(key_ptr: i64, key_len: i64, out: i64, cap: i64) -> i64;
+    /// Write one kv value; returns `0` or a negative status. There is no
+    /// out pair, so it can never ask for a retry.
+    fn host_kv_set(key_ptr: i64, key_len: i64, val_ptr: i64, val_len: i64) -> i64;
     /// Read a named secret into a host allocation; returns the byte count,
     /// a negative status, or a negative "needed capacity".
     fn host_secret(name_ptr: i64, name_len: i64, out: i64, cap: i64) -> i64;
     /// Perform an HTTP request described by a JSON blob; same out-pair
     /// convention as `host_secret`.
     fn host_http(req_ptr: i64, req_len: i64, out: i64, cap: i64) -> i64;
+    /// Ask the host whether a given capability is granted; returns `0` if
+    /// granted, or a negative status (`PermissionDenied`) if not.
+    fn host_require(cap_ptr: i64, cap_len: i64) -> i64;
 }
 
 #[link(wasm_import_module = "extism:host/env")]
@@ -85,27 +94,34 @@ thread_local! {
 fn capabilities() -> &'static [Capability] {
     static CAPABILITIES: OnceLock<Vec<Capability>> = OnceLock::new();
     CAPABILITIES
-        .get_or_init(|| {
-            vec![
-                Capability::Log,
-                Capability::Secrets,
-                Capability::Http(vec!["api.openai.com".to_string()]),
-            ]
-        })
+        .get_or_init(|| vec![Capability::Log, Capability::Kv, Capability::Secrets])
         .as_slice()
 }
 
 /// [`Context`] backed by the Extism host imports.
 ///
-/// `log`, `secret` and `http` are real imports; `kv_*` and `spawn` still
-/// enforce the capability guard first and then report that the import is
-/// absent, so a host that granted more than the manifest asked for gets a
+/// `log`, `kv_*`, `secret`, `require` and `http` are real imports; `spawn`
+/// still enforces the capability guard first and then reports that the import
+/// is absent, so a host that granted more than the manifest asked for gets a
 /// clear error instead of silent success.
 struct ExtismContext;
 
 impl Context for ExtismContext {
     fn capabilities(&self) -> &[Capability] {
         capabilities()
+    }
+
+    /// The manifest grants `http:*`, but the host's plugin.toml is the
+    /// authority: ask it via `host_require` so an operator-restricted install
+    /// still fails fast with the host's own permission error.
+    fn require_http(&self, host: &str) -> Result<(), PluginError> {
+        let capability = format!("http:{host}");
+        let status = host_require_capability(&capability)?;
+        if status < 0 {
+            Err(PluginError::PermissionDenied { capability })
+        } else {
+            Ok(())
+        }
     }
 
     fn log(&mut self, level: LogLevel, message: &str) -> Result<(), PluginError> {
@@ -131,14 +147,55 @@ impl Context for ExtismContext {
         }
     }
 
-    fn kv_get(&mut self, _key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+    fn kv_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
         self.require(&Capability::Kv)?;
-        Err(unavailable("kv_get"))
+        // The key itself is the input payload; the value comes back
+        // through the out pair. The ABI answers "no value" and "empty
+        // value" alike (a zero byte count), so an empty payload reads
+        // back as `None`.
+        let bytes = self.host_call("kv_get", host_kv_get, key)?;
+        Ok((!bytes.is_empty()).then_some(bytes))
     }
 
-    fn kv_set(&mut self, _key: &str, _value: &[u8]) -> Result<(), PluginError> {
+    fn kv_set(&mut self, key: &str, value: &[u8]) -> Result<(), PluginError> {
         self.require(&Capability::Kv)?;
-        Err(unavailable("kv_set"))
+        // The host only accepts pointers that describe an extism PDK
+        // allocation (`Memory` contract), never raw guest heap pointers.
+        let key_memory = Memory::from_bytes(key.as_bytes()).map_err(|error| PluginError::Host {
+            operation: "kv_set",
+            message: format!("allocating the kv key: {error}"),
+        })?;
+        let value_memory = Memory::from_bytes(value).map_err(|error| PluginError::Host {
+            operation: "kv_set",
+            message: format!("allocating the kv value: {error}"),
+        })?;
+        let rc = unsafe {
+            host_kv_set(
+                key_memory.offset() as i64,
+                key_memory.len() as i64,
+                value_memory.offset() as i64,
+                value_memory.len() as i64,
+            )
+        };
+        key_memory.free();
+        value_memory.free();
+        if rc >= 0 {
+            return Ok(());
+        }
+        // `host_kv_set` has no out pair, so a capacity hint cannot come
+        // from a well-behaved host; either way the write failed and the
+        // reason lives in Extism's error slot.
+        let magnitude = rc.unsigned_abs();
+        let message = if magnitude > MAX_HOST_STATUS as u64 {
+            format!("host kv_set returned an unexpected capacity hint {magnitude}")
+        } else {
+            host_error_message()
+                .unwrap_or_else(|| format!("host function returned status {magnitude}"))
+        };
+        Err(PluginError::Host {
+            operation: "kv_set",
+            message,
+        })
     }
 
     fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
@@ -146,6 +203,7 @@ impl Context for ExtismContext {
             .url
             .split_once("://")
             .and_then(|(_, rest)| rest.split('/').next())
+            .and_then(|authority| authority.split(':').next())
             .unwrap_or(request.url);
         self.require_http(host)?;
         let headers: serde_json::Map<String, Value> = request
@@ -240,6 +298,19 @@ fn unavailable(operation: &'static str) -> PluginError {
 const INITIAL_HOST_CAP: i64 = 4096;
 /// Status codes are 1..=5; a larger negative magnitude is a capacity hint.
 const MAX_HOST_STATUS: i64 = 5;
+
+/// Ask the host whether `capability` is granted. The string must travel
+/// through an extism [`Memory`] allocation because the host's
+/// `read_guest_bytes` only accepts PDK allocations.
+fn host_require_capability(capability: &str) -> Result<i64, PluginError> {
+    let memory = Memory::from_bytes(capability.as_bytes()).map_err(|error| PluginError::Host {
+        operation: "require",
+        message: format!("allocating the capability string: {error}"),
+    })?;
+    let status = unsafe { host_require(memory.offset() as i64, memory.len() as i64) };
+    memory.free();
+    Ok(status)
+}
 
 impl ExtismContext {
     /// Run one pair-style host import over `payload` and collect its bytes.

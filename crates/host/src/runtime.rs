@@ -779,6 +779,7 @@ mod tests {
     #[derive(Default)]
     struct ModelServices {
         http_requests: std::sync::Mutex<Vec<CapturedHttp>>,
+        kv: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
     }
 
     /// One recorded outgoing request: method, URL, headers, body.
@@ -793,10 +794,14 @@ mod tests {
         fn log(&self, _level: LogLevel, _message: &str) -> Result<(), PluginError> {
             Ok(())
         }
-        fn kv_get(&self, _key: &str) -> Result<Option<Vec<u8>>, PluginError> {
-            Ok(None)
+        fn kv_get(&self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+            Ok(self.kv.lock().expect("kv mutex").get(key).cloned())
         }
-        fn kv_set(&self, _key: &str, _value: &[u8]) -> Result<(), PluginError> {
+        fn kv_set(&self, key: &str, value: &[u8]) -> Result<(), PluginError> {
+            self.kv
+                .lock()
+                .expect("kv mutex")
+                .insert(key.to_string(), value.to_vec());
             Ok(())
         }
         fn secret(&self, name: &str) -> Result<Secret, PluginError> {
@@ -828,10 +833,15 @@ mod tests {
                         .collect(),
                     body: request.body.to_vec(),
                 });
+            let body = if request.method.as_str() == "GET" && request.url.ends_with("/models") {
+                br#"{"data":[{"id":"gpt-4o-mini"},{"id":"inferway/fast"}]}"#.to_vec()
+            } else {
+                br#"{"choices":[{"message":{"role":"assistant","content":"Hello from the e2e!"}}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}"#.to_vec()
+            };
             Ok(HttpResponse {
                 status: 200,
                 headers: vec![("content-type".to_owned(), "application/json".to_owned())],
-                body: br#"{"choices":[{"message":{"role":"assistant","content":"Hello from the e2e!"}}],"usage":{"prompt_tokens":3,"completion_tokens":5,"total_tokens":8}}"#.to_vec(),
+                body,
             })
         }
     }
@@ -1401,8 +1411,9 @@ mod tests {
         let services = Arc::new(ModelServices::default());
         let sandbox = Sandbox::new("/tmp")
             .with_capability(Capability::Log)
+            .with_capability(Capability::Kv)
             .with_capability(Capability::Secrets)
-            .with_capability(Capability::Http(vec!["api.openai.com".to_string()]))
+            .with_capability(Capability::Http(vec!["*".to_string()]))
             .with_fuel(100_000_000);
         let runtime = WasmRuntime;
         let mut instance = runtime
@@ -1450,6 +1461,54 @@ mod tests {
         assert_eq!(body["messages"][0]["content"], "hi");
         drop(requests);
 
+        // Profiles really round-trip through guest KV, and the guest's HTTP
+        // guard asks the host instead of hardcoding api.openai.com: listing
+        // models on a different host must succeed under `http:*`.
+        let saved = instance
+            .call(
+                "model.profiles.save",
+                br#"{"id":"inferway","name":"Inferway","base_url":"https://api.inferway.ai/v1","keys":["openai_api_key"],"models":["gpt-4o-mini","inferway/fast"],"default_model":"gpt-4o-mini"}"#,
+            )
+            .expect("save profile");
+        let saved: serde_json::Value = serde_json::from_slice(&saved).expect("save output");
+        let inferway = saved["profiles"]
+            .as_array()
+            .expect("profiles array")
+            .iter()
+            .find(|profile| profile["id"] == "inferway")
+            .expect("saved inferway profile");
+        assert_eq!(inferway["base_url"], "https://api.inferway.ai/v1");
+
+        let listed = instance
+            .call(
+                "model.list_models",
+                br#"{"base_url":"https://api.inferway.ai/v1","keys":["openai_api_key"]}"#,
+            )
+            .expect("list models on a configured host");
+        let listed: serde_json::Value = serde_json::from_slice(&listed).expect("list output");
+        assert_eq!(listed["models"][0]["id"], "gpt-4o-mini");
+        assert_eq!(listed["models"][1]["id"], "inferway/fast");
+
+        instance
+            .call(
+                "model.chat",
+                br#"{"model":"inferway/fast","messages":[{"role":"user","content":"hi"}]}"#,
+            )
+            .expect("chat via saved profile");
+        let requests = services.http_requests.lock().expect("http mutex");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].url, "https://api.inferway.ai/v1/models");
+        assert_eq!(requests[2].method, "POST");
+        assert_eq!(
+            requests[2].url,
+            "https://api.inferway.ai/v1/chat/completions"
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests[2].body).expect("profile chat body");
+        assert_eq!(body["model"], "inferway/fast");
+        drop(requests);
+
         // An unknown tool is refused without touching the network.
         let error = instance
             .call("model.nope", b"{}")
@@ -1458,7 +1517,7 @@ mod tests {
             matches!(error, PluginError::UnsupportedTool { ref tool } if tool == "model.nope"),
             "expected UnsupportedTool, got {error:?}"
         );
-        assert_eq!(services.http_requests.lock().expect("http mutex").len(), 1);
+        assert_eq!(services.http_requests.lock().expect("http mutex").len(), 3);
 
         instance.stop().expect("stop");
     }

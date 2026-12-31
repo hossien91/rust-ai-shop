@@ -1620,7 +1620,7 @@ impl<C: Context> Plugin for ModelPlugin<C> {
         Manifest {
             id: PluginId::new("model-openai").expect("`model-openai` is a valid plugin id"),
             name: "Model OpenAI".to_string(),
-            version: "0.2.0".parse().expect("`0.2.0` is a valid version"),
+            version: "0.2.1".parse().expect("`0.2.1` is a valid version"),
             // The `model` role: callers bridge to the service, not to this
             // plugin id, so another provider can take the role over.
             provides: [("model".to_owned(), Version::new(1, 0, 0))].into(),
@@ -2138,7 +2138,7 @@ mod tests {
         let manifest = ModelPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "model-openai");
         assert_eq!(manifest.name, "Model OpenAI");
-        assert_eq!(manifest.version.to_string(), "0.2.0");
+        assert_eq!(manifest.version.to_string(), "0.2.1");
         assert_eq!(
             manifest
                 .provides
