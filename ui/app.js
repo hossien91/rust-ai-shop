@@ -3556,6 +3556,149 @@ function PackagesPage() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Logs                                                                */
+/* ------------------------------------------------------------------ */
+
+function logsFormatTime(timestamp) {
+  if (!timestamp) return "—";
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return String(timestamp);
+  try {
+    return date.toLocaleString("fa-IR", {
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+  } catch (_) {
+    return date.toLocaleString();
+  }
+}
+
+function logsLevel(level) {
+  const value = String(level || "info").toLowerCase();
+  if (value === "error") return { label: "خطا", tone: "failed" };
+  if (value === "warn") return { label: "هشدار", tone: "disabled" };
+  if (value === "debug" || value === "trace") return { label: value, tone: "" };
+  return { label: "اطلاع", tone: "" };
+}
+
+/*
+ * The host log viewer: reads `GET /logs?limit=N` (the `tool-logs` plugin's
+ * route over host.log.jsonl) and shows the newest events first. A missing
+ * plugin or an unreadable log surfaces as an error box rather than an
+ * empty page.
+ */
+function LogsPage() {
+  const [entries, setEntries] = useState([]);
+  const [limit, setLimit] = useState(100);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+
+  const load = useCallback(async (count) => {
+    setLoading(true);
+    setError("");
+    try {
+      const data = await api("/logs?limit=" + encodeURIComponent(count));
+      const result = (data && data.result) || {};
+      const list = Array.isArray(result.entries)
+        ? result.entries
+        : Array.isArray(data && data.entries)
+          ? data.entries
+          : [];
+      setEntries(list);
+    } catch (caught) {
+      setEntries([]);
+      setError(
+        "خواندن لاگ‌ها ناموفق بود: " +
+          errorMessage(caught) +
+          " — پلاگین tool-logs باید نصب و فعال باشد.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    load(limit);
+  }, [load, limit]);
+
+  const ordered = [...entries].reverse();
+
+  return html`
+    <div class="stack" data-testid="logs-page">
+      <section class="card stack">
+        <div class="row-between">
+          <h2>لاگ‌ها</h2>
+          <div class="row">
+            <select
+              class="select"
+              aria-label="تعداد لاگ‌ها"
+              value=${String(limit)}
+              onChange=${(event) =>
+                setLimit(Number(event.currentTarget.value) || 100)}
+            >
+              ${[50, 100, 200, 500].map(
+                (count) => html`
+                  <option key=${count} value=${String(count)}>
+                    ${faNumber(count)} مورد آخر
+                  </option>
+                `,
+              )}
+            </select>
+            <button
+              type="button"
+              class="btn btn-small"
+              disabled=${loading}
+              onClick=${() => load(limit)}
+            >
+              ${loading ? "در حال خواندن…" : "به‌روزرسانی"}
+            </button>
+          </div>
+        </div>
+        <p class="muted small">
+          آخرین رخدادهای ثبت‌شده در <code dir="ltr">host.log.jsonl</code> از
+          مسیر <code dir="ltr">GET /logs</code>؛ تازه‌ترین مورد بالای فهرست
+          است.
+        </p>
+        ${error ? html`<div class="error-box">${error}</div>` : null}
+        ${!error && !loading && ordered.length === 0
+          ? html`<div class="empty">هنوز لاگی ثبت نشده است.</div>`
+          : null}
+        ${!error && ordered.length > 0
+          ? html`
+              <div class="log-list" data-testid="log-entries">
+                ${ordered.map((entry, index) => {
+                  const level = logsLevel(entry.level);
+                  return html`
+                    <div class="log-row" key=${index}>
+                      <div class="log-meta">
+                        <span
+                          class=${"badge" +
+                          (level.tone ? " " + level.tone : "")}
+                        >
+                          ${level.label}
+                        </span>
+                        <span class="log-time" dir="ltr">
+                          ${logsFormatTime(entry.timestamp)}
+                        </span>
+                      </div>
+                      <div class="log-message">
+                        ${String(entry.message || "")}
+                      </div>
+                    </div>
+                  `;
+                })}
+              </div>
+            `
+          : null}
+      </section>
+    </div>
+  `;
+}
+
+/* ------------------------------------------------------------------ */
 /* Settings                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -6181,6 +6324,7 @@ function App() {
             />`
           : null}
         ${page === "packages" ? html`<${PackagesPage} />` : null}
+        ${page === "logs" ? html`<${LogsPage} key="logs" />` : null}
         ${page === "settings"
           ? html`<${SettingsPage}
               model=${model}
@@ -6268,6 +6412,19 @@ function App() {
                     >
                       <${Icon} name="skills" size=${19} />
                       <span>اسکیل‌ها</span>
+                      <${Icon}
+                        name="chevron-left"
+                        size=${16}
+                        className="menu-chevron"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-item"
+                      onClick=${() => openPage("logs")}
+                    >
+                      <${Icon} name="activity" size=${19} />
+                      <span>لاگ‌ها</span>
                       <${Icon}
                         name="chevron-left"
                         size=${16}

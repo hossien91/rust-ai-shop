@@ -1531,3 +1531,42 @@ button { cursor: pointer; }
 .zen-custom-field { margin-bottom: 0; }
 .zen-custom-row { align-items: stretch; }
 .zen-custom-row .input { flex: 1; min-width: 180px; }
+
+.log-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 60vh;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 6px;
+  background: var(--bg);
+}
+.log-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: 8px;
+}
+.log-row:hover { background: var(--chip); }
+.log-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.log-time {
+  color: var(--muted);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.log-message {
+  direction: ltr;
+  unicode-bidi: plaintext;
+  text-align: left;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
