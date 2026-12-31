@@ -16,6 +16,12 @@ struct FakeState {
     routes: Vec<Value>,
     calls: Vec<(Option<String>, String, Vec<u8>)>,
     outputs: HashMap<String, Vec<u8>>,
+    /// Per-plugin tool outputs, consulted before `outputs` so one suite can
+    /// give `zenproxy` and `model-openai` different `proxy.models` catalogs.
+    plugin_outputs: HashMap<(String, String), Vec<u8>>,
+    /// Override for the host's `providers` reply; `None` keeps the old empty
+    /// selection/roles shape the legacy tests rely on.
+    providers: Option<Value>,
     call_error: Option<String>,
     data_files: HashMap<String, Vec<u8>>,
     ui_files: HashMap<String, Vec<u8>>,
@@ -167,18 +173,26 @@ impl CoreHost for FakeHost {
                     .and_then(Value::as_str)
                     .map(|encoded| STANDARD.decode(encoded).unwrap_or_default())
                     .unwrap_or_default();
-                state.calls.push((plugin, tool.clone(), input));
+                state.calls.push((plugin.clone(), tool.clone(), input));
                 if let Some(error) = &state.call_error {
                     return Err(HostError::Error(error.clone()));
                 }
-                let output = state
-                    .outputs
-                    .get(&tool)
-                    .cloned()
+                let output = plugin
+                    .as_ref()
+                    .and_then(|plugin| {
+                        state
+                            .plugin_outputs
+                            .get(&(plugin.clone(), tool.clone()))
+                            .cloned()
+                    })
+                    .or_else(|| state.outputs.get(&tool).cloned())
                     .ok_or_else(|| HostError::Error(format!("unknown tool `{tool}`")))?;
                 json!({ "output_b64": STANDARD.encode(output) })
             }
-            "providers" => json!({ "selection": {}, "roles": {} }),
+            "providers" => state
+                .providers
+                .clone()
+                .unwrap_or_else(|| json!({ "selection": {}, "roles": {} })),
             "select_provider" => {
                 let role = value
                     .get("role")
@@ -1201,6 +1215,74 @@ fn models_and_chat_routes_speak_the_openai_shape() {
     state.lock().unwrap().outputs.remove("proxy.models");
     let (status, _) = call(&core, "GET", "/v1/models", b"");
     assert_eq!(status, 502);
+}
+
+#[test]
+fn models_from_every_model_provider_are_merged_and_chat_routes_by_owner() {
+    let (core, state) = setup();
+    {
+        let mut state = state.lock().unwrap();
+        state.providers = Some(json!({
+            "selection": { "model": "zenproxy" },
+            "roles": { "model": ["zenproxy", "model-openai"] }
+        }));
+        state.plugin_outputs.insert(
+            ("zenproxy".to_string(), "proxy.models".to_string()),
+            br#"{"models":["big-pickle","shared-model"],"source":"baked"}"#.to_vec(),
+        );
+        state.plugin_outputs.insert(
+            ("model-openai".to_string(), "proxy.models".to_string()),
+            br#"{"models":[{"id":"shared-model","name":"shared-model","provider":"openai"},{"id":"gpt-4o","name":"gpt-4o","provider":"openai"}]}"#.to_vec(),
+        );
+        state
+            .outputs
+            .insert("model.chat".to_string(), br#"{"content":"hello"}"#.to_vec());
+    }
+
+    let (status, value) = call(&core, "GET", "/v1/models", b"");
+    assert_eq!(status, 200);
+    assert_eq!(
+        value["data"],
+        json!([
+            { "id": "big-pickle", "object": "model", "created": 0, "owned_by": "opencode" },
+            { "id": "shared-model", "object": "model", "created": 0, "owned_by": "opencode" },
+            { "id": "gpt-4o", "object": "model", "created": 0, "owned_by": "openai" },
+        ]),
+        "catalogs merge in candidate order and the first owner keeps a shared id"
+    );
+
+    // `gpt-4o` belongs to model-openai, so chat routes there even though
+    // zenproxy is the selected provider.
+    let (status, value) = call(
+        &core,
+        "POST",
+        "/v1/chat/completions",
+        br#"{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert_eq!(status, 200);
+    assert_eq!(value["model"], json!("gpt-4o"));
+    let recorded = state.lock().unwrap().calls.last().cloned().unwrap();
+    assert_eq!(recorded.0.as_deref(), Some("model-openai"));
+    assert_eq!(recorded.1, "model.chat");
+    let sent: Value = serde_json::from_slice(&recorded.2).unwrap();
+    assert_eq!(sent["model"], json!("gpt-4o"));
+
+    // A zenproxy model still goes to zenproxy, and the merged catalog is
+    // served from the cache filled by GET /v1/models (no second listing).
+    state
+        .lock()
+        .unwrap()
+        .plugin_outputs
+        .remove(&("model-openai".to_string(), "proxy.models".to_string()));
+    let (status, _) = call(
+        &core,
+        "POST",
+        "/v1/chat/completions",
+        br#"{"model":"big-pickle","messages":[{"role":"user","content":"hi"}]}"#,
+    );
+    assert_eq!(status, 200);
+    let recorded = state.lock().unwrap().calls.last().cloned().unwrap();
+    assert_eq!(recorded.0.as_deref(), Some("zenproxy"));
 }
 
 #[test]

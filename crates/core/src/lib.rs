@@ -150,6 +150,20 @@ pub struct Core {
     approvals: Approvals,
     channel: std::sync::RwLock<String>,
     catalog_url: std::sync::RwLock<String>,
+    /// `model id -> owning plugin` from the last catalog merge, so a chat
+    /// turn can route by model without re-listing every provider. Filled by
+    /// `GET /v1/models` and cleared whenever a provider's configuration may
+    /// have changed.
+    model_cache: std::sync::RwLock<Option<Vec<(String, String)>>>,
+}
+
+/// One model offered by one `model`-role provider, as merged across plugins.
+#[derive(Debug, Clone)]
+struct ModelOffer {
+    id: String,
+    name: String,
+    provider: String,
+    plugin: String,
 }
 
 impl Core {
@@ -175,6 +189,7 @@ impl Core {
             approvals: Approvals::with_mode(mode),
             channel: std::sync::RwLock::new(channel),
             catalog_url: std::sync::RwLock::new(catalog_url),
+            model_cache: std::sync::RwLock::new(None),
         }
     }
 
@@ -585,6 +600,11 @@ impl Core {
     fn dispatch(&self, method: &str, raw_path: &str, body: &[u8]) -> (u16, Value) {
         let path = raw_path.split('?').next().unwrap_or("/");
         if let Some(result) = self.plugin_admin_route(method, path, body) {
+            // Installing, enabling or removing a plugin can add or drop a
+            // `model` provider, so the merged catalog cache is stale.
+            if method != "GET" {
+                self.invalidate_model_cache();
+            }
             return result;
         }
         if let Some(result) = self.try_plugin_route(method, raw_path, body) {
@@ -776,7 +796,10 @@ impl Core {
             "role": role,
             "plugin": plugin,
         })) {
-            Ok(providers) => (200, json!({ "result": providers })),
+            Ok(providers) => {
+                self.invalidate_model_cache();
+                (200, json!({ "result": providers }))
+            }
             Err(error) => (400, json!({ "error": error })),
         }
     }
@@ -845,20 +868,182 @@ impl Core {
             None => self.plugin_call(tool, &input_bytes),
         };
         match dispatched {
-            Ok(output) => (200, json!({ "result": parse_tool_output(&output) })),
+            Ok(output) => {
+                // Provider settings live behind these tools; a newly added
+                // profile or relay switch must show up on the next chat.
+                if tool.starts_with("model.") || tool.starts_with("proxy.") {
+                    self.invalidate_model_cache();
+                }
+                (200, json!({ "result": parse_tool_output(&output) }))
+            }
             Err(error) => (502, json!({ "error": error })),
         }
     }
 
-    fn models_route(&self) -> (u16, Value) {
-        match self.plugin_call("proxy.models", b"{}") {
-            Ok(output) => {
-                let value = serde_json::from_slice::<Value>(&output)
-                    .unwrap_or_else(|_| json!({ "models": [] }));
-                (200, models_to_openai(&value))
-            }
-            Err(error) => (502, json!({ "error": error })),
+    /// Plugins providing the `model` role, highest priority first: the
+    /// selected provider, then the rest in host order. Empty when the host
+    /// reports no candidates (an older host, or a fake host in tests), which
+    /// makes callers keep the single selected-provider path.
+    fn model_candidates(&self) -> Vec<String> {
+        let Ok(providers) = self.plugin_op(json!({ "op": "providers" })) else {
+            return Vec::new();
+        };
+        let mut candidates: Vec<String> = Vec::new();
+        if let Some(selected) = providers
+            .get("selection")
+            .and_then(|selection| selection.get("model"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            candidates.push(selected.to_string());
         }
+        if let Some(role) = providers
+            .get("roles")
+            .and_then(|roles| roles.get("model"))
+            .and_then(Value::as_array)
+        {
+            for id in role.iter().filter_map(Value::as_str) {
+                if !candidates.iter().any(|existing| existing == id) {
+                    candidates.push(id.to_string());
+                }
+            }
+        }
+        candidates
+    }
+
+    fn invalidate_model_cache(&self) {
+        if let Ok(mut cache) = self.model_cache.write() {
+            *cache = None;
+        }
+    }
+
+    /// Ask every `model`-role plugin for its catalog and merge them in
+    /// candidate order, first id winning. A failing provider is skipped as
+    /// long as another one answered; the first error is reported when none
+    /// did.
+    fn collect_model_offers(&self, candidates: &[String]) -> (Vec<ModelOffer>, Option<String>) {
+        let mut offers: Vec<ModelOffer> = Vec::new();
+        let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let mut first_error: Option<String> = None;
+        for plugin in candidates {
+            let output = match self.plugin_call_from(plugin, "proxy.models", b"{}") {
+                Ok(output) => output,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(error);
+                    }
+                    continue;
+                }
+            };
+            let value = serde_json::from_slice::<Value>(&output)
+                .unwrap_or_else(|_| json!({ "models": [] }));
+            let fallback = if plugin == "zenproxy" {
+                "opencode"
+            } else {
+                plugin.as_str()
+            };
+            let items = value
+                .get("models")
+                .and_then(Value::as_array)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            for item in items {
+                let Some(flat) = flat_model_entry(item, fallback) else {
+                    continue;
+                };
+                let Some(id) = flat.get("id").and_then(Value::as_str) else {
+                    continue;
+                };
+                if !seen.insert(id.to_string()) {
+                    continue;
+                }
+                let name = flat
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or(id)
+                    .to_string();
+                let provider = flat
+                    .get("provider")
+                    .and_then(Value::as_str)
+                    .unwrap_or(fallback)
+                    .to_string();
+                offers.push(ModelOffer {
+                    id: id.to_string(),
+                    name,
+                    provider,
+                    plugin: plugin.clone(),
+                });
+            }
+        }
+        (offers, first_error)
+    }
+
+    /// Replace the `model id -> plugin` cache with `offers`.
+    fn store_model_cache(&self, offers: &[ModelOffer]) {
+        if let Ok(mut cache) = self.model_cache.write() {
+            *cache = Some(
+                offers
+                    .iter()
+                    .map(|offer| (offer.id.clone(), offer.plugin.clone()))
+                    .collect(),
+            );
+        }
+    }
+
+    /// The plugin that owns `model`: consult the cache first, listing
+    /// providers only when the cache has not been filled yet.
+    fn model_owner(&self, model: &str, candidates: &[String]) -> Option<String> {
+        if candidates.is_empty() {
+            return None;
+        }
+        if let Ok(cache) = self.model_cache.read()
+            && let Some(cache) = cache.as_ref()
+        {
+            return cache
+                .iter()
+                .find(|(id, _)| id == model)
+                .map(|(_, plugin)| plugin.clone());
+        }
+        let (offers, _) = self.collect_model_offers(candidates);
+        let owner = offers
+            .iter()
+            .find(|offer| offer.id == model)
+            .map(|offer| offer.plugin.clone());
+        self.store_model_cache(&offers);
+        owner
+    }
+
+    fn models_route(&self) -> (u16, Value) {
+        let candidates = self.model_candidates();
+        if candidates.is_empty() {
+            return match self.plugin_call("proxy.models", b"{}") {
+                Ok(output) => {
+                    let value = serde_json::from_slice::<Value>(&output)
+                        .unwrap_or_else(|_| json!({ "models": [] }));
+                    (200, models_to_openai(&value))
+                }
+                Err(error) => (502, json!({ "error": error })),
+            };
+        }
+        let (offers, first_error) = self.collect_model_offers(&candidates);
+        if offers.is_empty() {
+            if let Some(error) = first_error {
+                return (502, json!({ "error": error }));
+            }
+            return (200, models_to_openai(&json!({ "models": [] })));
+        }
+        self.store_model_cache(&offers);
+        let items: Vec<Value> = offers
+            .iter()
+            .map(|offer| {
+                json!({
+                    "id": offer.id,
+                    "name": offer.name,
+                    "provider": offer.provider,
+                })
+            })
+            .collect();
+        (200, models_to_openai(&json!({ "models": items })))
     }
 
     fn chat_route(&self, body: &[u8]) -> (u16, Value) {
@@ -879,10 +1064,14 @@ impl Core {
             .and_then(Value::as_str)
             .unwrap_or("big-pickle")
             .to_string();
-        match self.plugin_call(
-            "model.chat",
-            &serde_json::to_vec(&request).unwrap_or_default(),
-        ) {
+        let input = serde_json::to_vec(&request).unwrap_or_default();
+        let candidates = self.model_candidates();
+        let owner = self.model_owner(&model, &candidates);
+        let dispatched = match owner {
+            Some(plugin) => self.plugin_call_from(&plugin, "model.chat", &input),
+            None => self.plugin_call("model.chat", &input),
+        };
+        match dispatched {
             Ok(output) => {
                 let value = serde_json::from_slice::<Value>(&output).unwrap_or_else(
                     |_| json!({ "content": String::from_utf8_lossy(&output).to_string() }),
@@ -891,6 +1080,40 @@ impl Core {
             }
             Err(error) => (502, json!({ "error": error })),
         }
+    }
+}
+
+/// Turn one `proxy.models` entry (a bare id or an `{id,name,provider}`
+/// object) into the object shape the merge works with. `None` for an entry
+/// without a usable id.
+fn flat_model_entry(item: &Value, fallback_provider: &str) -> Option<Value> {
+    match item {
+        Value::String(id) if !id.trim().is_empty() => {
+            let id = id.trim().to_string();
+            Some(json!({ "id": id, "name": id, "provider": fallback_provider }))
+        }
+        Value::Object(_) => {
+            let id = item.get("id").and_then(Value::as_str)?.trim().to_string();
+            if id.is_empty() {
+                return None;
+            }
+            let name = item
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .unwrap_or(&id)
+                .to_string();
+            let provider = item
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|provider| !provider.is_empty())
+                .unwrap_or(fallback_provider)
+                .to_string();
+            Some(json!({ "id": id, "name": name, "provider": provider }))
+        }
+        _ => None,
     }
 }
 
@@ -1059,23 +1282,36 @@ fn ui_text_error(status: u16, message: &str) -> AbiResponse {
 }
 
 fn models_to_openai(value: &Value) -> Value {
-    let data = value
+    let items = value
         .get("models")
         .and_then(Value::as_array)
-        .map(|models| {
-            models
-                .iter()
-                .map(|model| {
-                    json!({
-                        "id": model,
-                        "object": "model",
-                        "created": 0,
-                        "owned_by": "opencode",
-                    })
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    // A provider may list bare ids (zenproxy) or `{id,name,provider}`
+    // objects (model-openai); both become the same OpenAI model entry.
+    let mut seen: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut data = Vec::new();
+    for item in items {
+        let Some(flat) = flat_model_entry(item, "opencode") else {
+            continue;
+        };
+        let Some(id) = flat.get("id").and_then(Value::as_str) else {
+            continue;
+        };
+        if !seen.insert(id.to_string()) {
+            continue;
+        }
+        let owned_by = flat
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("opencode");
+        data.push(json!({
+            "id": id,
+            "object": "model",
+            "created": 0,
+            "owned_by": owned_by,
+        }));
+    }
     json!({ "object": "list", "data": data })
 }
 

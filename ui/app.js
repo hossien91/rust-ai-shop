@@ -4344,6 +4344,1013 @@ function FilesPage() {
 }
 
 /* ------------------------------------------------------------------ */
+/* Providers page                                                      */
+/* ------------------------------------------------------------------ */
+
+function providerToolResult(response) {
+  if (
+    response &&
+    typeof response === "object" &&
+    Object.prototype.hasOwnProperty.call(response, "result")
+  ) {
+    return response.result;
+  }
+  return response;
+}
+
+function providerKeyPresent(profile, keyName) {
+  if (
+    profile &&
+    profile.key_present &&
+    typeof profile.key_present === "object" &&
+    Object.prototype.hasOwnProperty.call(profile.key_present, keyName)
+  ) {
+    return Boolean(profile.key_present[keyName]);
+  }
+  return hasSecret(keyName);
+}
+
+function providerSecretName(prefix, index) {
+  const safe = String(prefix || "profile")
+    .toLowerCase()
+    .replace(/[^a-z0-9_.-]/g, "_")
+    .slice(0, 80);
+  return ("model_openai_" + safe + "_key_" + index).slice(0, 128);
+}
+
+function providerNormalizeModels(list) {
+  const seen = new Set();
+  const result = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    const raw = typeof item === "string" ? item : item && (item.id || item.name);
+    const id = raw === undefined || raw === null ? "" : String(raw).trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name =
+      item && typeof item === "object" && item.name ? String(item.name) : id;
+    result.push({ id, name });
+  }
+  return result;
+}
+
+function providerPickerModels(selected, fetched) {
+  const fetchedIds = new Set(fetched.map((model) => model.id));
+  const extras = (Array.isArray(selected) ? selected : [])
+    .filter((id) => id && !fetchedIds.has(id))
+    .map((id) => ({ id, name: id, extra: true }));
+  return [...extras, ...fetched];
+}
+
+function ProviderModelPicker({ models, initialChecked, onApply, onClose }) {
+  const [checked, setChecked] = useState(() => [...(initialChecked || [])]);
+  const [error, setError] = useState("");
+  const allIds = useMemo(() => models.map((model) => model.id), [models]);
+
+  const toggle = (id) => {
+    setError("");
+    setChecked((previous) =>
+      previous.includes(id)
+        ? previous.filter((item) => item !== id)
+        : [...previous, id],
+    );
+  };
+
+  const selectAll = () => {
+    setError("");
+    setChecked([...allIds]);
+  };
+
+  const deselectAll = () => {
+    setError("");
+    setChecked([]);
+  };
+
+  const apply = () => {
+    const chosen = allIds.filter((id) => checked.includes(id));
+    if (chosen.length === 0) {
+      setError("حداقل یک مدل انتخاب کنید.");
+      return;
+    }
+    onApply(chosen);
+  };
+
+  return html`
+    <div
+      class="modal-backdrop nested"
+      role="dialog"
+      aria-modal="true"
+      aria-label="انتخاب مدل‌ها"
+      onClick=${(event) => {
+        if (event.target === event.currentTarget) {
+          event.stopPropagation();
+          onClose();
+        }
+      }}
+    >
+      <div class="modal modal-wide">
+        <h2 class="modal-title">انتخاب مدل‌ها</h2>
+        <p class="muted">
+          مدل‌هایی را که می‌خواهید این پروفایل ارائه دهد تیک بزنید.
+        </p>
+        <div class="row model-picker-toolbar">
+          <button
+            type="button"
+            class="btn btn-small"
+            onClick=${selectAll}
+          >
+            انتخاب همه
+          </button>
+          <button
+            type="button"
+            class="btn btn-small"
+            onClick=${deselectAll}
+          >
+            لغو انتخاب همه
+          </button>
+          <span class="muted">
+            ${faNumber(checked.length)} از ${faNumber(models.length)} انتخاب شده
+          </span>
+        </div>
+        <div class="model-picker-list" role="group" aria-label="فهرست مدل‌ها">
+          ${models.map(
+            (model) => html`
+              <label class="model-picker-row" key=${model.id}>
+                <input
+                  type="checkbox"
+                  checked=${checked.includes(model.id)}
+                  onChange=${() => toggle(model.id)}
+                />
+                <span class="model-picker-id" dir="ltr">${model.id}</span>
+                ${model.extra
+                  ? html`<span class="badge disabled">از قبل انتخاب‌شده</span>`
+                  : null}
+              </label>
+            `,
+          )}
+        </div>
+        ${error ? html`<div class="error-box top-gap">${error}</div>` : null}
+        <div class="row top-gap">
+          <button
+            type="button"
+            class="btn btn-primary grow"
+            onClick=${apply}
+          >
+            ذخیره
+          </button>
+          <button type="button" class="btn btn-ghost grow" onClick=${onClose}>
+            انصراف
+          </button>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function ProviderProfileModal({
+  profile,
+  relayUrl,
+  runTool,
+  onClose,
+  onSaved,
+  onDelete,
+}) {
+  const isNew = !profile;
+  const draftKey = useRef(
+    "p" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+  );
+  const keyCounter = useRef(0);
+  const [name, setName] = useState(profile ? profile.name || "" : "");
+  const [baseUrl, setBaseUrl] = useState(
+    profile ? profile.base_url || "" : "https://api.openai.com/v1",
+  );
+  const [keys, setKeys] = useState(() => {
+    if (profile && Array.isArray(profile.keys) && profile.keys.length > 0) {
+      return profile.keys.map((keyName) => ({
+        name: keyName,
+        value: "",
+        present: providerKeyPresent(profile, keyName),
+      }));
+    }
+    keyCounter.current = 1;
+    return [
+      {
+        name: providerSecretName(draftKey.current, 1),
+        value: "",
+        present: false,
+      },
+    ];
+  });
+  const [models, setModels] = useState(() =>
+    profile && Array.isArray(profile.models) ? [...profile.models] : [],
+  );
+  const [defaultModel, setDefaultModel] = useState(() =>
+    profile && profile.default_model ? profile.default_model : "",
+  );
+  const [relayEnabled, setRelayEnabled] = useState(
+    Boolean(profile && profile.relay_enabled),
+  );
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [picker, setPicker] = useState(null);
+
+  const addKey = () => {
+    setError("");
+    let index = keyCounter.current + 1;
+    let secretName = providerSecretName(draftKey.current, index);
+    while (keys.some((row) => row.name === secretName)) {
+      index += 1;
+      secretName = providerSecretName(draftKey.current, index);
+    }
+    keyCounter.current = index;
+    setKeys((rows) => [
+      ...rows,
+      { name: secretName, value: "", present: false },
+    ]);
+  };
+
+  const updateKeyValue = (index, value) => {
+    setError("");
+    setKeys((rows) =>
+      rows.map((row, rowIndex) =>
+        rowIndex === index ? { ...row, value } : row,
+      ),
+    );
+  };
+
+  const removeKey = (index) => {
+    setError("");
+    setKeys((rows) =>
+      rows.length > 1 ? rows.filter((_, rowIndex) => rowIndex !== index) : rows,
+    );
+  };
+
+  const resolvedKeys = useCallback(
+    () => keys.filter((row) => row.present || row.value.trim() !== ""),
+    [keys],
+  );
+
+  const loadModels = async () => {
+    if (busy) return;
+    setError("");
+    const cleanUrl = baseUrl.trim().replace(/\/+$/, "");
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      setError("آدرس API باید با http:// یا https:// شروع شود.");
+      return;
+    }
+    const validKeys = resolvedKeys();
+    if (validKeys.length === 0) {
+      setError("برای بارگذاری مدل‌ها حداقل یک کلید API لازم است.");
+      return;
+    }
+    setBusy("models");
+    try {
+      for (const row of validKeys) {
+        if (row.value.trim() !== "") saveSecret(row.name, row.value.trim());
+      }
+      const response = await runTool(
+        "model.list_models",
+        {
+          base_url: cleanUrl,
+          keys: validKeys.map((row) => row.name),
+          relay_enabled: relayEnabled,
+          relay_url: relayUrl || "",
+        },
+        "model-openai",
+      );
+      const payload = providerToolResult(response) || {};
+      const fetched = providerNormalizeModels(payload.models);
+      if (fetched.length === 0) {
+        throw new Error("این ارائه‌دهنده هیچ مدلی برنگرداند.");
+      }
+      setKeys((rows) =>
+        rows.map((row) =>
+          row.value.trim() !== ""
+            ? { ...row, value: "", present: true }
+            : row,
+        ),
+      );
+      const combined = providerPickerModels(models, fetched);
+      setPicker({
+        models: combined,
+        checked: models.filter((id) => combined.some((m) => m.id === id)),
+      });
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const applyPickedModels = (chosen) => {
+    setModels(chosen);
+    setDefaultModel((current) =>
+      chosen.includes(current) ? current : chosen[0] || "",
+    );
+    setPicker(null);
+    setError("");
+  };
+
+  const save = async () => {
+    if (busy) return;
+    setError("");
+    const cleanName = name.trim();
+    const cleanUrl = baseUrl.trim().replace(/\/+$/, "");
+    if (!cleanName) {
+      setError("نام پروفایل را وارد کنید.");
+      return;
+    }
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      setError("آدرس API باید با http:// یا https:// شروع شود.");
+      return;
+    }
+    const validKeys = resolvedKeys();
+    if (validKeys.length === 0) {
+      setError("حداقل یک کلید API وارد کنید.");
+      return;
+    }
+    if (models.length === 0) {
+      setError(
+        "حداقل یک مدل انتخاب کنید؛ ابتدا «بارگذاری مدل‌ها» را بزنید.",
+      );
+      return;
+    }
+    const chosenDefault = models.includes(defaultModel)
+      ? defaultModel
+      : models[0];
+    setBusy("save");
+    let payload = null;
+    try {
+      for (const row of validKeys) {
+        if (row.value.trim() !== "") {
+          saveSecret(row.name, row.value.trim());
+        }
+      }
+      const input = {
+        name: cleanName,
+        base_url: cleanUrl,
+        keys: validKeys.map((row) => row.name),
+        models,
+        default_model: chosenDefault,
+        relay_enabled: relayEnabled,
+      };
+      if (!isNew) input.id = profile.id;
+      const response = await runTool(
+        "model.profiles.save",
+        input,
+        "model-openai",
+      );
+      payload = providerToolResult(response) || {};
+    } catch (caught) {
+      setError(errorMessage(caught));
+      return;
+    } finally {
+      setBusy("");
+    }
+    onSaved(payload, cleanName);
+  };
+
+  return html`
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label=${isNew ? "افزودن پروفایل" : "ویرایش پروفایل"}
+    >
+      <div class="modal modal-wide provider-modal">
+        <h2 class="modal-title">
+          ${isNew ? "افزودن پروفایل" : "ویرایش پروفایل"}
+        </h2>
+        ${error ? html`<div class="error-box">${error}</div>` : null}
+        <div class="field">
+          <label for="provider-profile-name">نام پروفایل</label>
+          <input
+            id="provider-profile-name"
+            class="input"
+            type="text"
+            placeholder="مثلاً OpenAI یا Vercel"
+            value=${name}
+            disabled=${!!busy}
+            onInput=${(event) => {
+              setError("");
+              setName(event.currentTarget.value);
+            }}
+          />
+        </div>
+        <div class="field">
+          <label for="provider-profile-base-url">آدرس API (Base URL)</label>
+          <input
+            id="provider-profile-base-url"
+            class="input"
+            dir="ltr"
+            type="url"
+            placeholder="https://api.openai.com/v1"
+            value=${baseUrl}
+            disabled=${!!busy}
+            onInput=${(event) => {
+              setError("");
+              setBaseUrl(event.currentTarget.value);
+            }}
+          />
+          <span class="hint">
+            ریشهٔ API سازگار با OpenAI، بدون /chat/completions
+          </span>
+        </div>
+        <div class="field">
+          <div class="row-between">
+            <label>کلیدهای API</label>
+            <button
+              type="button"
+              class="btn btn-small"
+              disabled=${!!busy}
+              onClick=${addKey}
+            >
+              + افزودن کلید
+            </button>
+          </div>
+          <div class="stack provider-key-list">
+            ${keys.map(
+              (row, index) => html`
+                <div class="provider-key-row" key=${row.name}>
+                  <input
+                    class="input"
+                    dir="ltr"
+                    type="password"
+                    autocomplete="off"
+                    aria-label=${"کلید API " + faNumber(index + 1)}
+                    placeholder=${row.present
+                      ? "ذخیره‌شده در Keystore؛ برای تغییر، کلید جدید را وارد کنید"
+                      : "sk-..."}
+                    value=${row.value}
+                    disabled=${!!busy}
+                    onInput=${(event) =>
+                      updateKeyValue(index, event.currentTarget.value)}
+                  />
+                  ${row.present
+                    ? html`<span class="badge ok">ذخیره‌شده</span>`
+                    : null}
+                  <button
+                    type="button"
+                    class="btn btn-small btn-ghost"
+                    aria-label=${"حذف کلید " + faNumber(index + 1)}
+                    disabled=${keys.length <= 1 || !!busy}
+                    onClick=${() => removeKey(index)}
+                  >
+                    حذف
+                  </button>
+                </div>
+              `,
+            )}
+          </div>
+          <span class="hint">
+            درخواست‌ها به‌صورت چرخشی (Round-robin) بین کلیدها پخش می‌شوند؛ اگر
+            کلیدی خطای ۴۰۱، ۴۰۲، ۴۰۳ یا ۴۲۹ بدهد، کلید بعدی امتحان می‌شود.
+          </span>
+        </div>
+        <div class="field">
+          <div class="row-between">
+            <label>مدل‌ها</label>
+            <button
+              type="button"
+              class="btn btn-small btn-primary"
+              disabled=${!!busy}
+              onClick=${loadModels}
+            >
+              ${busy === "models" ? "در حال بارگذاری…" : "بارگذاری مدل‌ها"}
+            </button>
+          </div>
+          ${models.length > 0
+            ? html`
+                <div class="row provider-models">
+                  ${models.map(
+                    (id) => html`
+                      <span class="chip provider-model-chip" key=${id} dir="ltr">
+                        ${id}
+                      </span>
+                    `,
+                  )}
+                </div>
+              `
+            : html`
+                <span class="hint">
+                  هنوز مدلی انتخاب نشده است. «بارگذاری مدل‌ها» فهرست مدل‌های
+                  ارائه‌دهنده را می‌آورد تا انتخاب کنید.
+                </span>
+              `}
+        </div>
+        <div class="field">
+          <label for="provider-profile-default-model">مدل پیش‌فرض</label>
+          <select
+            id="provider-profile-default-model"
+            class="select"
+            value=${models.includes(defaultModel)
+              ? defaultModel
+              : models[0] || ""}
+            disabled=${models.length === 0 || !!busy}
+            onChange=${(event) =>
+              setDefaultModel(event.currentTarget.value)}
+          >
+            ${models.length === 0
+              ? html`<option value="">—</option>`
+              : models.map(
+                  (id) =>
+                    html`<option key=${id} value=${id}>${id}</option>`,
+                )}
+          </select>
+        </div>
+        <div class="field">
+          <label class="provider-toggle">
+            <input
+              type="checkbox"
+              checked=${relayEnabled}
+              disabled=${!!busy}
+              onChange=${(event) =>
+                setRelayEnabled(event.currentTarget.checked)}
+            />
+            <span>عبور درخواست‌های این پروفایل از رله</span>
+          </label>
+          ${relayEnabled && !relayUrl
+            ? html`
+                <span class="hint provider-warn-text">
+                  آدرس رله هنوز ذخیره نشده است؛ تا ذخیرهٔ آن در پایین صفحه،
+                  درخواست‌ها مستقیم ارسال می‌شوند.
+                </span>
+              `
+            : html`
+                <span class="hint">
+                  وقتی رله فعال باشد، درخواست‌ها با سربرگ‌های
+                  <code dir="ltr">x-relay-target</code> و
+                  <code dir="ltr">x-relay-path</code> به آدرس رله فرستاده
+                  می‌شوند.
+                </span>
+              `}
+        </div>
+        <div class="row top-gap">
+          <button
+            type="button"
+            class="btn btn-primary grow"
+            disabled=${!!busy}
+            onClick=${save}
+          >
+            ${busy === "save" ? "در حال ذخیره…" : "ذخیرهٔ پروفایل"}
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost grow"
+            disabled=${!!busy}
+            onClick=${onClose}
+          >
+            انصراف
+          </button>
+        </div>
+        ${!isNew && onDelete
+          ? html`
+              <div class="row top-gap">
+                <button
+                  type="button"
+                  class="btn btn-danger btn-small"
+                  disabled=${!!busy}
+                  onClick=${() => onDelete(profile)}
+                >
+                  حذف پروفایل
+                </button>
+              </div>
+            `
+          : null}
+        ${picker
+          ? html`
+              <${ProviderModelPicker}
+                key="picker"
+                models=${picker.models}
+                initialChecked=${picker.checked}
+                onApply=${applyPickedModels}
+                onClose=${() => setPicker(null)}
+              />
+            `
+          : null}
+      </div>
+    </div>
+  `;
+}
+
+function ProvidersPage({ onRefreshModels } = {}) {
+  const [plugins, setPlugins] = useState([]);
+  const [profiles, setProfiles] = useState([]);
+  const [relayUrl, setRelayUrl] = useState("");
+  const [relayDraft, setRelayDraft] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState("");
+  const [profileModal, setProfileModal] = useState(null);
+  const modalCounter = useRef(0);
+  const confirmDialog = useConfirm();
+  const confirmRef = useRef(confirmDialog.confirm);
+  confirmRef.current = confirmDialog.confirm;
+
+  const runTool = useCallback(async (tool, input, plugin) => {
+    let result = await callTool(tool, input, plugin);
+    if (result && result.requires_approval) {
+      if (
+        !(await confirmRef.current(
+          "این عملیات نیاز به تأیید دارد. تأیید می‌کنید؟",
+        ))
+      ) {
+        throw new Error("عملیات تأیید نشد.");
+      }
+      result = await callTool(tool, input, plugin, result.approval);
+    }
+    return result;
+  }, []);
+
+  const applyPayload = useCallback((payload) => {
+    if (!payload || typeof payload !== "object") return;
+    if (Array.isArray(payload.profiles)) setProfiles(payload.profiles);
+    if (payload.relay_url !== undefined) {
+      const url = payload.relay_url || "";
+      setRelayUrl(url);
+      setRelayDraft(url);
+    }
+  }, []);
+
+  const refreshCatalog = useCallback(() => {
+    if (typeof onRefreshModels === "function") onRefreshModels();
+  }, [onRefreshModels]);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const data = await api("/plugins");
+      const body = (data && data.result) || {};
+      const list = Array.isArray(body) ? body : body.plugins || [];
+      setPlugins(list);
+      const modelPlugin = list.find((plugin) => plugin.id === "model-openai");
+      if (modelPlugin) {
+        const response = await runTool(
+          "model.profiles.list",
+          {},
+          "model-openai",
+        );
+        applyPayload(providerToolResult(response));
+      }
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setLoading(false);
+    }
+  }, [applyPayload, runTool]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const modelPlugin = useMemo(
+    () => plugins.find((plugin) => plugin.id === "model-openai") || null,
+    [plugins],
+  );
+  const providerReady = Boolean(
+    modelPlugin &&
+      modelPlugin.enabled !== false &&
+      (!modelPlugin.status || modelPlugin.status === "loaded"),
+  );
+
+  const openNewProfile = () => {
+    modalCounter.current += 1;
+    setError("");
+    setNotice("");
+    setProfileModal({
+      key: "new-" + modalCounter.current,
+      profile: null,
+    });
+  };
+
+  const openEditProfile = (profile) => {
+    modalCounter.current += 1;
+    setError("");
+    setNotice("");
+    setProfileModal({
+      key: "edit-" + profile.id + "-" + modalCounter.current,
+      profile,
+    });
+  };
+
+  const closeModal = () => setProfileModal(null);
+
+  const handleSaved = (payload, savedName) => {
+    applyPayload(payload);
+    setProfileModal(null);
+    setNotice("پروفایل ذخیره شد: " + savedName);
+    refreshCatalog();
+  };
+
+  const removeProfile = useCallback(
+    async (profile) => {
+      const approved = await confirmDialog.confirm(
+        "پروفایل «" + (profile.name || profile.id) + "» حذف شود؟",
+      );
+      if (!approved) return false;
+      setBusy("delete:" + profile.id);
+      setError("");
+      setNotice("");
+      try {
+        const response = await runTool(
+          "model.profiles.delete",
+          { id: profile.id },
+          "model-openai",
+        );
+        applyPayload(providerToolResult(response));
+        setProfileModal(null);
+        setNotice("پروفایل حذف شد: " + (profile.name || profile.id));
+        refreshCatalog();
+        return true;
+      } catch (caught) {
+        setError(errorMessage(caught));
+        return false;
+      } finally {
+        setBusy("");
+      }
+    },
+    [applyPayload, confirmDialog, refreshCatalog, runTool],
+  );
+
+  const saveRelay = async () => {
+    if (busy) return;
+    setError("");
+    setNotice("");
+    const url = relayDraft.trim();
+    if (url && !/^https?:\/\//i.test(url)) {
+      setError("آدرس رله باید با http:// یا https:// شروع شود.");
+      return;
+    }
+    setBusy("relay");
+    try {
+      const response = await runTool(
+        "model.relay.set",
+        { url },
+        "model-openai",
+      );
+      applyPayload(providerToolResult(response));
+      setNotice(url ? "آدرس رله ذخیره شد." : "رله غیرفعال شد.");
+      refreshCatalog();
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return html`
+    <div class="stack provider-page">
+      ${notice ? html`<div class="notice">${notice}</div>` : null}
+      ${error ? html`<div class="error-box">${error}</div>` : null}
+      ${!loading && !error && !providerReady
+        ? html`
+            <div class="warn-box">
+              پلاگین «model-openai» فعال یا بارگذاری نشده است. برای مدیریت
+              پروفایل‌ها ابتدا آن را از بخش «پلاگین‌ها» فعال کنید.
+            </div>
+          `
+        : null}
+
+      <section class="card">
+        <div class="row-between">
+          <div class="provider-intro">
+            <h2>ارائه‌دهندگان</h2>
+            <p class="muted">
+              پروفایل‌های API سازگار با OpenAI را مدیریت کنید؛ مدل‌های همهٔ
+              پروفایل‌ها در فهرست مدل‌های چت ادغام می‌شوند و هر درخواست به
+              پروفایل مالک مدل می‌رسد.
+            </p>
+          </div>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled=${!providerReady || !!busy || loading}
+            onClick=${openNewProfile}
+          >
+            افزودن پروفایل
+          </button>
+        </div>
+      </section>
+
+      <div class="provider-list" data-testid="provider-list">
+        <section
+          class="card stack provider-card provider-card-fixed"
+          data-profile-id="zenproxy"
+        >
+          <div class="row-between">
+            <div class="provider-heading">
+              <h2>Zen proxy</h2>
+              <span class="muted">
+                درگاه رایگان داخلی؛ مدل‌هایی مثل big-pickle همیشه از اینجا
+                در دسترس‌اند.
+              </span>
+            </div>
+            <div class="row">
+              <span class="badge ok">ثابت</span>
+              <span class="badge">همیشه فعال</span>
+            </div>
+          </div>
+          <p class="muted">
+            این ارائه‌دهنده همیشه در ابتدای فهرست است، مدل‌هایش با پروفایل‌های
+            دیگر ادغام می‌شوند و درخواست‌هایش مستقیم و بدون رله ارسال می‌شوند.
+          </p>
+        </section>
+
+        ${loading
+          ? html`
+              <div class="card">
+                <p class="muted">در حال بارگذاری پروفایل‌ها…</p>
+              </div>
+            `
+          : profiles.map((profile) => {
+              const keyNames = Array.isArray(profile.keys) ? profile.keys : [];
+              const profileModels = Array.isArray(profile.models)
+                ? profile.models
+                : [];
+              const missingKeys = keyNames.filter(
+                (keyName) => !providerKeyPresent(profile, keyName),
+              );
+              const shownModels = profileModels.slice(0, 6);
+              const hiddenCount = profileModels.length - shownModels.length;
+              return html`
+                <section
+                  class="card stack provider-card"
+                  key=${profile.id}
+                  data-profile-id=${profile.id}
+                >
+                  <div class="row-between">
+                    <div class="provider-heading">
+                      <h2>${profile.name || "بدون نام"}</h2>
+                      <span class="muted provider-url" dir="ltr">
+                        ${profile.base_url}
+                      </span>
+                    </div>
+                    <div class="row">
+                      <span
+                        class="badge ${profile.relay_enabled ? "ok" : ""}"
+                      >
+                        ${profile.relay_enabled ? "رله فعال" : "مستقیم"}
+                      </span>
+                      <span
+                        class="badge ${missingKeys.length ? "failed" : "ok"}"
+                      >
+                        ${missingKeys.length ? "کلید ناقص" : "کلیدها آماده"}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="provider-meta">
+                    <span>${faNumber(profileModels.length)} مدل</span>
+                    <span>${faNumber(keyNames.length)} کلید API</span>
+                    ${keyNames.length > 1
+                      ? html`<span>چرخشی با جایگزینی خودکار</span>`
+                      : null}
+                    ${profile.default_model
+                      ? html`
+                          <span>
+                            پیش‌فرض:
+                            <span dir="ltr">${profile.default_model}</span>
+                          </span>
+                        `
+                      : null}
+                  </div>
+                  ${profileModels.length > 0
+                    ? html`
+                        <div class="row provider-models">
+                          ${shownModels.map(
+                            (id) => html`
+                              <span
+                                class="chip provider-model-chip"
+                                key=${id}
+                                dir="ltr"
+                              >
+                                ${id}
+                              </span>
+                            `,
+                          )}
+                          ${hiddenCount > 0
+                            ? html`
+                                <span class="chip">
+                                  +${faNumber(hiddenCount)} مدل دیگر
+                                </span>
+                              `
+                            : null}
+                        </div>
+                      `
+                    : null}
+                  ${missingKeys.length > 0
+                    ? html`
+                        <div class="warn-box">
+                          ${faNumber(missingKeys.length)} کلید از
+                          ${faNumber(keyNames.length)} کلید در Keystore ذخیره
+                          نشده است. برای وارد کردن دوبارهٔ آن، پروفایل را ویرایش
+                          کنید.
+                        </div>
+                      `
+                    : null}
+                  <div class="provider-actions">
+                    <button
+                      type="button"
+                      class="btn btn-small btn-primary"
+                      disabled=${!!busy}
+                      onClick=${() => openEditProfile(profile)}
+                    >
+                      تنظیمات
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-small btn-danger"
+                      disabled=${!!busy}
+                      onClick=${() => removeProfile(profile)}
+                    >
+                      ${busy === "delete:" + profile.id
+                        ? "در حال حذف…"
+                        : "حذف"}
+                    </button>
+                  </div>
+                </section>
+              `;
+            })}
+
+        ${!loading && profiles.length === 0 && providerReady
+          ? html`
+              <div class="card">
+                <p class="muted">
+                  هنوز پروفایلی ثبت نشده است. با «افزودن پروفایل» اولین
+                  ارائه‌دهنده را بسازید.
+                </p>
+              </div>
+            `
+          : null}
+      </div>
+
+      <section class="card stack provider-relay" data-section="relay">
+        <div class="row-between">
+          <h2>رلهٔ سراسری درخواست‌ها</h2>
+          <span class="badge ${relayUrl ? "ok" : ""}">
+            ${relayUrl ? "تنظیم‌شده" : "تنظیم‌نشده"}
+          </span>
+        </div>
+        <p class="muted">
+          اگر یک Worker یا سرور واسط دارید، آدرسش را اینجا ذخیره کنید و در هر
+          پروفایل گزینهٔ «عبور از رله» را روشن کنید. درخواست‌های رله‌شده سربرگ‌های
+          <code dir="ltr">x-relay-target</code> و
+          <code dir="ltr">x-relay-path</code> را همراه دارند.
+        </p>
+        <div class="field provider-relay-field">
+          <label for="provider-relay-url">آدرس رله</label>
+          <div class="row provider-relay-row">
+            <input
+              id="provider-relay-url"
+              class="input grow"
+              dir="ltr"
+              type="url"
+              placeholder="https://relay.example.workers.dev"
+              aria-label="آدرس رله"
+              value=${relayDraft}
+              disabled=${!!busy || !providerReady}
+              onInput=${(event) => setRelayDraft(event.currentTarget.value)}
+            />
+            <button
+              type="button"
+              class="btn btn-primary"
+              disabled=${!!busy || !providerReady}
+              onClick=${saveRelay}
+            >
+              ${busy === "relay" ? "در حال ذخیره…" : "ذخیرهٔ آدرس رله"}
+            </button>
+          </div>
+          <span class="hint">
+            خالی گذاشتن و ذخیره، رله را برای همهٔ پروفایل‌ها غیرفعال می‌کند.
+            Zen proxy همیشه مستقیم می‌ماند.
+          </span>
+        </div>
+      </section>
+
+      ${profileModal
+        ? html`
+            <${ProviderProfileModal}
+              key=${profileModal.key}
+              profile=${profileModal.profile}
+              relayUrl=${relayUrl}
+              runTool=${runTool}
+              onClose=${closeModal}
+              onSaved=${handleSaved}
+              onDelete=${removeProfile}
+            />
+          `
+        : null}
+      ${confirmDialog.pending
+        ? html`<${ConfirmDialog}
+            message=${confirmDialog.pending}
+            onDecide=${confirmDialog.decide}
+          />`
+        : null}
+    </div>
+  `;
+}
+
+/* ------------------------------------------------------------------ */
 /* App shell                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -4710,7 +5717,10 @@ function App() {
           : null}
         ${page === "files" ? html`<${FilesPage} />` : null}
         ${page === "provider"
-          ? html`<${PluginsPage} key="provider" initialPluginId="model-openai" />`
+          ? html`<${ProvidersPage}
+              key="provider"
+              onRefreshModels=${refreshModels}
+            />`
           : null}
         ${page === "plugins" ? html`<${PluginsPage} key="plugins" />` : null}
         ${page === "skills"

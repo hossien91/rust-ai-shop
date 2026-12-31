@@ -1,12 +1,23 @@
 //! # model-openai
 //!
 //! WASM plugin for the Extism runtime that forwards chat completion requests
-//! to the OpenAI API. It provides the `model` service (version `1.0.0`) that
-//! other plugins reach through the host's service bridge, and asks for
-//! `log`, `secrets` (the `openai_api_key` bearer token) and
-//! `http:api.openai.com`. It exposes one tool, `model.chat`, which takes a
-//! [`ChatCompletionRequest`]-shaped JSON object and returns
-//! `{"content": ..., "tool_calls": [...], "usage": {...}}`.
+//! to one or more OpenAI-compatible providers. It provides the `model` service
+//! (version `1.0.0`) that other plugins reach through the host's service
+//! bridge and asks for `log`, `kv`, `secrets` and `http:*`.
+//!
+//! Providers are stored as *profiles* under [`PROFILES_KEY`]: each profile has
+//! a name, Base URL, a pool of API-key names (round-robin with failover on
+//! 401/402/403/429), the models it offers and a per-profile relay switch. A
+//! single global relay URL lives under [`RELAY_URL_KEY`]; relayed requests
+//! carry the `x-relay-target` / `x-relay-path` worker contract headers. An
+//! install that predates profiles (no [`PROFILES_KEY`]) is presented as one
+//! synthetic `default` profile built from the legacy KV keys.
+//!
+//! `model.chat` takes a [`ChatCompletionRequest`]-shaped JSON object, picks
+//! the profile that owns the requested model and returns
+//! `{"content": ..., "tool_calls": [...], "usage": {...}}`. `proxy.models`
+//! merges the models of every profile, and `model.profiles.list/save/delete`,
+//! `model.list_models` and `model.relay.set` back the Providers page.
 //!
 //! The plugin logic ([`ModelPlugin`]) is ordinary Rust, so it runs natively in
 //! unit tests with a recording [`Context`]; the HTTP call goes through
@@ -81,6 +92,61 @@ pub const USAGE_KEY: &str = "usage:totals";
 /// Name of the host secret holding the OpenAI API key.
 pub const API_KEY_SECRET: &str = "openai_api_key";
 
+/// KV key holding every configured provider profile as one JSON array.
+///
+/// Absent means "old install": a single synthetic profile is built from the
+/// legacy keys ([`BASE_URL_KEY`], [`MODEL_KEY`], [`MODELS_KEY`], …) so a
+/// configuration saved before profiles existed keeps working. Present but
+/// empty means the operator deleted every profile.
+pub const PROFILES_KEY: &str = "model:profiles";
+
+/// KV key holding the global relay URL. Empty or absent disables relaying.
+pub const RELAY_URL_KEY: &str = "model:relay_url";
+
+/// Prefix of the per-profile round-robin counter, stored as decimal text.
+const ROUND_ROBIN_PREFIX: &str = "model:rr:";
+
+/// How many API keys one request tries before giving up — the same cap
+/// Router extras puts on a key pool, so a broken pool cannot hammer upstream.
+const MAX_KEY_ATTEMPTS: usize = 4;
+
+/// Upstream statuses that mean "this key was rejected or is out of quota":
+/// move on to the next key instead of failing the chat.
+const RETRYABLE_STATUSES: [u16; 4] = [401, 402, 403, 429];
+
+/// One model provider profile: an OpenAI-compatible endpoint with its own
+/// Base URL, API key pool, chosen models and relay switch. Profiles live in
+/// [`PROFILES_KEY`]; the identifiers in [`Profile::keys`] are Keystore entry
+/// names, never the key values themselves.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Profile {
+    /// Stable id the UI edits and deletes by. The synthetic legacy profile
+    /// always uses `default`.
+    pub id: String,
+    /// Display name shown on the Providers page.
+    pub name: String,
+    /// API root: scheme, host, optional port and path, no trailing slash.
+    pub base_url: String,
+    /// Keystore entry names to rotate through, in order.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// Model ids the operator picked for this profile.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Model a chat should use when it names none of this profile's models.
+    #[serde(default)]
+    pub default_model: String,
+    /// Send this profile's requests through the global relay URL.
+    #[serde(default)]
+    pub relay_enabled: bool,
+    /// Default sampling temperature (`0..=2`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    /// Default reply-token ceiling, when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
 /// Tools this plugin exposes.
 pub const TOOLS: &[Tool] = &[
     Tool::with_schema(
@@ -100,8 +166,8 @@ pub const TOOLS: &[Tool] = &[
     ),
     Tool::with_schema(
         "model.list_models",
-        "Fetch the model ids the configured endpoint offers, so a provider's model list can be extracted.",
-        r#"{"type":"object","properties":{}}"#,
+        "Fetch the model ids an OpenAI-compatible endpoint offers. Optional draft fields (base_url, keys, relay_enabled, relay_url) let the add-profile dialog list models before the profile is saved; omitted fields use the default profile.",
+        r#"{"type":"object","properties":{"base_url":{"type":"string","description":"Draft API root; defaults to the default profile."},"keys":{"type":"array","items":{"type":"string"},"description":"Keystore entry names of the API keys to try, in order."},"relay_enabled":{"type":"boolean","description":"Draft relay switch."},"relay_url":{"type":"string","description":"Draft relay URL; defaults to the saved one."},"profile_id":{"type":"string","description":"Existing profile whose settings seed the draft."}}}"#,
     ),
     Tool::with_schema(
         "proxy.models",
@@ -113,7 +179,192 @@ pub const TOOLS: &[Tool] = &[
         "Cumulative token usage across every chat this provider served: prompt, completion, cache hits, total, request count and the last prompt size. Zeros until the first chat. Output: {\"prompt_tokens\":N,\"completion_tokens\":N,\"cached_tokens\":N,\"total_tokens\":N,\"requests\":N,\"last_prompt_tokens\":N}.",
         r#"{"type":"object","properties":{}}"#,
     ),
+    Tool::with_schema(
+        "model.profiles.list",
+        "List the saved model provider profiles and the global relay URL. Secret values are never returned: each profile names its Keystore entries and says whether each one is present.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
+        "model.profiles.save",
+        "Create or update a model provider profile: name, Base URL, API key secret names (rotation order), selected models, default model and relay switch. Omitted fields on an existing profile are left unchanged. Returns the full profile list and relay URL.",
+        r#"{"type":"object","properties":{"id":{"type":"string","description":"Profile id; omit to create a new one."},"name":{"type":"string"},"base_url":{"type":"string","description":"API root, e.g. https://api.openai.com/v1 — no /chat/completions."},"keys":{"type":"array","items":{"type":"string"},"description":"Keystore entry names, in rotation order."},"models":{"type":"array","items":{"type":"string"},"description":"Model ids offered in the chat picker."},"default_model":{"type":"string","description":"Default model id for this profile; defaults to the first selected model."},"relay_enabled":{"type":"boolean","description":"Route this profile's requests through the global relay URL."},"temperature":{"type":"number","description":"0..=2"},"max_tokens":{"type":"integer","description":"Greater than 0"}}}"#,
+    ),
+    Tool::with_schema(
+        "model.profiles.delete",
+        "Delete a saved model provider profile by id. Returns the remaining profile list and relay URL.",
+        r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "model.relay.set",
+        "Set or clear the global relay URL that every relay-enabled profile sends its requests through (Cloudflare Worker contract: x-relay-target and x-relay-path headers). An empty url clears it.",
+        r#"{"type":"object","properties":{"url":{"type":"string","description":"Relay URL, e.g. https://relay.example.workers.dev — empty to disable."}}}"#,
+    ),
 ];
+
+/// Whether `name` is a Keystore entry name the Android bridge accepts
+/// (`^[a-z0-9_.-]{1,128}$`), so a profile can never point at a name the
+/// secret store refuses to read.
+fn is_valid_secret_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name.chars().all(|ch| {
+            ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '.' | '-')
+        })
+}
+
+/// A profile id only needs to be safe inside a KV key and a JSON document.
+fn is_valid_profile_id(id: &str) -> bool {
+    is_valid_secret_name(id)
+}
+
+/// Normalise and validate an absolute http(s) URL: trimmed, no trailing slash.
+fn validate_url(url: &str, tool: &str) -> Result<String, PluginError> {
+    let trimmed = url.trim().trim_end_matches('/').to_string();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err(PluginError::invalid_input(
+            tool,
+            format!("url must start with http:// or https://, got {trimmed:?}"),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// A lowercase slug for a profile id derived from its display name.
+fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').chars().take(48).collect::<String>();
+    if slug.is_empty() {
+        "profile".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Read a KV entry as trimmed text, treating a missing or unreadable entry as
+/// absent (a missing `Kv` grant must not fail a chat).
+fn kv_text<C: Context>(context: &mut C, key: &str) -> Option<String> {
+    context
+        .kv_get(key)
+        .ok()
+        .flatten()
+        .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+/// Split an absolute URL into `(origin, path+query)`, the two headers the
+/// relay contract wants. `None` for anything that is not scheme://host/….
+fn split_url(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], &rest[index..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return None;
+    }
+    let origin = format!("{scheme}://{authority}");
+    let path = if path.is_empty() {
+        "/".to_string()
+    } else {
+        path.to_string()
+    };
+    Some((origin, path))
+}
+
+/// Host part of an absolute URL without port or userinfo.
+fn host_of(url: &str) -> Option<String> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split('/').next()?;
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port.split(']').next().map(|h| format!("{h}]"))?
+    } else {
+        host_port.split(':').next()?.to_string()
+    };
+    Some(host.to_ascii_lowercase())
+}
+
+/// Loopback hosts must never be sent through a remote relay.
+fn is_local_host(host: &str) -> bool {
+    matches!(
+        host,
+        "localhost" | "127.0.0.1" | "::1" | "[::1]" | "0.0.0.0" | "[::0]"
+    ) || host.starts_with("127.")
+}
+
+/// Where one upstream request actually goes: the direct URL, or the relay
+/// URL plus the `x-relay-target` / `x-relay-path` headers.
+struct WireTarget {
+    url: String,
+    relay: Option<(String, String)>,
+}
+
+/// Apply the same bypass rules Router extras uses: relay only when the
+/// profile asks for it, a relay URL is saved, the upstream is not loopback
+/// and the relay host is not the upstream itself (which would recurse).
+fn wire_target(target_url: &str, relay_enabled: bool, relay_url: &str) -> WireTarget {
+    let direct = || WireTarget {
+        url: target_url.to_string(),
+        relay: None,
+    };
+    if !relay_enabled || relay_url.trim().is_empty() {
+        return direct();
+    }
+    let Some((origin, path)) = split_url(target_url) else {
+        return direct();
+    };
+    let upstream_host = host_of(target_url).unwrap_or_default();
+    if is_local_host(&upstream_host) {
+        return direct();
+    }
+    if host_of(relay_url) == Some(upstream_host) {
+        return direct();
+    }
+    WireTarget {
+        url: relay_url.trim().trim_end_matches('/').to_string(),
+        relay: Some((origin, path)),
+    }
+}
+
+/// The model ids a profile offers: its chosen list, or its default model when
+/// the list is empty so a profile can never advertise nothing.
+fn profile_models(profile: &Profile) -> Vec<String> {
+    let mut ids: Vec<String> = profile
+        .models
+        .iter()
+        .map(|model| model.trim().to_string())
+        .filter(|model| !model.is_empty())
+        .collect();
+    if ids.is_empty() {
+        let fallback = profile.default_model.trim();
+        ids.push(if fallback.is_empty() {
+            DEFAULT_MODEL.to_string()
+        } else {
+            fallback.to_string()
+        });
+    }
+    ids
+}
+
+/// The model a profile defaults to: its `default_model`, or the first offered
+/// model when that is empty.
+fn profile_default_model(profile: &Profile) -> String {
+    let default = profile.default_model.trim();
+    if !default.is_empty() {
+        return default.to_string();
+    }
+    profile_models(profile)
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_MODEL.to_string())
+}
 
 /// Model ids out of a `/models` response: OpenAI's `{"data":[{"id":…}]}`
 /// or a gateway's `{"models":["…"]}`. Anything else yields no ids, which
@@ -336,38 +587,104 @@ impl<C> ModelPlugin<C> {
 }
 
 impl<C: Context> ModelPlugin<C> {
-    /// The saved API root, without a trailing slash, or [`DEFAULT_BASE_URL`].
-    ///
-    /// An unreadable KV (the `Kv` capability was not granted) falls back to
-    /// the default rather than failing the call: talking to the stock
-    /// endpoint is still a working configuration, and `chat` reports the real
-    /// problem — the API key — on its own.
-    pub fn base_url(&mut self) -> String {
+    /// The stored profiles, or one synthetic legacy profile built from the
+    /// old single-provider keys when nothing has been saved under
+    /// [`PROFILES_KEY`] yet.
+    pub fn profiles(&mut self) -> Vec<Profile> {
+        if let Some(profiles) = self.stored_profiles() {
+            return profiles;
+        }
+        vec![self.legacy_profile()]
+    }
+
+    /// The stored profile list, `None` when the key is absent or unreadable.
+    fn stored_profiles(&mut self) -> Option<Vec<Profile>> {
         self.context
-            .kv_get(BASE_URL_KEY)
+            .kv_get(PROFILES_KEY)
             .ok()
             .flatten()
-            .map(|bytes| {
-                String::from_utf8_lossy(&bytes)
-                    .trim_end_matches('/')
-                    .to_string()
+            .and_then(|bytes| serde_json::from_slice::<Vec<Profile>>(&bytes).ok())
+    }
+
+    /// The single provider an old install had, expressed as a profile.
+    fn legacy_profile(&mut self) -> Profile {
+        let base_url = kv_text(&mut self.context, BASE_URL_KEY)
+            .map(|url| url.trim_end_matches('/').to_string())
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+        let default_model =
+            kv_text(&mut self.context, MODEL_KEY).unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        let name = kv_text(&mut self.context, NAME_KEY).unwrap_or_else(|| "OpenAI".to_string());
+        let models: Vec<String> = self
+            .context
+            .kv_get(MODELS_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
+            .map(|ids| {
+                ids.into_iter()
+                    .map(|id| id.trim().to_string())
+                    .filter(|id| !id.is_empty())
+                    .collect()
             })
+            .filter(|ids: &Vec<String>| !ids.is_empty())
+            .unwrap_or_else(|| vec![default_model.clone()]);
+        let temperature =
+            kv_text(&mut self.context, TEMPERATURE_KEY).and_then(|value| value.parse::<f64>().ok());
+        let max_tokens =
+            kv_text(&mut self.context, MAX_TOKENS_KEY).and_then(|value| value.parse::<u32>().ok());
+        Profile {
+            id: "default".to_string(),
+            name,
+            base_url,
+            keys: vec![API_KEY_SECRET.to_string()],
+            models,
+            default_model,
+            relay_enabled: false,
+            temperature,
+            max_tokens,
+        }
+    }
+
+    /// Persist `profiles` under [`PROFILES_KEY`]. An empty slice is stored as
+    /// `[]` (all profiles deleted), which is distinct from an absent key.
+    pub fn save_profiles(&mut self, profiles: &[Profile]) -> Result<(), PluginError> {
+        let text = serde_json::to_string(profiles).map_err(|error| PluginError::Internal {
+            message: format!("encoding the provider profiles: {error}"),
+        })?;
+        self.context.kv_set(PROFILES_KEY, text.as_bytes())
+    }
+
+    /// Index of the profile a bare "the provider" reference means: the
+    /// synthetic `default` profile when present, otherwise the first one.
+    fn default_profile_index(profiles: &[Profile]) -> usize {
+        profiles
+            .iter()
+            .position(|profile| profile.id == "default")
+            .unwrap_or(0)
+    }
+
+    /// The saved API root of the default profile, without a trailing slash,
+    /// or [`DEFAULT_BASE_URL`].
+    pub fn base_url(&mut self) -> String {
+        let profiles = self.profiles();
+        profiles
+            .get(Self::default_profile_index(&profiles))
+            .map(|profile| profile.base_url.trim_end_matches('/').to_string())
             .filter(|value| !value.is_empty())
             .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
     }
 
-    /// The saved default model id, or [`DEFAULT_MODEL`].
+    /// The saved default model id of the default profile, or [`DEFAULT_MODEL`].
     pub fn model_id(&mut self) -> String {
-        self.context
-            .kv_get(MODEL_KEY)
-            .ok()
-            .flatten()
-            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-            .filter(|value| !value.is_empty())
+        let profiles = self.profiles();
+        profiles
+            .get(Self::default_profile_index(&profiles))
+            .map(profile_default_model)
             .unwrap_or_else(|| DEFAULT_MODEL.to_string())
     }
 
-    /// The full chat-completions endpoint for the configured Base URL.
+    /// The full chat-completions endpoint for the default profile's Base URL.
     pub fn endpoint(&mut self) -> String {
         format!("{}/chat/completions", self.base_url())
     }
@@ -408,33 +725,36 @@ impl<C: Context> ModelPlugin<C> {
             )
         })?;
 
-        if let Some(base_url) = request.base_url.filter(|value| !value.trim().is_empty()) {
-            let base_url = base_url.trim().trim_end_matches('/').to_string();
-            if !(base_url.starts_with("http://") || base_url.starts_with("https://")) {
-                return Err(PluginError::invalid_input(
-                    "model.configure",
-                    format!("base_url must start with http:// or https://, got {base_url:?}"),
-                ));
-            }
-            self.context.kv_set(BASE_URL_KEY, base_url.as_bytes())?;
-        }
-        if let Some(model) = request.model.filter(|value| !value.trim().is_empty()) {
-            self.context.kv_set(MODEL_KEY, model.trim().as_bytes())?;
-        }
-        if let Some(name) = request.name.filter(|value| !value.trim().is_empty()) {
-            self.context.kv_set(NAME_KEY, name.trim().as_bytes())?;
-        }
-        if let Some(models) = request.models {
-            let ids: Vec<String> = models
+        // Validate everything before writing anything, so a rejected value
+        // never leaves half of an edit behind.
+        let base_url = match request
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(url) => Some(validate_url(url, "model.configure")?),
+            None => None,
+        };
+        let model = request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let name = request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let models: Option<Vec<String>> = request.models.map(|models| {
+            models
                 .into_iter()
                 .map(|id| id.trim().to_string())
                 .filter(|id| !id.is_empty())
-                .collect();
-            let text = serde_json::to_string(&ids).map_err(|error| PluginError::Internal {
-                message: format!("encoding the model list: {error}"),
-            })?;
-            self.context.kv_set(MODELS_KEY, text.as_bytes())?;
-        }
+                .collect()
+        });
         if let Some(temperature) = request.temperature {
             // The OpenAI range is 0..=2; refusing it here means the chat
             // never sends a value the upstream would reject.
@@ -444,8 +764,6 @@ impl<C: Context> ModelPlugin<C> {
                     format!("temperature must be between 0 and 2, got {temperature}"),
                 ));
             }
-            self.context
-                .kv_set(TEMPERATURE_KEY, temperature.to_string().as_bytes())?;
         }
         if let Some(max_tokens) = request.max_tokens {
             if max_tokens == 0 {
@@ -454,128 +772,622 @@ impl<C: Context> ModelPlugin<C> {
                     "max_tokens must be greater than 0",
                 ));
             }
+        }
+
+        // Legacy keys stay written for old UI builds and the single-profile
+        // readers below; when profiles exist the default profile is updated
+        // as well so both views agree.
+        if let Some(url) = &base_url {
+            self.context.kv_set(BASE_URL_KEY, url.as_bytes())?;
+        }
+        if let Some(model) = &model {
+            self.context.kv_set(MODEL_KEY, model.as_bytes())?;
+        }
+        if let Some(name) = &name {
+            self.context.kv_set(NAME_KEY, name.as_bytes())?;
+        }
+        if let Some(ids) = &models {
+            let text = serde_json::to_string(ids).map_err(|error| PluginError::Internal {
+                message: format!("encoding the model list: {error}"),
+            })?;
+            self.context.kv_set(MODELS_KEY, text.as_bytes())?;
+        }
+        if let Some(temperature) = request.temperature {
+            self.context
+                .kv_set(TEMPERATURE_KEY, temperature.to_string().as_bytes())?;
+        }
+        if let Some(max_tokens) = request.max_tokens {
             self.context
                 .kv_set(MAX_TOKENS_KEY, max_tokens.to_string().as_bytes())?;
+        }
+
+        if let Some(mut profiles) = self.stored_profiles() {
+            let index = Self::default_profile_index(&profiles);
+            if let Some(profile) = profiles.get_mut(index) {
+                if let Some(url) = base_url {
+                    profile.base_url = url;
+                }
+                if let Some(model) = model {
+                    profile.default_model = model;
+                }
+                if let Some(name) = name {
+                    profile.name = name;
+                }
+                if let Some(ids) = models {
+                    profile.models = ids;
+                }
+                if let Some(temperature) = request.temperature {
+                    profile.temperature = Some(temperature);
+                }
+                if let Some(max_tokens) = request.max_tokens {
+                    profile.max_tokens = Some(max_tokens);
+                }
+            }
+            self.save_profiles(&profiles)?;
         }
 
         self.config_json()
     }
 
-    /// The saved default temperature, or `None` when none was set.
+    /// The saved default temperature of the default profile.
     pub fn temperature(&mut self) -> Option<f64> {
-        self.context
-            .kv_get(TEMPERATURE_KEY)
-            .ok()
-            .flatten()
-            .and_then(|bytes| String::from_utf8_lossy(&bytes).parse().ok())
+        let profiles = self.profiles();
+        profiles
+            .get(Self::default_profile_index(&profiles))
+            .and_then(|profile| profile.temperature)
     }
 
-    /// The saved default reply-token ceiling, or `None` when none was set.
+    /// The saved default reply-token ceiling of the default profile.
     pub fn max_tokens(&mut self) -> Option<u32> {
-        self.context
-            .kv_get(MAX_TOKENS_KEY)
-            .ok()
-            .flatten()
-            .and_then(|bytes| String::from_utf8_lossy(&bytes).parse().ok())
+        let profiles = self.profiles();
+        profiles
+            .get(Self::default_profile_index(&profiles))
+            .and_then(|profile| profile.max_tokens)
     }
 
     /// The current configuration, as [`configure`] returns it.
     ///
-    /// `secret` names the Keystore entry this provider reads its API key
-    /// from, so the UI can write the key straight to the Keystore instead of
-    /// carrying it across the local HTTP bridge.
+    /// The top-level fields describe the default profile (the same names an
+    /// old UI expects); `profiles` and `relay_url` are the full multi-profile
+    /// view. `secret` names the Keystore entry the legacy UI should write,
+    /// so the key still goes straight to the Keystore instead of over the
+    /// local HTTP bridge.
     pub fn config_json(&mut self) -> Result<Vec<u8>, PluginError> {
-        let base_url = self.base_url();
-        let model = self.model_id();
-        let name = self.display_name();
-        let models = self.model_choices();
+        let profiles = self.profiles();
+        let default = profiles
+            .get(Self::default_profile_index(&profiles))
+            .cloned()
+            .unwrap_or_else(|| Profile {
+                id: "default".to_string(),
+                name: "OpenAI".to_string(),
+                base_url: DEFAULT_BASE_URL.to_string(),
+                keys: vec![API_KEY_SECRET.to_string()],
+                models: vec![DEFAULT_MODEL.to_string()],
+                default_model: DEFAULT_MODEL.to_string(),
+                relay_enabled: false,
+                temperature: None,
+                max_tokens: None,
+            });
+        let base_url = if default.base_url.trim().is_empty() {
+            DEFAULT_BASE_URL.to_string()
+        } else {
+            default.base_url.trim_end_matches('/').to_string()
+        };
+        let profile_items: Vec<serde_json::Value> = profiles
+            .iter()
+            .map(|profile| self.profile_json(profile))
+            .collect();
+        let relay_url = self.relay_url();
         serde_json::to_vec(&serde_json::json!({
-            "name": name,
+            "name": if default.name.trim().is_empty() { "OpenAI".to_string() } else { default.name.clone() },
             "base_url": base_url,
-            "model": model,
-            "models": models,
-            "temperature": self.temperature(),
-            "max_tokens": self.max_tokens(),
+            "model": profile_default_model(&default),
+            "models": profile_models(&default),
+            "temperature": default.temperature,
+            "max_tokens": default.max_tokens,
             "endpoint": format!("{base_url}/chat/completions"),
             "secret": API_KEY_SECRET,
+            "relay_url": relay_url,
+            "profiles": profile_items,
         }))
         .map_err(|error| PluginError::Internal {
             message: format!("encoding the model configuration: {error}"),
         })
     }
 
-    /// Fetch `{base_url}/models` with the stored API key — the "extract
-    /// models" button in the Providers page.
+    /// The global relay URL, or an empty string when relaying is off.
+    pub fn relay_url(&mut self) -> String {
+        kv_text(&mut self.context, RELAY_URL_KEY)
+            .map(|url| url.trim_end_matches('/').to_string())
+            .unwrap_or_default()
+    }
+
+    /// `model.relay.set`: store or clear the global relay URL.
+    pub fn set_relay(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[derive(Debug, Default, Deserialize)]
+        struct RelayRequest {
+            #[serde(default)]
+            url: Option<String>,
+            #[serde(default)]
+            relay_url: Option<String>,
+        }
+        let request: RelayRequest = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input("model.relay.set", format!("expected a relay url: {error}"))
+        })?;
+        let raw = request.url.or(request.relay_url).unwrap_or_default();
+        let trimmed = raw.trim();
+        let normalized = if trimmed.is_empty() {
+            String::new()
+        } else {
+            validate_url(trimmed, "model.relay.set")?
+        };
+        self.context.kv_set(RELAY_URL_KEY, normalized.as_bytes())?;
+        serde_json::to_vec(&serde_json::json!({ "relay_url": normalized })).map_err(|error| {
+            PluginError::Internal {
+                message: format!("encoding the relay URL: {error}"),
+            }
+        })
+    }
+
+    /// One profile as the UI sees it: secret *names* and whether each is
+    /// present, never a secret value.
+    fn profile_json(&mut self, profile: &Profile) -> serde_json::Value {
+        let mut key_present = serde_json::Map::new();
+        if self.context.granted(&Capability::Secrets) {
+            for key in &profile.keys {
+                let present = self.context.secret(key).is_ok();
+                key_present.insert(key.clone(), serde_json::Value::Bool(present));
+            }
+        }
+        serde_json::json!({
+            "id": profile.id,
+            "name": profile.name,
+            "base_url": profile.base_url,
+            "keys": profile.keys,
+            "key_present": key_present,
+            "models": profile_models(profile),
+            "default_model": profile_default_model(profile),
+            "relay_enabled": profile.relay_enabled,
+            "temperature": profile.temperature,
+            "max_tokens": profile.max_tokens,
+        })
+    }
+
+    /// `{profiles:[…], relay_url:"…"}` — what the Providers page loads.
+    fn profiles_output(&mut self) -> Result<Vec<u8>, PluginError> {
+        let profiles = self.profiles();
+        let items: Vec<serde_json::Value> = profiles
+            .iter()
+            .map(|profile| self.profile_json(profile))
+            .collect();
+        let relay_url = self.relay_url();
+        serde_json::to_vec(&serde_json::json!({
+            "profiles": items,
+            "relay_url": relay_url,
+        }))
+        .map_err(|error| PluginError::Internal {
+            message: format!("encoding the provider profiles: {error}"),
+        })
+    }
+
+    /// `model.profiles.list`.
+    pub fn list_profiles(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        self.profiles_output()
+    }
+
+    /// `model.profiles.save`: create or update one profile.
+    pub fn save_profile(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[derive(Debug, Default, Deserialize)]
+        struct SaveProfileRequest {
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            base_url: Option<String>,
+            #[serde(default)]
+            keys: Option<Vec<String>>,
+            #[serde(default)]
+            models: Option<Vec<String>>,
+            #[serde(default)]
+            default_model: Option<String>,
+            #[serde(default)]
+            relay_enabled: Option<bool>,
+            #[serde(default)]
+            temperature: Option<f64>,
+            #[serde(default)]
+            max_tokens: Option<u32>,
+        }
+
+        let request: SaveProfileRequest = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(
+                "model.profiles.save",
+                format!("expected a profile object: {error}"),
+            )
+        })?;
+
+        let mut profiles = self.profiles();
+        let requested_id = request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if let Some(id) = &requested_id
+            && !is_valid_profile_id(id)
+        {
+            return Err(PluginError::invalid_input(
+                "model.profiles.save",
+                format!("profile id `{id}` may only contain a-z, 0-9, `_`, `-` and `.`"),
+            ));
+        }
+        let existing_index = requested_id
+            .as_ref()
+            .and_then(|id| profiles.iter().position(|profile| &profile.id == id));
+        let mut profile = match existing_index {
+            Some(index) => profiles[index].clone(),
+            None => Profile {
+                id: String::new(),
+                name: "OpenAI".to_string(),
+                base_url: DEFAULT_BASE_URL.to_string(),
+                keys: Vec::new(),
+                models: Vec::new(),
+                default_model: String::new(),
+                relay_enabled: false,
+                temperature: None,
+                max_tokens: None,
+            },
+        };
+
+        if let Some(name) = request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            profile.name = name.to_string();
+        }
+        if let Some(base_url) = request
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            profile.base_url = validate_url(base_url, "model.profiles.save")?;
+        } else if existing_index.is_none() {
+            return Err(PluginError::invalid_input(
+                "model.profiles.save",
+                "base_url is required for a new profile",
+            ));
+        }
+
+        if let Some(keys) = request.keys {
+            let mut seen = BTreeSet::new();
+            let mut clean = Vec::new();
+            for key in keys {
+                let name = key.trim().to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                if !is_valid_secret_name(&name) {
+                    return Err(PluginError::invalid_input(
+                        "model.profiles.save",
+                        format!("`{name}` is not a valid secret name"),
+                    ));
+                }
+                if seen.insert(name.clone()) {
+                    clean.push(name);
+                }
+            }
+            if clean.is_empty() {
+                return Err(PluginError::invalid_input(
+                    "model.profiles.save",
+                    "at least one API key is required",
+                ));
+            }
+            profile.keys = clean;
+        } else if existing_index.is_none() {
+            return Err(PluginError::invalid_input(
+                "model.profiles.save",
+                "at least one API key is required",
+            ));
+        }
+
+        if let Some(models) = request.models {
+            let mut seen = BTreeSet::new();
+            let clean: Vec<String> = models
+                .into_iter()
+                .map(|model| model.trim().to_string())
+                .filter(|model| !model.is_empty())
+                .filter(|model| seen.insert(model.clone()))
+                .collect();
+            if clean.is_empty() {
+                return Err(PluginError::invalid_input(
+                    "model.profiles.save",
+                    "at least one model must be selected",
+                ));
+            }
+            profile.models = clean;
+        } else if existing_index.is_none() {
+            return Err(PluginError::invalid_input(
+                "model.profiles.save",
+                "at least one model must be selected",
+            ));
+        }
+
+        if let Some(default_model) = request
+            .default_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            profile.default_model = default_model.to_string();
+        }
+        if profile.default_model.trim().is_empty() {
+            profile.default_model = profile
+                .models
+                .first()
+                .cloned()
+                .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+        }
+        if !profile.models.is_empty() && !profile.models.contains(&profile.default_model) {
+            // Keep the default inside the offered list: the chat picker can
+            // then actually select it.
+            profile.models.insert(0, profile.default_model.clone());
+        }
+        if let Some(relay_enabled) = request.relay_enabled {
+            profile.relay_enabled = relay_enabled;
+        }
+        if let Some(temperature) = request.temperature {
+            if !(0.0..=2.0).contains(&temperature) {
+                return Err(PluginError::invalid_input(
+                    "model.profiles.save",
+                    format!("temperature must be between 0 and 2, got {temperature}"),
+                ));
+            }
+            profile.temperature = Some(temperature);
+        }
+        if let Some(max_tokens) = request.max_tokens {
+            if max_tokens == 0 {
+                return Err(PluginError::invalid_input(
+                    "model.profiles.save",
+                    "max_tokens must be greater than 0",
+                ));
+            }
+            profile.max_tokens = Some(max_tokens);
+        }
+
+        if profile.id.is_empty() {
+            let base = slugify(&profile.name);
+            let mut id = base.clone();
+            let mut suffix = 2;
+            while profiles.iter().any(|item| item.id == id) {
+                id = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            profile.id = id;
+        }
+
+        match existing_index {
+            Some(index) => profiles[index] = profile,
+            None => profiles.push(profile),
+        }
+        self.save_profiles(&profiles)?;
+        self.profiles_output()
+    }
+
+    /// `model.profiles.delete`: remove one profile by id.
+    pub fn delete_profile(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[derive(Debug, Deserialize)]
+        struct DeleteProfileRequest {
+            id: String,
+        }
+        let request: DeleteProfileRequest = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(
+                "model.profiles.delete",
+                format!("expected a profile id: {error}"),
+            )
+        })?;
+        let id = request.id.trim();
+        let mut profiles = self.profiles();
+        let before = profiles.len();
+        profiles.retain(|profile| profile.id != id);
+        if profiles.len() == before {
+            return Err(PluginError::invalid_input(
+                "model.profiles.delete",
+                format!("no profile named `{id}`"),
+            ));
+        }
+        self.save_profiles(&profiles)?;
+        self.profiles_output()
+    }
+
+    /// Fetch `{base_url}/models` — the "load models" button in the add-profile
+    /// dialog. Optional draft fields let that dialog list a provider before
+    /// the profile (or the relay URL) has been saved. Keys are tried in order
+    /// with the same failover rule as chat.
     ///
     /// OpenAI answers `{"data":[{"id":…}]}` and some gateways answer
     /// `{"models":["…"]}`; both are accepted rather than rejecting a working
     /// endpoint over a shape difference.
-    pub fn list_models(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        let url = format!("{}/models", self.base_url());
-        let secret = self.context.secret(API_KEY_SECRET)?;
-        let authorization = format!("Bearer {}", String::from_utf8_lossy(secret.expose()));
-        let headers = [("Authorization", authorization.as_str())];
-        let response = self.context.http(HttpRequest {
-            method: HttpMethod::Get,
-            url: &url,
-            headers: &headers,
-            body: b"",
+    pub fn list_models(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[derive(Debug, Default, Deserialize)]
+        struct ListModelsRequest {
+            #[serde(default)]
+            base_url: Option<String>,
+            #[serde(default)]
+            keys: Option<Vec<String>>,
+            #[serde(default)]
+            relay_enabled: Option<bool>,
+            #[serde(default)]
+            relay_url: Option<String>,
+            #[serde(default)]
+            profile_id: Option<String>,
+        }
+        let request: ListModelsRequest = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(
+                "model.list_models",
+                format!("expected optional draft fields: {error}"),
+            )
         })?;
+        let profiles = self.profiles();
+        let seed = request
+            .profile_id
+            .as_deref()
+            .and_then(|id| profiles.iter().find(|profile| profile.id == id))
+            .or_else(|| profiles.get(Self::default_profile_index(&profiles)))
+            .cloned()
+            .unwrap_or_else(|| Profile {
+                id: "default".to_string(),
+                name: "OpenAI".to_string(),
+                base_url: DEFAULT_BASE_URL.to_string(),
+                keys: vec![API_KEY_SECRET.to_string()],
+                models: vec![DEFAULT_MODEL.to_string()],
+                default_model: DEFAULT_MODEL.to_string(),
+                relay_enabled: false,
+                temperature: None,
+                max_tokens: None,
+            });
+        let base_url = match request
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            Some(url) => validate_url(url, "model.list_models")?,
+            None => seed.base_url.trim_end_matches('/').to_string(),
+        };
+        let keys: Vec<String> = request
+            .keys
+            .map(|keys| {
+                keys.into_iter()
+                    .map(|key| key.trim().to_string())
+                    .filter(|key| !key.is_empty())
+                    .collect()
+            })
+            .unwrap_or_else(|| seed.keys.clone());
+        let relay_enabled = request.relay_enabled.unwrap_or(seed.relay_enabled);
+        let relay_url = request
+            .relay_url
+            .as_deref()
+            .map(|url| url.trim().trim_end_matches('/').to_string())
+            .unwrap_or_else(|| self.relay_url());
+        if keys.is_empty() {
+            return Err(PluginError::Host {
+                operation: "secret",
+                message: format!("no API key is configured for provider `{}`", seed.name),
+            });
+        }
 
-        if response.status != 200 {
+        let url = format!("{base_url}/models");
+        let target = wire_target(&url, relay_enabled, &relay_url);
+        let attempts = keys.len().min(MAX_KEY_ATTEMPTS);
+        let mut last_error: Option<PluginError> = None;
+        for key_name in keys.iter().take(attempts) {
+            let secret = match self.context.secret(key_name) {
+                Ok(secret) => secret,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            let authorization = format!("Bearer {}", String::from_utf8_lossy(secret.expose()));
+            let mut headers: Vec<(&str, &str)> = Vec::new();
+            if let Some((origin, path)) = target.relay.as_ref() {
+                headers.push(("x-relay-target", origin.as_str()));
+                headers.push(("x-relay-path", path.as_str()));
+            }
+            headers.push(("Authorization", authorization.as_str()));
+            let response = self.context.http(HttpRequest {
+                method: HttpMethod::Get,
+                url: &target.url,
+                headers: &headers,
+                body: b"",
+            })?;
+
+            if response.status == 200 {
+                let value: serde_json::Value =
+                    serde_json::from_slice(&response.body).map_err(|error| PluginError::Host {
+                        operation: "GET /models",
+                        message: format!("response was not JSON: {error}"),
+                    })?;
+                let ids: Vec<String> = model_ids(&value);
+                if ids.is_empty() {
+                    return Err(PluginError::Host {
+                        operation: "GET /models",
+                        message: format!("no model ids found in the response from {url}"),
+                    });
+                }
+                let models: Vec<serde_json::Value> = ids
+                    .iter()
+                    .map(|id| serde_json::json!({ "id": id, "name": id }))
+                    .collect();
+                return serde_json::to_vec(&serde_json::json!({ "models": models })).map_err(
+                    |error| PluginError::Internal {
+                        message: format!("encoding the model list: {error}"),
+                    },
+                );
+            }
+
             let snippet: String = String::from_utf8_lossy(&response.body)
                 .chars()
                 .take(200)
                 .collect();
-            return Err(PluginError::Host {
+            let status = response.status;
+            let error = PluginError::Host {
                 operation: "GET /models",
-                message: format!("status {} from {url}: {snippet}", response.status),
-            });
-        }
-
-        let value: serde_json::Value =
-            serde_json::from_slice(&response.body).map_err(|error| PluginError::Host {
-                operation: "GET /models",
-                message: format!("response was not JSON: {error}"),
-            })?;
-        let ids: Vec<String> = model_ids(&value);
-        if ids.is_empty() {
-            return Err(PluginError::Host {
-                operation: "GET /models",
-                message: format!("no model ids found in the response from {url}"),
-            });
-        }
-
-        let models: Vec<serde_json::Value> = ids
-            .iter()
-            .map(|id| serde_json::json!({ "id": id, "name": id }))
-            .collect();
-        serde_json::to_vec(&serde_json::json!({ "models": models })).map_err(|error| {
-            PluginError::Internal {
-                message: format!("encoding the model list: {error}"),
+                message: format!("status {status} from {url}: {snippet}"),
+            };
+            if RETRYABLE_STATUSES.contains(&status) {
+                // Logging is best-effort here: a missing `log` grant must
+                // not turn a retryable key failure into a hard stop.
+                let _ = self.context.log(
+                    LogLevel::Warn,
+                    &format!(
+                        "key `{key_name}` was rejected with status {status}; trying the next key"
+                    ),
+                );
+                last_error = Some(error);
+                continue;
             }
-        })
+            return Err(error);
+        }
+        Err(last_error.unwrap_or_else(|| PluginError::Host {
+            operation: "secret",
+            message: format!("no API key is configured for provider `{}`", seed.name),
+        }))
     }
 
-    /// The saved display name, or the plugin's own name.
+    /// The saved display name of the default profile, or the plugin's own name.
     pub fn display_name(&mut self) -> String {
-        self.context
-            .kv_get(NAME_KEY)
-            .ok()
-            .flatten()
-            .map(|bytes| String::from_utf8_lossy(&bytes).trim().to_string())
-            .filter(|value| !value.is_empty())
+        let profiles = self.profiles();
+        profiles
+            .get(Self::default_profile_index(&profiles))
+            .map(|profile| profile.name.trim().to_string())
+            .filter(|name| !name.is_empty())
             .unwrap_or_else(|| "OpenAI".to_string())
     }
 
-    /// The one model this provider offers, for `proxy.models`.
+    /// Every model across every profile, deduplicated in profile order, for
+    /// `proxy.models`. Each entry carries the profile name so a UI can group
+    /// or label where a model came from.
     pub fn proxy_models(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let provider = "openai";
-        let models: Vec<serde_json::Value> = self
-            .model_choices()
-            .into_iter()
-            .map(|id| serde_json::json!({ "id": id, "name": id, "provider": provider }))
-            .collect();
+        let profiles = self.profiles();
+        let mut seen = BTreeSet::new();
+        let mut models: Vec<serde_json::Value> = Vec::new();
+        for profile in &profiles {
+            for id in profile_models(profile) {
+                if seen.insert(id.clone()) {
+                    models.push(serde_json::json!({
+                        "id": id,
+                        "name": id,
+                        "provider": provider,
+                        "profile": profile.name,
+                    }));
+                }
+            }
+        }
         serde_json::to_vec(&serde_json::json!({ "models": models })).map_err(|error| {
             PluginError::Internal {
                 message: format!("encoding the model list: {error}"),
@@ -583,22 +1395,49 @@ impl<C: Context> ModelPlugin<C> {
         })
     }
 
-    /// The models the operator ticked in the extract popup, or just the
-    /// configured default when nothing has been extracted yet.
+    /// The models the default profile offers: the operator's ticked ids, or
+    /// just the configured default when the list is empty.
     pub fn model_choices(&mut self) -> Vec<String> {
-        let stored = self
-            .context
-            .kv_get(MODELS_KEY)
-            .ok()
-            .flatten()
-            .and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok())
-            .filter(|ids| !ids.is_empty());
-        stored.unwrap_or_else(|| vec![self.model_id()])
+        let profiles = self.profiles();
+        profiles
+            .get(Self::default_profile_index(&profiles))
+            .map(profile_models)
+            .unwrap_or_else(|| vec![DEFAULT_MODEL.to_string()])
     }
 
-    /// Parse `input` as a [`ChatCompletionRequest`], read the
-    /// [`API_KEY_SECRET`], POST the request to the configured endpoint and
-    /// serialise the assistant reply as [`ChatOutput`].
+    /// Pick the profile a chat request belongs to: the first one that offers
+    /// the requested model, otherwise the default profile.
+    fn profile_index_for_model(profiles: &[Profile], model: &str) -> usize {
+        profiles
+            .iter()
+            .position(|profile| profile_models(profile).iter().any(|id| id == model))
+            .unwrap_or_else(|| Self::default_profile_index(profiles))
+    }
+
+    /// Advance one profile's round-robin counter and return the key index
+    /// the next request should start from.
+    fn next_round_robin(&mut self, profile_id: &str, key_count: usize) -> usize {
+        if key_count == 0 {
+            return 0;
+        }
+        let kv_key = format!("{ROUND_ROBIN_PREFIX}{profile_id}");
+        let counter = kv_text(&mut self.context, &kv_key)
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0);
+        let start = (counter % key_count as u64) as usize;
+        // A KV failure only means the rotation restarts next time; it must
+        // never drop the chat.
+        let _ = self
+            .context
+            .kv_set(&kv_key, counter.wrapping_add(1).to_string().as_bytes());
+        start
+    }
+
+    /// Parse `input` as a [`ChatCompletionRequest`], resolve the profile that
+    /// owns the requested model, rotate through its API keys (trying the next
+    /// key on 401/402/403/429), route through the relay when the profile
+    /// enables it, POST to `{base_url}/chat/completions` and serialise the
+    /// assistant reply as [`ChatOutput`].
     ///
     /// Malformed input is [`PluginError::InvalidInput`]; a non-200 response is
     /// [`PluginError::Host`] carrying the status and a snippet of the body.
@@ -612,46 +1451,104 @@ impl<C: Context> ModelPlugin<C> {
                     format!("expected a chat completion request: {error}"),
                 )
             })?;
+        let profiles = self.profiles();
+        let Some(profile) = profiles
+            .get(Self::profile_index_for_model(&profiles, &request.model))
+            .cloned()
+        else {
+            return Err(PluginError::Host {
+                operation: "model.chat",
+                message: "no model provider profile is configured".to_string(),
+            });
+        };
         // Turn parameters the operator saved fill in only what the caller
         // left out, so an explicit value in the request still wins.
         if request.temperature.is_none() {
-            request.temperature = self.temperature();
+            request.temperature = profile.temperature;
         }
         if request.max_tokens.is_none() {
-            request.max_tokens = self.max_tokens();
+            request.max_tokens = profile.max_tokens;
         }
         let body = serde_json::to_vec(&request).map_err(|error| PluginError::Internal {
             message: format!("encoding the chat request: {error}"),
         })?;
 
-        let url = self.endpoint();
-        let secret = self.context.secret(API_KEY_SECRET)?;
-        let authorization = format!("Bearer {}", String::from_utf8_lossy(secret.expose()));
-        let headers = [
-            ("Authorization", authorization.as_str()),
-            ("Content-Type", "application/json"),
-        ];
-        let response = self.context.http(HttpRequest {
-            method: HttpMethod::Post,
-            url: &url,
-            headers: &headers,
-            body: &body,
-        })?;
+        if profile.keys.is_empty() {
+            return Err(PluginError::Host {
+                operation: "secret",
+                message: format!("no API key is configured for provider `{}`", profile.name),
+            });
+        }
+        let base_url = profile.base_url.trim_end_matches('/');
+        let endpoint = format!("{base_url}/chat/completions");
+        let relay_url = self.relay_url();
+        let target = wire_target(&endpoint, profile.relay_enabled, &relay_url);
+        let start = self.next_round_robin(&profile.id, profile.keys.len());
+        let attempts = profile.keys.len().min(MAX_KEY_ATTEMPTS);
+        let mut last_error: Option<PluginError> = None;
 
-        if response.status != 200 {
+        for attempt in 0..attempts {
+            let key_name = &profile.keys[(start + attempt) % profile.keys.len()];
+            let secret = match self.context.secret(key_name) {
+                Ok(secret) => secret,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            let authorization = format!("Bearer {}", String::from_utf8_lossy(secret.expose()));
+            let mut headers: Vec<(&str, &str)> = Vec::new();
+            if let Some((origin, path)) = target.relay.as_ref() {
+                headers.push(("x-relay-target", origin.as_str()));
+                headers.push(("x-relay-path", path.as_str()));
+            }
+            headers.push(("Authorization", authorization.as_str()));
+            headers.push(("Content-Type", "application/json"));
+            let response = self.context.http(HttpRequest {
+                method: HttpMethod::Post,
+                url: &target.url,
+                headers: &headers,
+                body: &body,
+            })?;
+
+            if response.status == 200 {
+                return self.complete_chat(&response.body);
+            }
+
             let snippet: String = String::from_utf8_lossy(&response.body)
                 .chars()
                 .take(200)
                 .collect();
             let status = response.status;
-            return Err(PluginError::Host {
+            let error = PluginError::Host {
                 operation: "http",
                 message: format!("chat completions failed with status {status}: {snippet}"),
-            });
+            };
+            if RETRYABLE_STATUSES.contains(&status) {
+                // Logging is best-effort here: a missing `log` grant must
+                // not turn a retryable key failure into a hard stop.
+                let _ = self.context.log(
+                    LogLevel::Warn,
+                    &format!(
+                        "key `{key_name}` was rejected with status {status}; trying the next key"
+                    ),
+                );
+                last_error = Some(error);
+                continue;
+            }
+            return Err(error);
         }
+        Err(last_error.unwrap_or_else(|| PluginError::Host {
+            operation: "secret",
+            message: format!("no API key is configured for provider `{}`", profile.name),
+        }))
+    }
 
+    /// Turn a 200 chat-completions body into [`ChatOutput`] and fold its
+    /// usage into the running totals.
+    fn complete_chat(&mut self, body: &[u8]) -> Result<Vec<u8>, PluginError> {
         let completion: ChatCompletionResponse =
-            serde_json::from_slice(&response.body).map_err(|error| PluginError::Host {
+            serde_json::from_slice(body).map_err(|error| PluginError::Host {
                 operation: "http",
                 message: format!("the response body is not a chat completion: {error}"),
             })?;
@@ -723,7 +1620,7 @@ impl<C: Context> Plugin for ModelPlugin<C> {
         Manifest {
             id: PluginId::new("model-openai").expect("`model-openai` is a valid plugin id"),
             name: "Model OpenAI".to_string(),
-            version: "0.1.0".parse().expect("`0.1.0` is a valid version"),
+            version: "0.2.0".parse().expect("`0.2.0` is a valid version"),
             // The `model` role: callers bridge to the service, not to this
             // plugin id, so another provider can take the role over.
             provides: [("model".to_owned(), Version::new(1, 0, 0))].into(),
@@ -781,6 +1678,29 @@ impl<C: Context> Plugin for ModelPlugin<C> {
             "model.list_models" => self.list_models(input),
             "proxy.models" => self.proxy_models(input),
             "model.usage" => self.usage_totals(),
+            "model.profiles.list" => self.list_profiles(input),
+            "model.profiles.save" => {
+                let output = self.save_profile(input)?;
+                self.context.log(
+                    LogLevel::Info,
+                    "model.profiles.save stored a provider profile",
+                )?;
+                Ok(output)
+            }
+            "model.profiles.delete" => {
+                let output = self.delete_profile(input)?;
+                self.context.log(
+                    LogLevel::Info,
+                    "model.profiles.delete removed a provider profile",
+                )?;
+                Ok(output)
+            }
+            "model.relay.set" => {
+                let output = self.set_relay(input)?;
+                self.context
+                    .log(LogLevel::Info, "model.relay.set stored the relay URL")?;
+                Ok(output)
+            }
             other => Err(unsupported(other)),
         }
     }
@@ -817,6 +1737,10 @@ mod tests {
         logs: Vec<(LogLevel, String)>,
         requests: Vec<CapturedRequest>,
         secret: Option<Vec<u8>>,
+        /// Named secrets, checked before the single fallback `secret`.
+        secrets: std::collections::BTreeMap<String, Vec<u8>>,
+        /// Canned responses consumed in order before falling back to `response`.
+        responses: std::collections::VecDeque<HttpResponse>,
         response: HttpResponse,
         /// Stands in for the host KV store, so `model.configure` round-trips.
         kv: std::collections::BTreeMap<String, Vec<u8>>,
@@ -829,6 +1753,8 @@ mod tests {
                 logs: Vec::new(),
                 requests: Vec::new(),
                 secret: None,
+                secrets: std::collections::BTreeMap::new(),
+                responses: std::collections::VecDeque::new(),
                 kv: std::collections::BTreeMap::new(),
                 response: HttpResponse {
                     status: 200,
@@ -840,6 +1766,23 @@ mod tests {
 
         fn with_secret(mut self, secret: impl Into<Vec<u8>>) -> Self {
             self.secret = Some(secret.into());
+            self
+        }
+
+        fn with_named_secret(mut self, name: &str, value: &str) -> Self {
+            self.secrets
+                .insert(name.to_string(), value.as_bytes().to_vec());
+            self
+        }
+
+        fn with_responses(mut self, responses: Vec<(u16, &[u8])>) -> Self {
+            for (status, body) in responses {
+                self.responses.push_back(HttpResponse {
+                    status,
+                    headers: Vec::new(),
+                    body: body.to_vec(),
+                });
+            }
             self
         }
 
@@ -892,11 +1835,23 @@ mod tests {
                     .collect(),
                 body: request.body.to_vec(),
             });
-            Ok(self.response.clone())
+            Ok(self
+                .responses
+                .pop_front()
+                .unwrap_or_else(|| self.response.clone()))
         }
 
         fn secret(&mut self, name: &str) -> Result<Secret, PluginError> {
             self.require(&Capability::Secrets)?;
+            if let Some(bytes) = self.secrets.get(name) {
+                return Ok(Secret::new(bytes.clone()));
+            }
+            if name != API_KEY_SECRET {
+                return Err(PluginError::Host {
+                    operation: "secret",
+                    message: format!("no secret named `{name}`"),
+                });
+            }
             match &self.secret {
                 Some(bytes) => Ok(Secret::new(bytes.clone())),
                 None => Err(PluginError::Host {
@@ -1183,7 +2138,7 @@ mod tests {
         let manifest = ModelPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "model-openai");
         assert_eq!(manifest.name, "Model OpenAI");
-        assert_eq!(manifest.version.to_string(), "0.1.0");
+        assert_eq!(manifest.version.to_string(), "0.2.0");
         assert_eq!(
             manifest
                 .provides
@@ -1221,7 +2176,11 @@ mod tests {
                 "model.tools.list",
                 "model.list_models",
                 "proxy.models",
-                "model.usage"
+                "model.usage",
+                "model.profiles.list",
+                "model.profiles.save",
+                "model.profiles.delete",
+                "model.relay.set"
             ]
         );
         let schema: Value = serde_json::from_str(TOOLS[0].input_schema.unwrap()).unwrap();
@@ -1485,5 +2444,234 @@ mod tests {
 
         let error = plugin.configure(br#"{"max_tokens":0}"#).unwrap_err();
         assert!(error.to_string().contains("greater than 0"), "got: {error}");
+    }
+
+    /// Two profiles merge into one chat catalog, deduplicated in profile
+    /// order, and the legacy single-provider settings become profile #1.
+    #[test]
+    fn profiles_save_round_trip_and_merge_models() {
+        let mut plugin = ModelPlugin::new(configured("legacy-key"));
+        let listed: Value = serde_json::from_slice(&plugin.list_profiles(b"{}").unwrap()).unwrap();
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["profiles"][0]["id"], json!("default"));
+        assert_eq!(listed["profiles"][0]["keys"], json!(["openai_api_key"]));
+        assert_eq!(
+            listed["profiles"][0]["base_url"],
+            json!("https://api.openai.com/v1")
+        );
+        assert_eq!(
+            listed["profiles"][0]["key_present"]["openai_api_key"],
+            json!(true)
+        );
+        assert_eq!(listed["profiles"][0]["name"], json!("OpenAI"));
+
+        let saved: Value = serde_json::from_slice(
+            &plugin
+                .save_profile(
+                    br#"{"name":"Vercel AI","base_url":"https://api.example.com/v1/","keys":["vercel_key_1","vercel_key_2"],"models":["gpt-4o","gpt-4o-mini"],"relay_enabled":true}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let profiles = saved["profiles"].as_array().unwrap();
+        assert_eq!(profiles.len(), 2);
+        let vercel = &profiles[1];
+        assert_eq!(vercel["id"], json!("vercel-ai"));
+        assert_eq!(vercel["base_url"], json!("https://api.example.com/v1"));
+        assert_eq!(vercel["keys"], json!(["vercel_key_1", "vercel_key_2"]));
+        assert_eq!(vercel["relay_enabled"], json!(true));
+        assert_eq!(vercel["default_model"], json!("gpt-4o"));
+        assert_eq!(vercel["key_present"]["vercel_key_1"], json!(false));
+
+        let merged: Value = serde_json::from_slice(&plugin.proxy_models(b"{}").unwrap()).unwrap();
+        let ids: Vec<&str> = merged["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["gpt-4o-mini", "gpt-4o"]);
+    }
+
+    /// A quota answer on one key must move on to the next key, and each chat
+    /// starts one key further along than the last.
+    #[test]
+    fn keys_round_robin_and_fail_over_on_quota_errors() {
+        let context = configured("")
+            .with_named_secret("k1", "key-one")
+            .with_named_secret("k2", "key-two")
+            .with_named_secret("k3", "key-three")
+            .with_responses(vec![
+                (429, br#"{"error":"quota for key one"}"#),
+                (
+                    200,
+                    br#"{"choices":[{"message":{"role":"assistant","content":"from two"}}]}"#,
+                ),
+                (
+                    200,
+                    br#"{"choices":[{"message":{"role":"assistant","content":"from two"}}]}"#,
+                ),
+                (
+                    200,
+                    br#"{"choices":[{"message":{"role":"assistant","content":"from three"}}]}"#,
+                ),
+            ]);
+        let mut plugin = ModelPlugin::new(context);
+        plugin
+            .save_profile(
+                br#"{"name":"Pool","base_url":"https://pool.example/v1","keys":["k1","k2","k3"],"models":["pool-model"],"default_model":"pool-model"}"#,
+            )
+            .unwrap();
+        let request = br#"{"model":"pool-model","messages":[{"role":"user","content":"hi"}]}"#;
+
+        let output: Value = serde_json::from_slice(&plugin.chat(request).unwrap()).unwrap();
+        assert_eq!(output["content"], json!("from two"));
+        let requests = &plugin.context.requests;
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url, "https://pool.example/v1/chat/completions");
+        let auth = |request: &CapturedRequest| {
+            request
+                .headers
+                .iter()
+                .find(|(name, _)| name == "Authorization")
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(auth(&requests[0]).as_deref(), Some("Bearer key-one"));
+        assert_eq!(auth(&requests[1]).as_deref(), Some("Bearer key-two"));
+
+        // Second chat starts at the next key in the rotation; third moves on.
+        plugin.chat(request).unwrap();
+        assert_eq!(
+            auth(plugin.context.requests.last().unwrap()).as_deref(),
+            Some("Bearer key-two")
+        );
+        plugin.chat(request).unwrap();
+        assert_eq!(
+            auth(plugin.context.requests.last().unwrap()).as_deref(),
+            Some("Bearer key-three")
+        );
+    }
+
+    /// A relay-enabled profile posts to the relay URL with the Worker
+    /// contract headers; switching the profile off goes direct again.
+    #[test]
+    fn relay_enabled_profile_sends_the_worker_contract_headers() {
+        let context = RecordingContext::with(vec![
+            Capability::Log,
+            Capability::Kv,
+            Capability::Secrets,
+            Capability::Http(vec!["*".to_string()]),
+        ])
+        .with_named_secret("relay_key", "sk-relay");
+        let mut plugin = ModelPlugin::new(context);
+        let saved: Value = serde_json::from_slice(
+            &plugin
+                .set_relay(br#"{"url":"https://relay.example.workers.dev/"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            saved["relay_url"],
+            json!("https://relay.example.workers.dev")
+        );
+        plugin
+            .save_profile(
+                br#"{"name":"Relayed","base_url":"https://upstream.example/v1","keys":["relay_key"],"models":["m-relay"],"relay_enabled":true}"#,
+            )
+            .unwrap();
+        let request = br#"{"model":"m-relay","messages":[{"role":"user","content":"hi"}]}"#;
+        plugin.chat(request).unwrap();
+        let sent = plugin.context.requests.last().unwrap();
+        assert_eq!(sent.url, "https://relay.example.workers.dev");
+        let header = |name: &str| {
+            sent.headers
+                .iter()
+                .find(|(header, _)| header == name)
+                .map(|(_, value)| value.clone())
+        };
+        assert_eq!(
+            header("x-relay-target").as_deref(),
+            Some("https://upstream.example")
+        );
+        assert_eq!(
+            header("x-relay-path").as_deref(),
+            Some("/v1/chat/completions")
+        );
+        assert_eq!(header("Authorization").as_deref(), Some("Bearer sk-relay"));
+
+        plugin
+            .save_profile(br#"{"id":"relayed","relay_enabled":false}"#)
+            .unwrap();
+        plugin.chat(request).unwrap();
+        assert_eq!(
+            plugin.context.requests.last().unwrap().url,
+            "https://upstream.example/v1/chat/completions"
+        );
+    }
+
+    /// The add-profile dialog can list a draft endpoint's models before the
+    /// profile exists, using keys already written to the Keystore.
+    #[test]
+    fn load_models_uses_the_draft_profile_and_its_keys() {
+        let context = configured("")
+            .with_named_secret("draft_key", "sk-draft")
+            .with_response(200, br#"{"data":[{"id":"m-a"},{"id":"m-b"}]}"#);
+        let mut plugin = ModelPlugin::new(context);
+        let listed: Value = serde_json::from_slice(
+            &plugin
+                .list_models(br#"{"base_url":"https://draft.example/v1/","keys":["draft_key"]}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(listed["models"][0]["id"], json!("m-a"));
+        let sent = &plugin.context.requests[0];
+        assert_eq!(sent.url, "https://draft.example/v1/models");
+        assert_eq!(
+            sent.headers
+                .iter()
+                .find(|(name, _)| name == "Authorization")
+                .map(|(_, value)| value.as_str()),
+            Some("Bearer sk-draft")
+        );
+    }
+
+    /// Saving refuses a non-http Base URL, a missing key pool and an empty
+    /// model list rather than storing a profile that cannot work.
+    #[test]
+    fn profile_saves_reject_bad_input_and_delete_returns_the_rest() {
+        let mut plugin = ModelPlugin::new(configured(""));
+        for bad in [
+            r#"{"name":"No scheme","base_url":"router.example/v1","keys":["k1"],"models":["m"]}"#,
+            r#"{"name":"No keys","base_url":"https://x.example/v1","keys":[],"models":["m"]}"#,
+            r#"{"name":"No models","base_url":"https://x.example/v1","keys":["k1"],"models":[]}"#,
+            r#"{"name":"Bad key name","base_url":"https://x.example/v1","keys":["Bad Key"],"models":["m"]}"#,
+        ] {
+            let error = plugin.save_profile(bad.as_bytes()).unwrap_err();
+            assert!(
+                matches!(error, PluginError::InvalidInput { .. }),
+                "{bad}: {error}"
+            );
+        }
+        let added: Value = serde_json::from_slice(
+            &plugin
+                .save_profile(
+                    br#"{"name":"One","base_url":"https://one.example/v1","keys":["k1"],"models":["m1"]}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let id = added["profiles"][1]["id"].as_str().unwrap().to_string();
+        let after: Value = serde_json::from_slice(
+            &plugin
+                .delete_profile(
+                    serde_json::to_string(&json!({ "id": id }))
+                        .unwrap()
+                        .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after["profiles"].as_array().unwrap().len(), 1);
+        assert!(plugin.delete_profile(br#"{"id":"missing"}"#).is_err());
     }
 }

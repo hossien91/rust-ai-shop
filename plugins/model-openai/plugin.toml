@@ -3,15 +3,16 @@
 # `plugin_toml_matches_the_manifest` keeps the two in sync.
 id = "model-openai"
 name = "Model OpenAI"
-version = "0.1.0"
+version = "0.2.0"
 # The Base URL is chosen in the UI, so the host is not knowable here:
 # `http:*` grants every host, which is the same glob extism applies to
-# `allowed_hosts`. `kv` holds the saved Base URL and default model.
+# `allowed_hosts`. `kv` holds the saved provider profiles (Base URL, model
+# list, key names, relay switch), the global relay URL and the token totals.
 capabilities = ["log", "kv", "secrets", "http:*"]
 
-# The settings form shown when this plugin is opened on the plugins page.
-# `model.configure` stores the Base URL and default model in KV and returns
-# the resulting config, so it doubles as the read tool when called with `{}`.
+# The Providers page drives the multi-profile tools (`model.profiles.*`,
+# `model.relay.set`, `model.list_models`); the generic plugin page still uses
+# this single-profile form, which edits the default profile.
 config_tool = "model.configure"
 config_read_tool = "model.configure"
 
