@@ -2002,8 +2002,15 @@ function pluginConfigFields(plugin) {
  * straight to the Android Keystore under its `key`, which is the secret
  * name the plugin reads back through its `secrets` capability.
  */
-function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
-  const fields = pluginConfigFields(plugin);
+function PluginDetail({
+  plugin,
+  confirm,
+  onBack,
+  onToggle,
+  onRemove,
+  providerMode = false,
+}) {
+  const fields = useMemo(() => pluginConfigFields(plugin), [plugin]);
   const config = (plugin && plugin.config) || {};
   const readTool = config.read_tool || "";
   const saveTool = config.tool || "";
@@ -2156,44 +2163,52 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
 
   return html`
     <div class="stack">
-      <div class="row-between">
-        <button type="button" class="btn btn-ghost btn-small" onClick=${onBack}>
-          ← بازگشت به افزونه‌ها
-        </button>
-        <span
-          class=${"badge " +
-          (plugin.status || (plugin.enabled ? "loaded" : "disabled"))}
-        >
-          ${plugin.status || (plugin.enabled ? "loaded" : "disabled")}
-          ${plugin.version ? " • v" + plugin.version : ""}
-        </span>
-      </div>
+      ${providerMode
+        ? null
+        : html`
+            <div class="row-between">
+              <button
+                type="button"
+                class="btn btn-ghost btn-small"
+                onClick=${onBack}
+              >
+                ← بازگشت به افزونه‌ها
+              </button>
+              <span
+                class=${"badge " +
+                (plugin.status || (plugin.enabled ? "loaded" : "disabled"))}
+              >
+                ${plugin.status || (plugin.enabled ? "loaded" : "disabled")}
+                ${plugin.version ? " • v" + plugin.version : ""}
+              </span>
+            </div>
 
-      <section class="card stack">
-        <div class="row-between">
-          <h2>${plugin.id}</h2>
-          <span class="muted">
-            ${plugin.version ? "نسخه " + plugin.version : ""}
-          </span>
-        </div>
-        ${plugin.roles && plugin.roles.length > 0
-          ? html`<div class="row">
-              ${plugin.roles.map(
-                (role) =>
-                  html`<span class="chip" key=${role}>${role}</span>`,
-              )}
-            </div>`
-          : null}
-        ${plugin.tools && plugin.tools.length > 0
-          ? html`<div class="plugin-tools">
-              ابزارها (${faNumber(plugin.tools.length)}):
-              ${plugin.tools.join("، ")}
-            </div>`
-          : null}
-        ${plugin.error
-          ? html`<div class="error-box">${plugin.error}</div>`
-          : null}
-      </section>
+            <section class="card stack">
+              <div class="row-between">
+                <h2>${plugin.id}</h2>
+                <span class="muted">
+                  ${plugin.version ? "نسخه " + plugin.version : ""}
+                </span>
+              </div>
+              ${plugin.roles && plugin.roles.length > 0
+                ? html`<div class="row">
+                    ${plugin.roles.map(
+                      (role) =>
+                        html`<span class="chip" key=${role}>${role}</span>`,
+                    )}
+                  </div>`
+                : null}
+              ${plugin.tools && plugin.tools.length > 0
+                ? html`<div class="plugin-tools">
+                    ابزارها (${faNumber(plugin.tools.length)}):
+                    ${plugin.tools.join("، ")}
+                  </div>`
+                : null}
+              ${plugin.error
+                ? html`<div class="error-box">${plugin.error}</div>`
+                : null}
+            </section>
+          `}
 
       <section class="card stack">
         <h2>تنظیمات</h2>
@@ -2481,6 +2496,7 @@ function PluginsPage({ initialPluginId = "" } = {}) {
           onBack=${() => setSelectedId("")}
           onToggle=${toggle}
           onRemove=${remove}
+          providerMode=${Boolean(initialPluginId)}
         />
         ${confirmDialog.pending
           ? html`<${ConfirmDialog}
