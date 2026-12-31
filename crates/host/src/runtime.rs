@@ -1467,7 +1467,7 @@ mod tests {
         let saved = instance
             .call(
                 "model.profiles.save",
-                br#"{"id":"inferway","name":"Inferway","base_url":"https://api.inferway.ai/v1","keys":["openai_api_key"],"models":["gpt-4o-mini","inferway/fast"],"default_model":"gpt-4o-mini"}"#,
+                br#"{"id":"inferway","name":"Inferway","base_url":"https://api.inferway.ai/v1","keys":["missing_key","openai_api_key"],"models":["gpt-4o-mini","inferway/fast"],"default_model":"gpt-4o-mini"}"#,
             )
             .expect("save profile");
         let saved: serde_json::Value = serde_json::from_slice(&saved).expect("save output");
@@ -1482,7 +1482,7 @@ mod tests {
         let listed = instance
             .call(
                 "model.list_models",
-                br#"{"base_url":"https://api.inferway.ai/v1","keys":["openai_api_key"]}"#,
+                br#"{"base_url":"https://api.inferway.ai/v1","keys":["missing_key","openai_api_key"]}"#,
             )
             .expect("list models on a configured host");
         let listed: serde_json::Value = serde_json::from_slice(&listed).expect("list output");

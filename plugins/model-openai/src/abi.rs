@@ -80,6 +80,8 @@ unsafe extern "C" {
 unsafe extern "C" {
     /// Offset of the message in Extism's error slot, `0` when empty.
     fn error_get() -> i64;
+    /// Reset Extism's error slot; `0` clears it.
+    fn error_set(offset: i64);
 }
 
 thread_local! {
@@ -309,7 +311,16 @@ fn host_require_capability(capability: &str) -> Result<i64, PluginError> {
     })?;
     let status = unsafe { host_require(memory.offset() as i64, memory.len() as i64) };
     memory.free();
+    if status < 0 {
+        clear_error_slot();
+    }
     Ok(status)
+}
+
+/// Clear any stale failure message left in Extism's error slot by a host
+/// call the plugin handled itself.
+fn clear_error_slot() {
+    unsafe { error_set(0) };
 }
 
 impl ExtismContext {
@@ -360,11 +371,13 @@ fn host_pair(
             cap = magnitude as i64;
             continue;
         }
-        break Err(PluginError::Host {
-            operation,
-            message: host_error_message()
-                .unwrap_or_else(|| format!("host function returned status {magnitude}")),
-        });
+        let message = host_error_message()
+            .unwrap_or_else(|| format!("host function returned status {magnitude}"));
+        // The guest caught this failure and may continue; leaving the
+        // message in Extism's error slot would make a later successful
+        // plugin_call look like an error to the host.
+        clear_error_slot();
+        break Err(PluginError::Host { operation, message });
     };
     memory_free(out);
     outcome

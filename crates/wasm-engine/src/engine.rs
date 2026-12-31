@@ -376,9 +376,23 @@ impl WasmPlugin {
             return Err(host_error(export, "plugin ran out of fuel"));
         }
 
-        // A guest error message takes priority over a non-zero return code.
+        // A guest error message takes priority over a non-zero return code,
+        // but a *successful* call may still carry an old message in the
+        // error slot: a plugin is allowed to probe a host call, catch the
+        // failure (e.g. "is this secret present?") and continue normally.
         let error_offset = kernel.error_get.call(&mut self.store, ()).unwrap_or(0);
-        if error_offset != 0 {
+        let code = match &call_result {
+            Ok(()) if !results.is_empty() => results.first().and_then(Val::i32).unwrap_or(-1),
+            Ok(()) => 0,
+            Err(_) => -1,
+        };
+        let succeeded = matches!(&call_result, Ok(()))
+            && if results.is_empty() {
+                error_offset == 0
+            } else {
+                code == 0
+            };
+        if !succeeded && error_offset != 0 {
             let error_length = kernel
                 .length
                 .call(&mut self.store, error_offset)
@@ -387,11 +401,6 @@ impl WasmPlugin {
             {
                 Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
                 Err(error) => format!("unable to load error message from memory: {error}"),
-            };
-            let code = match &call_result {
-                Ok(()) if !results.is_empty() => results.first().and_then(Val::i32).unwrap_or(-1),
-                Ok(()) => 0,
-                Err(_) => -1,
             };
             return Err(status_error(export, tool, code, message));
         }

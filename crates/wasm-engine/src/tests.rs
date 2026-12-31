@@ -204,6 +204,38 @@ fn error_slot_wat() -> Vec<u8> {
     .expect("valid error-slot WAT")
 }
 
+/// Guest that leaves a stale message in the kernel error slot (as a caught
+/// host-call failure would) while returning success.
+fn stale_error_slot_wat() -> Vec<u8> {
+    wat::parse_str(
+        r#"
+        (module
+            (import "extism:host/env" "alloc" (func $alloc (param i64) (result i64)))
+            (import "extism:host/env" "store_u8" (func $store_u8 (param i64 i32)))
+            (import "extism:host/env" "error_set" (func $error_set (param i64)))
+            (memory (export "memory") 1)
+            (func (export "plugin_manifest") (result i32) (i32.const 0))
+            (func (export "plugin_load") (result i32) (i32.const 0))
+            (func (export "plugin_start") (result i32) (i32.const 0))
+            (func (export "plugin_stop") (result i32) (i32.const 0))
+            (func (export "plugin_call") (result i32)
+                (local $msg i64)
+                (local.set $msg (call $alloc (i64.const 4)))
+                (call $store_u8 (local.get $msg) (i32.const 110))
+                (call $store_u8
+                    (i64.add (local.get $msg) (i64.const 1)) (i32.const 111))
+                (call $store_u8
+                    (i64.add (local.get $msg) (i64.const 2)) (i32.const 112))
+                (call $store_u8
+                    (i64.add (local.get $msg) (i64.const 3)) (i32.const 101))
+                (call $error_set (local.get $msg))
+                (i32.const 0))
+        )
+        "#,
+    )
+    .expect("valid stale-error-slot WAT")
+}
+
 /// Guest whose `plugin_call` never returns.
 fn loop_wat() -> Vec<u8> {
     wat::parse_str(
@@ -322,6 +354,19 @@ fn error_slot_status_maps_to_invalid_input() {
         ),
         "expected InvalidInput {{ tool: test, reason: nope }}, got {error:?}"
     );
+}
+
+#[test]
+fn stale_error_slot_on_success_is_ignored() {
+    let mut instance = instantiate(
+        stale_error_slot_wat(),
+        Sandbox::new("").with_fuel(1_000_000),
+        Arc::new(RecordingServices::default()),
+    )
+    .expect("instantiate");
+    instance
+        .call("test", b"{}")
+        .expect("a stale error slot must not fail a successful call");
 }
 
 #[test]
