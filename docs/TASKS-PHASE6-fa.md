@@ -59,7 +59,7 @@
 - `agent.run`: ورودی `{task, session_id?, max_steps?}` (پیش‌فرض ۸، محدود
   ۱..=۳۲)؛ خروجی `{session_id, answer, stopped: done|max_steps, steps}` با
   لاگ کامل هر گام.
-- registry ابزار نسخهٔ ۱: `memory.set`/`memory.get` روی `kv` با فضای نام
+- registry ابزار نسخهٔ ۱: `memory_set`/`memory_get` روی `kv` با فضای نام
   `agent:mem:<session>:<key>`؛ ابزار ناشناخته و آرگومان خراب به نتیجهٔ خطایی
   تبدیل می‌شوند تا یک تماس خراب کل حلقه را نکشد.
 - نشست: بعد از هر نوبت در `agent:session:<id>` ذخیره می‌شود؛ اجرای بعدی از

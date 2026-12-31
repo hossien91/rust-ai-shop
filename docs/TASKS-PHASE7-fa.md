@@ -90,7 +90,7 @@ WASM (`hello-tool`, `model-openai`, `agent`, `tool-fs`, `tool-shell`,
 ## ۵. باقی‌ماندهٔ فاز ۷ و بعد
 
 - **وصله‌شدن به registry ابزار ایجنت**: فعلاً `agent` فقط
-  `memory.set`/`memory.get` داخلی دارد؛ برای دیدن ابزارهای این چهار
+  `memory_set`/`memory_get` داخلی دارد؛ برای دیدن ابزارهای این چهار
   پلاگین (و `mcp` فاز ۸) به `host_list_services`/`host_list_tools` یا
   مسیر `provides` نیاز است (باقی‌ماندهٔ فاز ۶ هم همین است).
 - **جریان تأیید (approval)**: `host_exec_impl` جای approve را خالی

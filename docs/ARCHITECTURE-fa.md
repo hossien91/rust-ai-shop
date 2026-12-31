@@ -458,7 +458,7 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
   `package.channel`/`package.catalog` از `approval_gate` عبور می‌کنند. توکن به
   «ابزار + آرگومان‌ها» bind می‌شود، ۶۰۰ ثانیه اعتبار دارد و یک‌بار مصرف می‌شود
   (جزئیات در بخش ۱۱ بالا).
-- **پل سرویس fail-closed:** `tool.call` ایجنت از طریق `host_call_service` به ابزارهای
+- **پل سرویس fail-closed:** `tool_call` ایجنت از طریق `host_call_service` به ابزارهای
   پلاگین دسترسی دارد؛ اما `service_tool_requires_approval` برای نوشتن‌های حساس
   (storage write، `ui.apply/rollback`، مدیریت پلاگین) `ApprovalDenied` می‌دهد.
   این عملیات فقط از HTTP (`POST /call` با توکن، `/plugins/*`، `/packages/*`) انجام می‌شوند.

@@ -494,7 +494,7 @@ impl RuntimeServices for BuiltinsServices {
         // `wasm_engine::host::granted`), so a `tool-shell` provider can never
         // run there. Keep its role out of the catalog instead of advertising
         // a tool the agent can only call to receive a capability error. The
-        // dead-end stays honest for direct `tool.call` attempts through the
+        // dead-end stays honest for direct `tool_call` attempts through the
         // provider's own capability error.
         if cfg!(target_os = "android") {
             services
@@ -1573,7 +1573,7 @@ mod tests {
 
     /// Services for the agent end-to-end test: an in-memory kv store, a
     /// recorded stream of model requests and a canned two-reply
-    /// conversation (a `memory.set` tool call, then the final answer).
+    /// conversation (a `memory_set` tool call, then the final answer).
     /// Everything else stays deny-by-default.
     struct AgentE2eServices {
         kv: std::sync::Mutex<BTreeMap<String, Vec<u8>>>,
@@ -1592,7 +1592,7 @@ mod tests {
                             "id": "call_1",
                             "type": "function",
                             "function": {
-                                "name": "memory.set",
+                                "name": "memory_set",
                                 "arguments": "{\"key\":\"mood\",\"value\":\"sunny\"}",
                             },
                         }],

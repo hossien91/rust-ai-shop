@@ -666,7 +666,7 @@ impl PluginRouter {
             admin_lock: Mutex::new(()),
         });
         // Publish the roles now that the winners are known: this is what
-        // the agent's `tool.call` reaches through `call_service`.
+        // the agent's `tool_call` reaches through `call_service`.
         core.publish_services();
         core.publish_admin();
         Ok((Self { core }, skipped))
@@ -1544,7 +1544,7 @@ impl plugin_sdk::ToolService for PluginAdminService {
     }
 }
 
-/// The tool catalog the agent's `tool.list` shows for the `plugin` service.
+/// The tool catalog the agent's `tool_list` shows for the `plugin` service.
 fn plugin_admin_tool_definitions() -> Vec<Value> {
     vec![
         json!({

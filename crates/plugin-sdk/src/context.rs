@@ -438,7 +438,7 @@ pub trait Context {
     }
 
     /// The service roles the host's bridge currently publishes — the
-    /// discovery call behind an orchestrator's tool catalog (`tool.list`).
+    /// discovery call behind an orchestrator's tool catalog (`tool_list`).
     /// Read-only, no capability needed, like [`system_info`](Context::system_info).
     fn list_services(&mut self) -> Result<Vec<String>, PluginError> {
         Err(PluginError::Host {

@@ -4,8 +4,8 @@
 //! `plugin_*` exports; the plugin calls four `host_*` imports from the
 //! `extism:host/user` namespace: `host_log` for the lifecycle log lines,
 //! `host_kv_get` and `host_kv_set` for the session store and the memory
-//! tools, `host_call_service` for the bridges the turn loop and `tool.call`
-//! drive, and `host_list_services` for the catalog of roles `tool.call` may
+//! tools, `host_call_service` for the bridges the turn loop and `tool_call`
+//! drive, and `host_list_services` for the catalog of roles `tool_call` may
 //! reach. The other four imports of the ABI (`host_http`, `host_secret`,
 //! `host_spawn`, `host_require`) are not declared because the manifest
 //! asks for none of `http`, `secrets` or `process`.
@@ -99,7 +99,7 @@ fn capabilities() -> &'static [Capability] {
             vec![
                 Capability::Log,
                 Capability::Kv,
-                // Every role, not just `model`: `tool.call` reaches any
+                // Every role, not just `model`: `tool_call` reaches any
                 // service the bridge publishes. The host's gate is the
                 // authoritative check; this copy fails early with the
                 // same error it would return.

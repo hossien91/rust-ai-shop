@@ -8,7 +8,7 @@
 //!   `session_id`, is persisted after every round under the
 //!   `agent:session:<id>` kv key, so the next run resumes where the
 //!   previous one stopped.
-//! - The model may call `memory.set` and `memory.get`, the v1 tool
+//! - The model may call `memory_set` and `memory_get`, the v1 tool
 //!   registry ([`BuiltinTool`]), which read and write
 //!   `agent:mem:<session>:<key>`.
 //! - Everything outside the plugin goes through [`Context`]: `kv` for the
@@ -142,14 +142,14 @@ pub struct RunOutput {
 /// and the model can call it from the next turn on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinTool {
-    /// `memory.set`: store a value under the session namespace.
+    /// `memory_set`: store a value under the session namespace.
     MemorySet,
-    /// `memory.get`: read a value back from the session namespace.
+    /// `memory_get`: read a value back from the session namespace.
     MemoryGet,
-    /// `tool.call`: run any tool of any service the bridge publishes —
+    /// `tool_call`: run any tool of any service the bridge publishes —
     /// the shop, the filesystem, the shell, the logs, the model.
     ToolCall,
-    /// `tool.list`: the live catalog of services and their tools.
+    /// `tool_list`: the live catalog of services and their tools.
     ToolList,
 }
 
@@ -157,10 +157,10 @@ impl BuiltinTool {
     /// The registry entry for `name`, when the registry knows it.
     pub fn from_name(name: &str) -> Option<Self> {
         match name {
-            "memory.set" => Some(Self::MemorySet),
-            "memory.get" => Some(Self::MemoryGet),
-            "tool.call" => Some(Self::ToolCall),
-            "tool.list" => Some(Self::ToolList),
+            "memory_set" => Some(Self::MemorySet),
+            "memory_get" => Some(Self::MemoryGet),
+            "tool_call" => Some(Self::ToolCall),
+            "tool_list" => Some(Self::ToolList),
             _ => None,
         }
     }
@@ -169,7 +169,7 @@ impl BuiltinTool {
     pub fn definitions(&self) -> Value {
         match self {
             Self::MemorySet => function_tool(
-                "memory.set",
+                "memory_set",
                 "Store a value in the session memory.",
                 json!({
                     "type": "object",
@@ -181,7 +181,7 @@ impl BuiltinTool {
                 }),
             ),
             Self::MemoryGet => function_tool(
-                "memory.get",
+                "memory_get",
                 "Read a value from the session memory.",
                 json!({
                     "type": "object",
@@ -190,21 +190,21 @@ impl BuiltinTool {
                 }),
             ),
             Self::ToolCall => function_tool(
-                "tool.call",
+                "tool_call",
                 "Run a tool of another plugin through the host's service bridge: the shop, files, shell, logs, system info. Returns the tool's own JSON answer; a refusal or failure comes back as {\"error\": ...} so you can adapt.",
                 json!({
                     "type": "object",
                     "properties": {
-                        "service": {"type": "string", "description": "The service role the tool belongs to: store, fs, shell, logs, system, model, storage, ... (see tool.list)."},
+                        "service": {"type": "string", "description": "The service role the tool belongs to: store, fs, shell, logs, system, model, storage, ... (see tool_list)."},
                         "tool": {"type": "string", "description": "The full tool name, e.g. store.products.create or logs.read."},
-                        "input": {"description": "The JSON arguments that tool expects."},
+                        "input": {"type": "object", "description": "The JSON arguments that tool expects."},
                     },
                     "required": ["service", "tool"],
                 }),
             ),
             Self::ToolList => function_tool(
-                "tool.list",
-                "List every service the host publishes and the tools each one offers — the catalog tool.call is built from.",
+                "tool_list",
+                "List every service the host publishes and the tools each one offers — the catalog tool_call is built from.",
                 json!({"type": "object", "properties": {}}),
             ),
         }
@@ -387,7 +387,7 @@ fn service_tools(ctx: &mut dyn Context, service: &str) -> Vec<String> {
 }
 
 /// Every service the bridge publishes with the tools it lists — what
-/// `tool.call` is documented against and the system prompt carries.
+/// `tool_call` is documented against and the system prompt carries.
 ///
 /// A host without `host_list_services` answers an error here and gets an
 /// empty catalog: the plain prompt, exactly as before.
@@ -411,7 +411,7 @@ fn system_prompt(catalog: &[(String, Vec<String>)]) -> String {
         return SYSTEM_PROMPT.to_string();
     }
     let mut text = String::from(SYSTEM_PROMPT);
-    text.push_str("\n\nTools you can run with `tool.call` (service, tool, input):");
+    text.push_str("\n\nTools you can run with `tool_call` (service, tool, input):");
     for (service, tools) in catalog {
         if tools.is_empty() {
             text.push_str(&format!("\n- {service}: (no tools listed)"));
@@ -680,7 +680,7 @@ impl<C: Context> Plugin for AgentPlugin<C> {
         Manifest {
             id: PluginId::new("agent").expect("`agent` is a valid plugin id"),
             name: "Agent loop".to_string(),
-            version: "0.1.0".parse().expect("`0.1.0` is a valid version"),
+            version: "0.1.1".parse().expect("`0.1.0` is a valid version"),
             // The agent provides nothing: it is a caller, not a role
             // other plugins bridge to.
             provides: BTreeMap::new(),
@@ -839,7 +839,7 @@ mod tests {
             input: &[u8],
         ) -> Result<Vec<u8>, PluginError> {
             if service != "model" || tool != "model.chat" {
-                // Every other service is `tool.call`'s target: record it,
+                // Every other service is `tool_call`'s target: record it,
                 // fail it when the test asked for one, answer the
                 // `*.tools.list` convention from the canned catalog, and
                 // otherwise echo the call so assertions can read it back.
@@ -969,7 +969,7 @@ mod tests {
                 "content": null,
                 "tool_calls": [{
                     "id": "call_1",
-                    "function": {"name": "memory.set", "arguments": "{\"key\":\"mood\",\"value\":\"sunny\"}"}
+                    "function": {"name": "memory_set", "arguments": "{\"key\":\"mood\",\"value\":\"sunny\"}"}
                 }]
             }),
             json!({"content": "sunny", "tool_calls": null}),
@@ -990,7 +990,7 @@ mod tests {
     #[test]
     fn a_tool_round_trip_executes_and_echoes_the_result() {
         let mut plugin = plugin(vec![
-            tool_call_round("call_1", "memory.set", r#"{"key":"mood","value":"sunny"}"#),
+            tool_call_round("call_1", "memory_set", r#"{"key":"mood","value":"sunny"}"#),
             direct_answer("sunny"),
         ]);
         let output = plugin
@@ -1193,7 +1193,7 @@ mod tests {
         let manifest = AgentPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "agent");
         assert_eq!(manifest.name, "Agent loop");
-        assert_eq!(manifest.version.to_string(), "0.1.0");
+        assert_eq!(manifest.version.to_string(), "0.1.1");
         assert!(manifest.provides.is_empty());
         assert_eq!(manifest.requires.len(), 2);
         assert!(manifest.requires.contains_key("storage"));
@@ -1300,7 +1300,7 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            ["memory.set", "memory.get", "tool.call", "tool.list"]
+            ["memory_set", "memory_get", "tool_call", "tool_list"]
         );
     }
 
@@ -1309,7 +1309,7 @@ mod tests {
         let mut plugin = AgentPlugin::new(
             RecordingContext::granted(vec![tool_call_round(
                 "call_1",
-                "memory.set",
+                "memory_set",
                 r#"{"key":"mood","value":"sunny"}"#,
             )])
             .with_kv_set_error(PluginError::Host {
@@ -1337,8 +1337,8 @@ mod tests {
     #[test]
     fn the_memory_tools_round_trip_through_the_registry() {
         let mut plugin = plugin(vec![
-            tool_call_round("call_1", "memory.set", r#"{"key":"mood","value":"sunny"}"#),
-            tool_call_round("call_2", "memory.get", r#"{"key":"mood"}"#),
+            tool_call_round("call_1", "memory_set", r#"{"key":"mood","value":"sunny"}"#),
+            tool_call_round("call_2", "memory_get", r#"{"key":"mood"}"#),
             direct_answer("sunny"),
         ]);
         let output = plugin
@@ -1362,14 +1362,14 @@ mod tests {
         let value = run_tool(
             &mut context,
             "s1",
-            "tool.call",
+            "tool_call",
             &json!({
                 "service": "store",
                 "tool": "store.products.create",
                 "input": {"name": "کاپشن"},
             }),
         )
-        .expect("tool.call");
+        .expect("tool_call");
         assert_eq!(value["service"], json!("store"));
         assert_eq!(value["tool"], json!("store.products.create"));
         assert_eq!(value["input"], json!({"name": "کاپشن"}));
@@ -1388,10 +1388,10 @@ mod tests {
         let value = run_tool(
             &mut context,
             "s1",
-            "tool.call",
+            "tool_call",
             &json!({"service": "store", "tool": "store.products.list"}),
         )
-        .expect("tool.call");
+        .expect("tool_call");
         assert!(
             value["error"]
                 .as_str()
@@ -1406,7 +1406,7 @@ mod tests {
         let no_tool = run_tool(
             &mut context,
             "s1",
-            "tool.call",
+            "tool_call",
             &json!({"service": "store"}),
         )
         .expect("arg error");
@@ -1414,7 +1414,7 @@ mod tests {
         let no_service = run_tool(
             &mut context,
             "s1",
-            "tool.call",
+            "tool_call",
             &json!({"tool": "logs.read"}),
         )
         .expect("arg error");
@@ -1430,7 +1430,7 @@ mod tests {
     #[test]
     fn tool_list_reports_the_services_and_their_tools() {
         let mut context = RecordingContext::granted(vec![]).with_services(&["store", "logs"]);
-        let value = run_tool(&mut context, "s1", "tool.list", &json!({})).expect("tool.list");
+        let value = run_tool(&mut context, "s1", "tool_list", &json!({})).expect("tool_list");
         assert_eq!(value["services"]["store"], json!(["demo.read"]));
         assert_eq!(value["services"]["logs"], json!(["demo.read"]));
         assert_eq!(context.service_calls.len(), 2);
@@ -1448,7 +1448,7 @@ mod tests {
         let system = plugin.context.requests[0]["messages"][0]["content"]
             .as_str()
             .expect("system text");
-        assert!(system.contains("tool.call"));
+        assert!(system.contains("tool_call"));
         assert!(system.contains("- store: demo.read"));
         // The catalog line came from the bridge, not a hardcode.
         assert!(
