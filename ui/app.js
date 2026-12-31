@@ -667,6 +667,8 @@ function ChatPage({
   const [access, setAccess] = useState("ask");
   const [accessBusy, setAccessBusy] = useState("");
   const [accessError, setAccessError] = useState("");
+  const [usageTotals, setUsageTotals] = useState(null);
+  const [usageError, setUsageError] = useState("");
   const [copiedKey, setCopiedKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -728,6 +730,23 @@ function ChatPage({
       cancelled = true;
     };
   }, [openMenu]);
+
+  useEffect(() => {
+    if (openMenu !== "tokens") return undefined;
+    let cancelled = false;
+    setUsageError("");
+    api("/usage")
+      .then((data) => {
+        if (cancelled) return;
+        setUsageTotals(data && data.result ? data.result : null);
+      })
+      .catch((caught) => {
+        if (!cancelled) setUsageError(errorMessage(caught));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [openMenu, messages.length]);
 
   const stop = () => {
     if (abortRef.current) {
@@ -931,20 +950,28 @@ function ChatPage({
     return list;
   }, [models, model]);
 
-  const usageSummary = useMemo(() => {
-    let promptTokens = 0;
-    let completionTokens = 0;
-    let totalTokens = 0;
-    let responses = 0;
-    for (const message of messages) {
-      if (message.role !== "assistant" || !message.usage) continue;
-      promptTokens += Number(message.usage.prompt_tokens) || 0;
-      completionTokens += Number(message.usage.completion_tokens) || 0;
-      totalTokens += Number(message.usage.total_tokens) || 0;
-      responses += 1;
-    }
-    return { promptTokens, completionTokens, totalTokens, responses };
-  }, [messages]);
+  const usageStats = useMemo(() => {
+    if (!usageTotals) return null;
+    const prompt = Math.max(0, Number(usageTotals.prompt_tokens) || 0);
+    const output = Math.max(0, Number(usageTotals.completion_tokens) || 0);
+    const cached = Math.min(
+      prompt,
+      Math.max(0, Number(usageTotals.cached_tokens) || 0),
+    );
+    const total = Math.max(
+      0,
+      Number(usageTotals.total_tokens) || prompt + output,
+    );
+    const requests = Math.max(0, Number(usageTotals.requests) || 0);
+    return {
+      total,
+      requests,
+      cacheHit: prompt > 0 ? Math.round((cached / prompt) * 100) : 0,
+      uncached: prompt - cached,
+      cached,
+      output,
+    };
+  }, [usageTotals]);
 
   const canSend = (input.trim() !== "" || attachments.length > 0) && !busy;
   const activeAccess =
@@ -1082,7 +1109,11 @@ function ChatPage({
                 Math.min(event.currentTarget.scrollHeight, 132) + "px";
             }}
             onKeyDown=${(event) => {
-              if (event.key === "Enter" && !event.shiftKey) {
+              if (
+                event.key === "Enter" &&
+                (event.ctrlKey || event.metaKey) &&
+                !event.shiftKey
+              ) {
                 event.preventDefault();
                 if (canSend) send(event);
               }
@@ -1208,28 +1239,52 @@ function ChatPage({
               <${Icon} name="activity" size=${16} />
             </button>
             ${openMenu === "tokens"
-              ? html`<div class="composer-popover" role="menu">
-                  <div class="popover-title">مصرف توکن این نشست</div>
-                  ${usageSummary.responses === 0
-                    ? html`<p class="popover-hint">هنوز پاسخی دریافت نشده است.</p>`
-                    : html`
-                        <div class="usage-row">
-                          <span>ورودی</span>
-                          <b>${faNumber(usageSummary.promptTokens)}</b>
-                        </div>
-                        <div class="usage-row">
-                          <span>خروجی</span>
-                          <b>${faNumber(usageSummary.completionTokens)}</b>
-                        </div>
-                        <div class="usage-row total">
-                          <span>مجموع</span>
-                          <b>${faNumber(usageSummary.totalTokens)}</b>
-                        </div>
-                        <p class="popover-hint">
-                          ${faNumber(usageSummary.responses)} پاسخ با گزارش
-                          مصرف.
-                        </p>
-                      `}
+              ? html`<div
+                  class="composer-popover popover-usage"
+                  role="menu"
+                >
+                  <div class="popover-title">مصرف توکن</div>
+                  ${usageError
+                    ? html`<div class="popover-error">${usageError}</div>`
+                    : !usageStats
+                      ? html`<p class="popover-hint">
+                          در حال خواندن آمار مصرف…
+                        </p>`
+                      : usageStats.requests === 0
+                        ? html`<p class="popover-hint">
+                            هنوز پاسخی دریافت نشده است.
+                          </p>`
+                        : html`
+                            <div class="usage-headline">
+                              <b>${faNumber(usageStats.total)}</b>
+                              <span>توکن</span>
+                            </div>
+                            <div class="usage-stats">
+                              <div class="usage-stat hit">
+                                <span class="usage-label">نرخ کش</span>
+                                <b>${faNumber(usageStats.cacheHit)}٪</b>
+                              </div>
+                              <div class="usage-stat">
+                                <span class="usage-label"
+                                  >ورودی بدون کش</span
+                                >
+                                <b
+                                  >${faNumber(usageStats.uncached)}
+                                  توکن</b
+                                >
+                              </div>
+                              <div class="usage-stat">
+                                <span class="usage-label"
+                                  >ورودی کش‌شده</span
+                                >
+                                <b>${faNumber(usageStats.cached)} توکن</b>
+                              </div>
+                              <div class="usage-stat">
+                                <span class="usage-label">خروجی</span>
+                                <b>${faNumber(usageStats.output)} توکن</b>
+                              </div>
+                            </div>
+                          `}
                 </div>`
               : null}
           </div>
