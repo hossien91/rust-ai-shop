@@ -1061,59 +1061,26 @@ button { cursor: pointer; }
 }
 
 .popover-usage {
-  width: 240px;
+  width: 230px;
 }
 
-.usage-headline {
+.usage-row {
   display: flex;
   align-items: baseline;
-  gap: 5px;
-  padding: 0 7px 6px;
-  color: var(--text);
-  font-size: 18px;
-  font-weight: 800;
-  line-height: 1.4;
-}
-
-.usage-headline span {
-  color: var(--muted);
-  font-size: 10px;
-  font-weight: 600;
-}
-
-.usage-stats {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding-top: 6px;
-  border-top: 1px dashed var(--line);
-}
-
-.usage-stat {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
+  gap: 4px;
   padding: 4px 7px;
-}
-
-.usage-label {
-  color: var(--muted);
-  font-size: 10px;
-  line-height: 1.5;
-}
-
-.usage-stat b {
-  color: var(--text);
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.6;
 }
 
-.usage-stat.hit b {
-  color: var(--primary-dark);
+.usage-row span {
+  color: var(--muted);
+  white-space: nowrap;
 }
 
-@media (prefers-color-scheme: dark) {
-  .usage-stat.hit b { color: var(--primary); }
+.usage-row b {
+  color: var(--text);
+  font-weight: 700;
 }
 
 .visually-hidden {

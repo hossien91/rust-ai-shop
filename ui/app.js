@@ -318,12 +318,23 @@ function normalizeUsage(raw) {
   const completionTokens = Number.isFinite(completion)
     ? Math.max(0, completion)
     : 0;
+  const details =
+    raw.prompt_tokens_details && typeof raw.prompt_tokens_details === "object"
+      ? raw.prompt_tokens_details
+      : null;
+  const cachedRaw = details
+    ? Number(details.cached_tokens)
+    : Number(raw.cached_tokens);
+  const cachedTokens = Number.isFinite(cachedRaw)
+    ? Math.min(promptTokens, Math.max(0, cachedRaw))
+    : 0;
   return {
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: Number.isFinite(total)
       ? Math.max(0, total)
       : promptTokens + completionTokens,
+    cached_tokens: cachedTokens,
   };
 }
 
@@ -667,8 +678,6 @@ function ChatPage({
   const [access, setAccess] = useState("ask");
   const [accessBusy, setAccessBusy] = useState("");
   const [accessError, setAccessError] = useState("");
-  const [usageTotals, setUsageTotals] = useState(null);
-  const [usageError, setUsageError] = useState("");
   const [copiedKey, setCopiedKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -730,23 +739,6 @@ function ChatPage({
       cancelled = true;
     };
   }, [openMenu]);
-
-  useEffect(() => {
-    if (openMenu !== "tokens") return undefined;
-    let cancelled = false;
-    setUsageError("");
-    api("/usage")
-      .then((data) => {
-        if (cancelled) return;
-        setUsageTotals(data && data.result ? data.result : null);
-      })
-      .catch((caught) => {
-        if (!cancelled) setUsageError(errorMessage(caught));
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [openMenu, messages.length]);
 
   const stop = () => {
     if (abortRef.current) {
@@ -951,27 +943,43 @@ function ChatPage({
   }, [models, model]);
 
   const usageStats = useMemo(() => {
-    if (!usageTotals) return null;
-    const prompt = Math.max(0, Number(usageTotals.prompt_tokens) || 0);
-    const output = Math.max(0, Number(usageTotals.completion_tokens) || 0);
-    const cached = Math.min(
-      prompt,
-      Math.max(0, Number(usageTotals.cached_tokens) || 0),
-    );
-    const total = Math.max(
-      0,
-      Number(usageTotals.total_tokens) || prompt + output,
-    );
-    const requests = Math.max(0, Number(usageTotals.requests) || 0);
+    let prompt = 0;
+    let output = 0;
+    let cached = 0;
+    let total = 0;
+    let responses = 0;
+    for (const message of messages) {
+      if (message.role !== "assistant" || !message.usage) continue;
+      const messagePrompt = Math.max(
+        0,
+        Number(message.usage.prompt_tokens) || 0,
+      );
+      const messageOutput = Math.max(
+        0,
+        Number(message.usage.completion_tokens) || 0,
+      );
+      const messageCached = Math.min(
+        messagePrompt,
+        Math.max(0, Number(message.usage.cached_tokens) || 0),
+      );
+      prompt += messagePrompt;
+      output += messageOutput;
+      cached += messageCached;
+      total += Math.max(
+        0,
+        Number(message.usage.total_tokens) || messagePrompt + messageOutput,
+      );
+      responses += 1;
+    }
     return {
       total,
-      requests,
+      responses,
       cacheHit: prompt > 0 ? Math.round((cached / prompt) * 100) : 0,
-      uncached: prompt - cached,
+      uncached: Math.max(0, prompt - cached),
       cached,
       output,
     };
-  }, [usageTotals]);
+  }, [messages]);
 
   const canSend = (input.trim() !== "" || attachments.length > 0) && !busy;
   const activeAccess =
@@ -1243,48 +1251,33 @@ function ChatPage({
                   class="composer-popover popover-usage"
                   role="menu"
                 >
-                  <div class="popover-title">مصرف توکن</div>
-                  ${usageError
-                    ? html`<div class="popover-error">${usageError}</div>`
-                    : !usageStats
-                      ? html`<p class="popover-hint">
-                          در حال خواندن آمار مصرف…
-                        </p>`
-                      : usageStats.requests === 0
-                        ? html`<p class="popover-hint">
-                            هنوز پاسخی دریافت نشده است.
-                          </p>`
-                        : html`
-                            <div class="usage-headline">
-                              <b>${faNumber(usageStats.total)}</b>
-                              <span>توکن</span>
-                            </div>
-                            <div class="usage-stats">
-                              <div class="usage-stat hit">
-                                <span class="usage-label">نرخ کش</span>
-                                <b>${faNumber(usageStats.cacheHit)}٪</b>
-                              </div>
-                              <div class="usage-stat">
-                                <span class="usage-label"
-                                  >ورودی بدون کش</span
-                                >
-                                <b
-                                  >${faNumber(usageStats.uncached)}
-                                  توکن</b
-                                >
-                              </div>
-                              <div class="usage-stat">
-                                <span class="usage-label"
-                                  >ورودی کش‌شده</span
-                                >
-                                <b>${faNumber(usageStats.cached)} توکن</b>
-                              </div>
-                              <div class="usage-stat">
-                                <span class="usage-label">خروجی</span>
-                                <b>${faNumber(usageStats.output)} توکن</b>
-                              </div>
-                            </div>
-                          `}
+                  <div class="popover-title">مصرف توکن این نشست</div>
+                  ${usageStats.responses === 0
+                    ? html`<p class="popover-hint">
+                        هنوز پاسخی دریافت نشده است.
+                      </p>`
+                    : html`
+                        <div class="usage-row">
+                          <span>مصرف توکن :</span>
+                          <b>${faNumber(usageStats.total)}</b>
+                        </div>
+                        <div class="usage-row">
+                          <span>نرخ کش :</span>
+                          <b>${faNumber(usageStats.cacheHit)}٪</b>
+                        </div>
+                        <div class="usage-row">
+                          <span>ورودی بدون کش :</span>
+                          <b>${faNumber(usageStats.uncached)}</b>
+                        </div>
+                        <div class="usage-row">
+                          <span>ورودی کش‌شده :</span>
+                          <b>${faNumber(usageStats.cached)}</b>
+                        </div>
+                        <div class="usage-row">
+                          <span>خروجی :</span>
+                          <b>${faNumber(usageStats.output)}</b>
+                        </div>
+                      `}
                 </div>`
               : null}
           </div>
