@@ -3,7 +3,7 @@
 # `plugin_toml_matches_the_manifest` keeps the two in sync.
 id = "model-openai"
 name = "Model OpenAI"
-version = "0.2.2"
+version = "0.2.3"
 # The Base URL is chosen in the UI, so the host is not knowable here:
 # `http:*` grants every host, which is the same glob extism applies to
 # `allowed_hosts`. `kv` holds the saved provider profiles (Base URL, model

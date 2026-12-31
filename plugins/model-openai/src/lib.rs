@@ -10,8 +10,10 @@
 //! 401/402/403/429), the models it offers and a per-profile relay switch. A
 //! single global relay URL lives under [`RELAY_URL_KEY`]; relayed requests
 //! carry the `x-relay-target` / `x-relay-path` worker contract headers. An
-//! install that predates profiles (no [`PROFILES_KEY`]) is presented as one
-//! synthetic `default` profile built from the legacy KV keys.
+//! install that predates profiles (no [`PROFILES_KEY`], but at least one
+//! legacy config key or the legacy `openai_api_key` secret) is presented as
+//! one synthetic `default` profile built from those legacy settings. A truly
+//! fresh install has no profiles until the operator adds one.
 //!
 //! `model.chat` takes a [`ChatCompletionRequest`]-shaped JSON object, picks
 //! the profile that owns the requested model and returns
@@ -94,10 +96,12 @@ pub const API_KEY_SECRET: &str = "openai_api_key";
 
 /// KV key holding every configured provider profile as one JSON array.
 ///
-/// Absent means "old install": a single synthetic profile is built from the
-/// legacy keys ([`BASE_URL_KEY`], [`MODEL_KEY`], [`MODELS_KEY`], …) so a
-/// configuration saved before profiles existed keeps working. Present but
-/// empty means the operator deleted every profile.
+/// Absent means "possibly an old install": when at least one legacy config
+/// key ([`BASE_URL_KEY`], [`MODEL_KEY`], [`MODELS_KEY`], …) or the legacy
+/// [`API_KEY_SECRET`] exists, a single synthetic profile is built from them
+/// so a configuration saved before profiles existed keeps working. With no
+/// legacy settings either, the install is fresh and has no profiles. Present
+/// but empty means the operator deleted every profile.
 pub const PROFILES_KEY: &str = "model:profiles";
 
 /// KV key holding the global relay URL. Empty or absent disables relaying.
@@ -120,7 +124,7 @@ const RETRYABLE_STATUSES: [u16; 4] = [401, 402, 403, 429];
 /// names, never the key values themselves.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Profile {
-    /// Stable id the UI edits and deletes by. The synthetic legacy profile
+    /// Stable id the UI edits and deletes by. The migrated legacy profile
     /// always uses `default`.
     pub id: String,
     /// Display name shown on the Providers page.
@@ -588,13 +592,14 @@ impl<C> ModelPlugin<C> {
 
 impl<C: Context> ModelPlugin<C> {
     /// The stored profiles, or one synthetic legacy profile built from the
-    /// old single-provider keys when nothing has been saved under
-    /// [`PROFILES_KEY`] yet.
+    /// old single-provider settings when nothing has been saved under
+    /// [`PROFILES_KEY`] yet and those settings exist. A fresh install with
+    /// neither returns an empty list.
     pub fn profiles(&mut self) -> Vec<Profile> {
         if let Some(profiles) = self.stored_profiles() {
             return profiles;
         }
-        vec![self.legacy_profile()]
+        self.legacy_profile().into_iter().collect()
     }
 
     /// The stored profile list, `None` when the key is absent or unreadable.
@@ -606,8 +611,32 @@ impl<C: Context> ModelPlugin<C> {
             .and_then(|bytes| serde_json::from_slice::<Vec<Profile>>(&bytes).ok())
     }
 
+    /// Whether any pre-profile setting survived from an old install.
+    fn has_legacy_config(&mut self) -> bool {
+        let has_key = [
+            BASE_URL_KEY,
+            MODEL_KEY,
+            NAME_KEY,
+            MODELS_KEY,
+            TEMPERATURE_KEY,
+            MAX_TOKENS_KEY,
+        ]
+        .iter()
+        .any(|key| self.context.kv_get(key).ok().flatten().is_some());
+        has_key
+            || (self.context.granted(&Capability::Secrets)
+                && self.context.secret(API_KEY_SECRET).is_ok())
+    }
+
     /// The single provider an old install had, expressed as a profile.
-    fn legacy_profile(&mut self) -> Profile {
+    ///
+    /// `None` on a fresh install: without a pre-profile KV key or the
+    /// legacy Keystore secret there is nothing to migrate, and inventing an
+    /// `OpenAI` profile would make a new install look preconfigured.
+    fn legacy_profile(&mut self) -> Option<Profile> {
+        if !self.has_legacy_config() {
+            return None;
+        }
         let base_url = kv_text(&mut self.context, BASE_URL_KEY)
             .map(|url| url.trim_end_matches('/').to_string())
             .filter(|url| !url.is_empty())
@@ -633,7 +662,7 @@ impl<C: Context> ModelPlugin<C> {
             kv_text(&mut self.context, TEMPERATURE_KEY).and_then(|value| value.parse::<f64>().ok());
         let max_tokens =
             kv_text(&mut self.context, MAX_TOKENS_KEY).and_then(|value| value.parse::<u32>().ok());
-        Profile {
+        Some(Profile {
             id: "default".to_string(),
             name,
             base_url,
@@ -643,7 +672,7 @@ impl<C: Context> ModelPlugin<C> {
             relay_enabled: false,
             temperature,
             max_tokens,
-        }
+        })
     }
 
     /// Persist `profiles` under [`PROFILES_KEY`]. An empty slice is stored as
@@ -1620,7 +1649,7 @@ impl<C: Context> Plugin for ModelPlugin<C> {
         Manifest {
             id: PluginId::new("model-openai").expect("`model-openai` is a valid plugin id"),
             name: "Model OpenAI".to_string(),
-            version: "0.2.2".parse().expect("`0.2.2` is a valid version"),
+            version: "0.2.3".parse().expect("`0.2.3` is a valid version"),
             // The `model` role: callers bridge to the service, not to this
             // plugin id, so another provider can take the role over.
             provides: [("model".to_owned(), Version::new(1, 0, 0))].into(),
@@ -2072,11 +2101,19 @@ mod tests {
 
     #[test]
     fn a_missing_secret_surfaces_the_error() {
-        let mut plugin = ModelPlugin::new(RecordingContext::with(vec![
+        let mut context = RecordingContext::with(vec![
             Capability::Log,
+            Capability::Kv,
             Capability::Secrets,
             Capability::Http(vec!["api.openai.com".to_string()]),
-        ]));
+        ]);
+        // A configured legacy endpoint without its Keystore key: the chat
+        // must reach the missing secret and name it.
+        context.kv.insert(
+            "model:base_url".to_string(),
+            b"https://api.openai.com/v1".to_vec(),
+        );
+        let mut plugin = ModelPlugin::new(context);
         let error = plugin.call("model.chat", input()).unwrap_err();
         assert!(
             matches!(
@@ -2138,7 +2175,7 @@ mod tests {
         let manifest = ModelPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "model-openai");
         assert_eq!(manifest.name, "Model OpenAI");
-        assert_eq!(manifest.version.to_string(), "0.2.2");
+        assert_eq!(manifest.version.to_string(), "0.2.3");
         assert_eq!(
             manifest
                 .provides
@@ -2251,6 +2288,61 @@ mod tests {
             serde_json::from_slice(&plugin.configure(br#"{"model":"gpt-4o"}"#).unwrap()).unwrap();
         assert_eq!(kept["base_url"], json!("https://router.example:8787/v1"));
         assert_eq!(kept["model"], json!("gpt-4o"));
+    }
+
+    /// A reinstall with no legacy settings must not show a canned OpenAI
+    /// profile; only a profile the operator adds exists, and deleting the
+    /// last one stays empty.
+    #[test]
+    fn fresh_install_lists_no_profiles_and_deleting_the_last_keeps_it_empty() {
+        let mut plugin = ModelPlugin::new(RecordingContext::with(vec![
+            Capability::Kv,
+            Capability::Secrets,
+            Capability::Http(vec!["*".to_string()]),
+        ]));
+
+        let listed: Value = serde_json::from_slice(&plugin.list_profiles(b"{}").unwrap()).unwrap();
+        assert_eq!(listed["profiles"], json!([]));
+        let config: Value = serde_json::from_slice(&plugin.config_json().unwrap()).unwrap();
+        assert_eq!(config["profiles"], json!([]));
+
+        let error = plugin
+            .chat(br#"{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}"#)
+            .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("no model provider profile is configured"),
+            "got: {error}"
+        );
+
+        let added: Value = serde_json::from_slice(
+            &plugin
+                .save_profile(
+                    br#"{"name":"Custom","base_url":"https://one.example/v1","keys":["k1"],"models":["m1"]}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        let id = added["profiles"][0]["id"].as_str().unwrap().to_string();
+        let removed: Value = serde_json::from_slice(
+            &plugin
+                .delete_profile(
+                    serde_json::to_string(&json!({ "id": id }))
+                        .unwrap()
+                        .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(removed["profiles"], json!([]));
+
+        let listed: Value = serde_json::from_slice(&plugin.list_profiles(b"{}").unwrap()).unwrap();
+        assert_eq!(
+            listed["profiles"],
+            json!([]),
+            "a stored empty list must not resurrect the legacy default"
+        );
     }
 
     /// A context with every capability the model plugin asks for.
