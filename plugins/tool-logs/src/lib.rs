@@ -63,7 +63,7 @@ impl<C: Context> Plugin for ToolLogsPlugin<C> {
         Manifest {
             id: PluginId::new("tool-logs").expect("static id is valid"),
             name: "Log tools".to_string(),
-            version: "0.1.0".parse().expect("static version is valid"),
+            version: "0.1.1".parse().expect("static version is valid"),
             provides: [(
                 "logs".to_owned(),
                 "1.0.0".parse().expect("static version is valid"),
