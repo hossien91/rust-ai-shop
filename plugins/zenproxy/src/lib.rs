@@ -256,6 +256,17 @@ fn fresh_trace() -> (String, String, String) {
 /// anonymous access works without it.
 pub const API_KEY_SECRET: &str = "zen_api_key";
 
+/// Whether a secret lookup failed only because the optional secret is not
+/// stored, rather than because the secrets source itself is unavailable.
+fn secret_is_missing(error: &PluginError) -> bool {
+    matches!(
+        error,
+        PluginError::Host { operation, message }
+            if *operation == "secret"
+                && (message.contains("was not found") || message.contains("no secret named"))
+    )
+}
+
 /// User-Agent the free tier expects: managed opencode-shaped UA. The version
 /// has to be a real one — `0.0.0` is refused with `426 UpgradeRequired`.
 pub const USER_AGENT: &str = "opencode/latest/2.6.7/cli";
@@ -1096,8 +1107,9 @@ impl<C> ZenProxyPlugin<C> {
 impl<C: Context> ZenProxyPlugin<C> {
     /// The bearer for one request: the BYOK secret when the `secrets`
     /// capability is granted and the secret exists, upstream's anonymous
-    /// [`DEFAULT_API_KEY`] otherwise. A missing secret logs a warning and
-    /// falls back, because anonymous access is a first-class upstream mode.
+    /// [`DEFAULT_API_KEY`] otherwise. A missing optional secret falls back
+    /// silently, because anonymous access is a first-class upstream mode;
+    /// only an actual failure of the secrets source is logged as a warning.
     fn authorization(&mut self) -> Result<String, PluginError> {
         if self.context.granted(&Capability::Secrets) {
             match self.context.secret(API_KEY_SECRET) {
@@ -1107,6 +1119,7 @@ impl<C: Context> ZenProxyPlugin<C> {
                         String::from_utf8_lossy(secret.expose())
                     ));
                 }
+                Err(error) if secret_is_missing(&error) => {}
                 Err(error) => {
                     self.context.log(
                         LogLevel::Warn,
@@ -1665,7 +1678,7 @@ impl<C: Context> Plugin for ZenProxyPlugin<C> {
         Manifest {
             id: PluginId::new("zenproxy").expect("`zenproxy` is a valid plugin id"),
             name: "Zen proxy".to_string(),
-            version: "0.2.2".parse().expect("`0.2.2` is a valid version"),
+            version: "0.2.3".parse().expect("`0.2.3` is a valid version"),
             // The `model` role: callers bridge to the service, not to this
             // plugin id, so another provider can take the role over.
             provides: [("model".to_owned(), Version::new(1, 0, 0))].into(),
@@ -1768,7 +1781,7 @@ mod tests {
         API_KEY_SECRET, BAKED_MODELS, CHAT_COMPLETIONS_URL, ChatRequest, DEFAULT_API_KEY,
         DEFAULT_MODEL, GATEWAY_BASE, GATEWAY_CHAT_URL, GATEWAY_MODELS_URL, GATEWAY_PORT,
         MODEL_SELECTION_KEY, MODELS_URL, ModelSelection, PREAMBLE_MARKER, TOOLS, UPSTREAM_BASE,
-        USER_AGENT, ZenProxyPlugin,
+        USER_AGENT, ZenProxyPlugin, secret_is_missing,
     };
 
     /// A request the context received, with owned fields so it outlives the
@@ -2270,6 +2283,53 @@ mod tests {
             .expect("an Authorization header")
             .1;
         assert_eq!(authorization, "Bearer zen-test-key");
+    }
+
+    #[test]
+    fn a_missing_byok_secret_falls_back_without_a_warning() {
+        let mut plugin = ZenProxyPlugin::new(RecordingContext::with(vec![
+            Capability::Log,
+            Capability::Kv,
+            Capability::Secrets,
+            Capability::Http(vec!["opencode.ai".to_string()]),
+        ]));
+        plugin.call("model.chat", chat_input()).unwrap();
+        let request = &plugin.context.requests[0];
+        let authorization = &request
+            .headers
+            .iter()
+            .find(|(name, _)| name == "Authorization")
+            .expect("an Authorization header")
+            .1;
+        assert_eq!(authorization, &format!("Bearer {DEFAULT_API_KEY}"));
+        assert!(
+            !plugin
+                .context
+                .logs
+                .iter()
+                .any(|(_, message)| message.contains(API_KEY_SECRET)),
+            "the optional key being absent is not warned about: {:?}",
+            plugin.context.logs
+        );
+    }
+
+    #[test]
+    fn only_a_missing_secret_is_treated_as_unconfigured() {
+        assert!(secret_is_missing(&PluginError::Host {
+            operation: "secret",
+            message: format!("secret `{API_KEY_SECRET}` was not found"),
+        }));
+        assert!(secret_is_missing(&PluginError::Host {
+            operation: "secret",
+            message: format!("no secret named `{API_KEY_SECRET}`"),
+        }));
+        assert!(!secret_is_missing(&PluginError::Host {
+            operation: "secret",
+            message: "secrets source `keystore`: read failed".to_string(),
+        }));
+        assert!(!secret_is_missing(&PluginError::PermissionDenied {
+            capability: "secrets".to_string(),
+        }));
     }
 
     #[test]
@@ -2783,7 +2843,7 @@ mod tests {
         let manifest = ZenProxyPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "zenproxy");
         assert_eq!(manifest.name, "Zen proxy");
-        assert_eq!(manifest.version.to_string(), "0.2.2");
+        assert_eq!(manifest.version.to_string(), "0.2.3");
         assert_eq!(
             manifest
                 .provides
