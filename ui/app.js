@@ -243,6 +243,8 @@ const ICONS = {
     '<path d="M10 3a2 2 0 0 1 4 0v2h3a1 1 0 0 1 1 1v3h2a2 2 0 0 1 0 4h-2v3a1 1 0 0 1-1 1h-3v-2a2 2 0 0 0-4 0v2H6a1 1 0 0 1-1-1v-3H3a2 2 0 0 1 0-4h2V6a1 1 0 0 1 1-1h4V3z"/>',
   skills:
     '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/>',
+  mcp:
+    '<path d="M9 2v6M15 2v6M6 8h12v4a6 6 0 0 1-12 0V8z"/><path d="M12 18v4"/>',
   settings:
     '<path d="M4 6h16M4 12h16M4 18h16M8 4v4M16 10v4M8 16v4"/>',
   package:
@@ -3757,6 +3759,437 @@ function LogsPage() {
 }
 
 /* ------------------------------------------------------------------ */
+/* MCP page                                                            */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The MCP page configures the `mcp` client plugin: the server URL and the
+ * optional Authorization / Cookie secrets, connect and disconnect, and the
+ * tool list the connected server offers. Settings live in plugin KV and the
+ * Keystore; this page only mirrors them.
+ */
+function McpPage() {
+  const [plugin, setPlugin] = useState(null);
+  const [values, setValues] = useState({});
+  const [presence, setPresence] = useState({});
+  const [status, setStatus] = useState({
+    configured: false,
+    url: "",
+    connected: false,
+    protocol_version: "",
+  });
+  const [tools, setTools] = useState([]);
+  const [toolsError, setToolsError] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const fields = useMemo(() => pluginConfigFields(plugin), [plugin]);
+
+  const applyStatus = useCallback((response) => {
+    const data = providerToolResult(response) || {};
+    if (!data || typeof data !== "object") return;
+    setStatus({
+      configured: Boolean(data.configured),
+      url: typeof data.url === "string" ? data.url : "",
+      connected: Boolean(data.connected),
+      protocol_version:
+        typeof data.protocol_version === "string" ? data.protocol_version : "",
+    });
+  }, []);
+
+  const refreshStatus = useCallback(async () => {
+    const response = await callTool("mcp.status", {}, "mcp");
+    applyStatus(response);
+    return providerToolResult(response) || {};
+  }, [applyStatus]);
+
+  const refreshTools = useCallback(async () => {
+    setToolsError("");
+    try {
+      const response = await callTool("mcp.tools.list", {}, "mcp");
+      const data = providerToolResult(response) || {};
+      const list = Array.isArray(data.tools) ? data.tools : [];
+      setTools(list);
+      return list;
+    } catch (caught) {
+      setTools([]);
+      setToolsError(errorMessage(caught));
+      return null;
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      setLoading(true);
+      try {
+        const data = await api("/plugins");
+        const body = (data && data.result) || {};
+        const list = Array.isArray(body) ? body : body.plugins || [];
+        if (!cancelled) setPlugin(list.find((item) => item.id === "mcp") || null);
+      } catch (caught) {
+        if (!cancelled) setError(errorMessage(caught));
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const mcpReady = Boolean(
+    plugin &&
+      plugin.enabled !== false &&
+      (!plugin.status || plugin.status === "loaded"),
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    setValues({});
+    setPresence({});
+    setTools([]);
+    setToolsError("");
+    setError("");
+    setNotice("");
+    setStatus({
+      configured: false,
+      url: "",
+      connected: false,
+      protocol_version: "",
+    });
+    if (!plugin || !mcpReady) return undefined;
+
+    const foundFields = pluginConfigFields(plugin);
+    const defaults = {};
+    const initialPresence = {};
+    for (const field of foundFields) {
+      if (fieldKind(field) === "secret") {
+        initialPresence[field.key] = hasSecret(field.key);
+      } else {
+        defaults[field.key] = fieldDefaultValue(field);
+      }
+    }
+    setValues(defaults);
+    setPresence(initialPresence);
+
+    (async () => {
+      const config = (plugin && plugin.config) || {};
+      if (config.read_tool) {
+        try {
+          const response = await callTool(config.read_tool, {}, "mcp");
+          if (cancelled) return;
+          const data = providerToolResult(response) || {};
+          if (data && typeof data === "object") {
+            setValues((previous) => {
+              const next = { ...previous };
+              for (const field of foundFields) {
+                if (fieldKind(field) === "secret") continue;
+                const value = data[field.key];
+                if (value === undefined || value === null) continue;
+                next[field.key] = String(value);
+              }
+              return next;
+            });
+          }
+        } catch (_) {
+          /* keep the declared defaults when the read tool is unavailable */
+        }
+      }
+      if (cancelled) return;
+      try {
+        const current = await refreshStatus();
+        if (cancelled) return;
+        if (current.connected) await refreshTools();
+      } catch (caught) {
+        if (!cancelled) setError(errorMessage(caught));
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [plugin, mcpReady, refreshStatus, refreshTools]);
+
+  const setValue = (key, value) =>
+    setValues((previous) => ({ ...previous, [key]: value }));
+
+  const saveAndConnect = async () => {
+    setBusy("connect");
+    setError("");
+    setNotice("");
+    setToolsError("");
+    try {
+      const input = {};
+      const secrets = [];
+      for (const field of fields) {
+        const raw = values[field.key];
+        const kind = fieldKind(field);
+        if (kind === "secret") {
+          const secret = (raw || "").trim();
+          if (secret) secrets.push([field.key, secret]);
+          continue;
+        }
+        const text = raw === undefined || raw === null ? "" : String(raw).trim();
+        if (text === "") {
+          if (field.required) {
+            throw new Error("مقدار «" + field.label + "» الزامی است.");
+          }
+          continue;
+        }
+        input[field.key] = text;
+      }
+      const config = (plugin && plugin.config) || {};
+      const saveTool = config.tool || "mcp.configure";
+      if (Object.keys(input).length > 0) {
+        await callTool(saveTool, input, "mcp");
+      }
+      for (const [name, value] of secrets) saveSecret(name, value);
+      if (secrets.length > 0) {
+        setValues((previous) => {
+          const next = { ...previous };
+          for (const field of fields) {
+            if (fieldKind(field) === "secret") next[field.key] = "";
+          }
+          return next;
+        });
+        setPresence((previous) => {
+          const next = { ...previous };
+          for (const [name] of secrets) next[name] = true;
+          return next;
+        });
+      }
+      await callTool("mcp.connect", {}, "mcp");
+      await refreshStatus();
+      setNotice("اتصال برقرار شد.");
+      await refreshTools();
+    } catch (caught) {
+      setError(errorMessage(caught));
+      try {
+        await refreshStatus();
+      } catch (_) {
+        /* keep the connect error visible */
+      }
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const disconnect = async () => {
+    setBusy("disconnect");
+    setError("");
+    setNotice("");
+    try {
+      await callTool("mcp.disconnect", {}, "mcp");
+      await refreshStatus();
+      setTools([]);
+      setToolsError("");
+      setNotice("اتصال قطع شد.");
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const reloadTools = async () => {
+    setBusy("tools");
+    setNotice("");
+    try {
+      const list = await refreshTools();
+      if (list) {
+        setNotice(
+          list.length > 0
+            ? "فهرست ابزارها به‌روزرسانی شد."
+            : "سرور متصل است ولی ابزاری برنگرداند.",
+        );
+      }
+    } finally {
+      setBusy("");
+    }
+  };
+
+  return html`
+    <div class="stack" data-testid="mcp-page">
+      <section class="card stack">
+        <div class="row-between">
+          <div>
+            <h2>MCP</h2>
+            <span class="hint">
+              اتصال به سرور Model Context Protocol و ابزارهای آن
+            </span>
+          </div>
+          <span class=${"badge " + (status.connected ? "ok" : "")}>
+            ${status.connected ? "متصل" : "قطع"}
+          </span>
+        </div>
+        ${loading
+          ? html`<p class="muted">در حال بررسی پلاگین MCP…</p>`
+          : !plugin
+            ? html`<p class="muted">
+                پلاگین MCP نصب یا فعال نیست. آن را از بخش «پلاگین‌ها» نصب و
+                فعال کنید.
+              </p>`
+            : !mcpReady
+              ? html`<div class="warn-box">
+                  پلاگین MCP نصب است ولی بارگذاری نشده است؛ ابتدا آن را فعال
+                  کنید.
+                </div>`
+              : null}
+        ${!mcpReady && error
+          ? html`<div class="error-box">${error}</div>`
+          : null}
+      </section>
+
+      ${!loading && plugin && mcpReady
+        ? html`
+            <section class="card stack">
+              <h2>تنظیمات سرور</h2>
+              ${notice ? html`<div class="notice">${notice}</div>` : null}
+              ${error ? html`<div class="error-box">${error}</div>` : null}
+              ${fields.length === 0
+                ? html`<p class="muted">
+                    این نسخهٔ پلاگین MCP فیلد تنظیماتی اعلام نکرده است.
+                  </p>`
+                : fields.map((field) => {
+                    const id = "mcp-" + field.key;
+                    const kind = fieldKind(field);
+                    const isSecret = kind === "secret";
+                    return html`
+                      <div class="field" key=${field.key}>
+                        <label for=${id}>
+                          ${field.label}${field.required ? " *" : ""}
+                        </label>
+                        ${kind === "boolean"
+                          ? html`<input
+                              id=${id}
+                              type="checkbox"
+                              checked=${Boolean(values[field.key])}
+                              disabled=${!!busy}
+                              onChange=${(event) =>
+                                setValue(
+                                  field.key,
+                                  event.currentTarget.checked,
+                                )}
+                            />`
+                          : html`<input
+                              id=${id}
+                              class="input"
+                              dir="ltr"
+                              type=${isSecret
+                                ? "password"
+                                : kind === "number"
+                                  ? "number"
+                                  : "text"}
+                              autocomplete="off"
+                              disabled=${!!busy}
+                              value=${values[field.key] ?? ""}
+                              placeholder=${isSecret && presence[field.key]
+                                ? "ذخیره شده — برای تغییر مقدار جدید وارد کنید"
+                                : field.default === undefined ||
+                                    field.default === null ||
+                                    typeof field.default === "object"
+                                  ? ""
+                                  : String(field.default)}
+                              onInput=${(event) =>
+                                setValue(field.key, event.currentTarget.value)}
+                            />`}
+                        ${field.hint
+                          ? html`<span class="hint">${field.hint}</span>`
+                          : null}
+                        ${isSecret
+                          ? html`<span class="hint">
+                              ${presence[field.key]
+                                ? "✓ در Keystore ذخیره شده است"
+                                : "هنوز ذخیره نشده است"}
+                            </span>`
+                          : null}
+                      </div>
+                    `;
+                  })}
+              <div class="row">
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  disabled=${!!busy}
+                  onClick=${saveAndConnect}
+                >
+                  ${busy === "connect"
+                    ? "در حال اتصال…"
+                    : status.connected
+                      ? "ذخیره و اتصال دوباره"
+                      : "ذخیره و اتصال"}
+                </button>
+                ${status.connected
+                  ? html`<button
+                      type="button"
+                      class="btn btn-ghost"
+                      disabled=${!!busy}
+                      onClick=${disconnect}
+                    >
+                      ${busy === "disconnect" ? "در حال قطع…" : "قطع اتصال"}
+                    </button>`
+                  : null}
+              </div>
+            </section>
+
+            ${status.connected
+              ? html`
+                  <section class="card stack" data-testid="mcp-tools">
+                    <div class="row-between">
+                      <div>
+                        <h2>ابزارهای سرور</h2>
+                        <span class="hint" dir="ltr">${status.url}</span>
+                        ${status.protocol_version
+                          ? html`<span class="hint" dir="ltr">
+                              پروتکل ${status.protocol_version}
+                            </span>`
+                          : null}
+                      </div>
+                      <button
+                        type="button"
+                        class="btn btn-small"
+                        disabled=${!!busy}
+                        onClick=${reloadTools}
+                      >
+                        ${busy === "tools" ? "در حال دریافت…" : "به‌روزرسانی"}
+                      </button>
+                    </div>
+                    ${toolsError
+                      ? html`<div class="error-box">${toolsError}</div>`
+                      : null}
+                    ${tools.length === 0 && !toolsError
+                      ? html`<p class="muted">
+                          هنوز ابزاری نمایش داده نشده است؛ «به‌روزرسانی» را
+                          بزنید.
+                        </p>`
+                      : null}
+                    ${tools.map(
+                      (tool, index) => html`
+                        <div
+                          class="mcp-tool"
+                          key=${(tool && tool.name) || "tool-" + index}
+                        >
+                          <strong dir="ltr">
+                            ${(tool && tool.name) || "بی‌نام"}
+                          </strong>
+                          ${tool && tool.description
+                            ? html`<span class="hint">${tool.description}</span>`
+                            : null}
+                        </div>
+                      `,
+                    )}
+                  </section>
+                `
+              : null}
+          `
+        : null}
+    </div>
+  `;
+}
+
+/* ------------------------------------------------------------------ */
 /* Settings                                                            */
 /* ------------------------------------------------------------------ */
 
@@ -6383,6 +6816,7 @@ function App() {
           : null}
         ${page === "packages" ? html`<${PackagesPage} />` : null}
         ${page === "logs" ? html`<${LogsPage} key="logs" />` : null}
+        ${page === "mcp" ? html`<${McpPage} key="mcp" />` : null}
         ${page === "settings"
           ? html`<${SettingsPage}
               model=${model}
@@ -6470,6 +6904,19 @@ function App() {
                     >
                       <${Icon} name="skills" size=${19} />
                       <span>اسکیل‌ها</span>
+                      <${Icon}
+                        name="chevron-left"
+                        size=${16}
+                        className="menu-chevron"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-item"
+                      onClick=${() => openPage("mcp")}
+                    >
+                      <${Icon} name="mcp" size=${19} />
+                      <span>MCP</span>
                       <${Icon}
                         name="chevron-left"
                         size=${16}

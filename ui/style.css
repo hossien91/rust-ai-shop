@@ -1159,6 +1159,15 @@ button { cursor: pointer; }
   outline-offset: 2px;
 }
 .plugin-tools { font-size: 11px; color: var(--muted); word-break: break-word; }
+
+.mcp-tool {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
 .plugin-actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
 
 /* Modal */
