@@ -5,14 +5,16 @@
 # fingerprint — with the local zen-proxy gateway (127.0.0.1:8888, kept
 # clear of dsh-zenproxy's 8787) as the fallback route when the direct
 # route cannot be reached. It reads the optional BYOK key from the secret
-# `zen_api_key`; anonymous access uses the public bearer. The host registers
-# this manifest before it loads zenproxy.wasm, and the module reports the same
+# `zen_api_key`; anonymous access uses the public bearer. `kv` stores the
+# chat-picker model selection (catalog models and custom ids) that the
+# settings page edits through `proxy.selection.*`. The host registers this
+# manifest before it loads zenproxy.wasm, and the module reports the same
 # manifest through its `plugin_manifest` export;
 # `plugin_toml_matches_the_manifest` keeps the two in sync.
 id = "zenproxy"
 name = "Zen proxy"
-version = "0.1.0"
-capabilities = ["log", "http:127.0.0.1,opencode.ai", "secrets"]
+version = "0.2.0"
+capabilities = ["log", "kv", "http:127.0.0.1,opencode.ai", "secrets"]
 
 # The role this plugin plays for others: callers ask the host's service
 # bridge for `model`, never for this plugin id, so another provider

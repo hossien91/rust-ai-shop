@@ -2039,6 +2039,392 @@ function pluginConfigFields(plugin) {
   return fields;
 }
 
+/* ------------------------------------------------------------------ */
+/* Zen proxy model settings                                            */
+/* ------------------------------------------------------------------ */
+
+function zenModelIds(list) {
+  return providerNormalizeModels(list).map((model) => model.id);
+}
+
+/*
+ * The chat-picker model selection for the zenproxy plugin. "بارگذاری مدل‌ها"
+ * fetches the complete live/baked catalog; the checkboxes choose which ids
+ * `proxy.models` offers to the chat page. Custom ids can be added outside the
+ * catalog, and the whole selection is stored in plugin KV by
+ * `proxy.selection.set`.
+ */
+function ZenModelSettings({ plugin, enabled, onRefreshModels }) {
+  const [catalog, setCatalog] = useState([]);
+  const [catalogSource, setCatalogSource] = useState("");
+  const [catalogLoaded, setCatalogLoaded] = useState(false);
+  const [selected, setSelected] = useState([]);
+  const [custom, setCustom] = useState([]);
+  const [configured, setConfigured] = useState(false);
+  const [customInput, setCustomInput] = useState("");
+  const [busy, setBusy] = useState("selection");
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    setBusy("selection");
+    callTool("proxy.selection.get", {}, plugin.id)
+      .then((response) => {
+        if (cancelled) return;
+        const data = providerToolResult(response);
+        if (!data || typeof data !== "object") return;
+        setSelected(zenModelIds(data.selected));
+        setCustom(zenModelIds(data.custom));
+        setConfigured(Boolean(data.configured));
+      })
+      .catch((caught) => {
+        if (!cancelled) {
+          setError(
+            "خواندن انتخاب فعلی مدل‌ها ناموفق بود: " + errorMessage(caught),
+          );
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setBusy("");
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [plugin.id]);
+
+  const rows = useMemo(() => {
+    const seen = new Set();
+    const result = [];
+    for (const id of [...catalog, ...custom, ...selected]) {
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      result.push({
+        id,
+        custom: custom.includes(id),
+        outsideCatalog: catalogLoaded && !catalog.includes(id),
+      });
+    }
+    return result;
+  }, [catalog, custom, selected, catalogLoaded]);
+
+  const loadCatalog = async () => {
+    if (busy || !enabled) return;
+    setBusy("catalog");
+    setError("");
+    setNotice("");
+    try {
+      const data = providerToolResult(
+        await callTool("proxy.catalog", {}, plugin.id),
+      );
+      const ids = zenModelIds(data && data.models);
+      setCatalog(ids);
+      setCatalogSource(
+        data && typeof data.source === "string" ? data.source : "",
+      );
+      setCatalogLoaded(true);
+      if (!configured) {
+        setSelected((previous) => zenModelIds([...previous, ...ids]));
+      }
+      if (ids.length === 0) {
+        setError("کاتالوگ هیچ مدلی برنگرداند.");
+      } else {
+        setNotice(
+          configured
+            ? "فهرست مدل‌ها بارگذاری شد؛ انتخاب‌های فعلی حفظ شدند."
+            : "فهرست مدل‌ها بارگذاری شد؛ همه به‌طور پیش‌فرض انتخاب شده‌اند. هر مدلی را نمی‌خواهید تیکش را بردارید.",
+        );
+      }
+    } catch (caught) {
+      setError("بارگذاری مدل‌ها ناموفق بود: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const toggleModel = (id, checked) => {
+    setError("");
+    setNotice("");
+    setSelected((previous) => {
+      if (checked) {
+        return previous.includes(id) ? previous : [...previous, id];
+      }
+      return previous.filter((item) => item !== id);
+    });
+  };
+
+  const selectAll = () => {
+    if (!enabled) return;
+    setError("");
+    setNotice("");
+    setSelected(zenModelIds(rows.map((row) => row.id)));
+  };
+
+  const selectNone = () => {
+    if (!enabled) return;
+    setError("");
+    setNotice("");
+    setSelected([]);
+  };
+
+  const addCustom = () => {
+    if (!enabled) return;
+    setError("");
+    setNotice("");
+    const id = customInput.trim();
+    if (!id) {
+      setError("شناسهٔ مدل سفارشی را وارد کنید.");
+      return;
+    }
+    if (/\s/.test(id)) {
+      setError("شناسهٔ مدل نباید فاصله یا خط جدید داشته باشد.");
+      return;
+    }
+    if (id.length > 200) {
+      setError("شناسهٔ مدل بیش از ۲۰۰ نویسه است.");
+      return;
+    }
+    if (rows.some((row) => row.id === id)) {
+      setSelected((previous) =>
+        previous.includes(id) ? previous : [...previous, id],
+      );
+      setCustomInput("");
+      setNotice("مدل «" + id + "» از قبل در فهرست بود و انتخاب شد.");
+      return;
+    }
+    setCustom((previous) => [...previous, id]);
+    setSelected((previous) => [...previous, id]);
+    setCustomInput("");
+    setNotice(
+      "مدل سفارشی «" +
+        id +
+        "» اضافه شد؛ برای اعمال، «ذخیرهٔ مدل‌ها» را بزنید.",
+    );
+  };
+
+  const removeCustom = (id) => {
+    if (!enabled) return;
+    setError("");
+    setNotice("");
+    setCustom((previous) => previous.filter((item) => item !== id));
+    if (!catalog.includes(id)) {
+      setSelected((previous) => previous.filter((item) => item !== id));
+    }
+    setNotice(
+      "مدل سفارشی «" + id + "» حذف شد؛ برای اعمال، «ذخیرهٔ مدل‌ها» را بزنید.",
+    );
+  };
+
+  const saveSelection = async () => {
+    if (busy || !enabled) return;
+    setError("");
+    setNotice("");
+    const ordered = [];
+    const seen = new Set();
+    for (const row of rows) {
+      if (selected.includes(row.id) && !seen.has(row.id)) {
+        seen.add(row.id);
+        ordered.push(row.id);
+      }
+    }
+    for (const id of selected) {
+      if (!seen.has(id)) {
+        seen.add(id);
+        ordered.push(id);
+      }
+    }
+    if (ordered.length === 0) {
+      setError("حداقل یک مدل برای نمایش در صفحهٔ چت انتخاب کنید.");
+      return;
+    }
+    setBusy("save");
+    try {
+      const data =
+        providerToolResult(
+          await callTool(
+            "proxy.selection.set",
+            { selected: ordered, custom: zenModelIds(custom) },
+            plugin.id,
+          ),
+        ) || {};
+      setSelected(zenModelIds(data.selected));
+      setCustom(zenModelIds(data.custom));
+      setConfigured(true);
+      setNotice("مدل‌های صفحهٔ چت ذخیره شد.");
+      if (typeof onRefreshModels === "function") {
+        await onRefreshModels();
+      }
+    } catch (caught) {
+      setError("ذخیرهٔ مدل‌ها ناموفق بود: " + errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const anyBusy = Boolean(busy);
+
+  return html`
+    <section class="card stack" data-testid="zen-models">
+      <div class="row-between">
+        <h2>مدل‌های صفحهٔ چت</h2>
+        <span class="badge">${faNumber(selected.length)} انتخاب‌شده</span>
+      </div>
+      <p class="muted">
+        مدل‌هایی که اینجا تیک می‌خورند در فهرست انتخاب مدلِ صفحهٔ گفتگو
+        نمایش داده می‌شوند. می‌توانید مدل دلخواهی را هم که در کاتالوگ نیست
+        اضافه کنید.
+      </p>
+      ${!enabled
+        ? html`<div class="warn-box">
+            برای تغییر مدل‌ها ابتدا پلاگین Zen proxy را فعال کنید.
+          </div>`
+        : null}
+      ${notice ? html`<div class="notice">${notice}</div>` : null}
+      ${error ? html`<div class="error-box">${error}</div>` : null}
+      <div class="row model-picker-toolbar">
+        <button
+          type="button"
+          class="btn btn-primary"
+          disabled=${!enabled || anyBusy}
+          onClick=${loadCatalog}
+        >
+          ${busy === "catalog" ? "در حال بارگذاری…" : "بارگذاری مدل‌ها"}
+        </button>
+        ${catalogLoaded
+          ? html`
+              <button
+                type="button"
+                class="btn btn-small btn-ghost"
+                disabled=${!enabled || anyBusy || rows.length === 0}
+                onClick=${selectAll}
+              >
+                انتخاب همه
+              </button>
+              <button
+                type="button"
+                class="btn btn-small btn-ghost"
+                disabled=${!enabled || anyBusy || selected.length === 0}
+                onClick=${selectNone}
+              >
+                برداشتن همهٔ تیک‌ها
+              </button>
+            `
+          : null}
+      </div>
+      ${busy === "selection"
+        ? html`<p class="muted">در حال خواندن مدل‌های ذخیره‌شده…</p>`
+        : rows.length > 0
+          ? html`
+              <div
+                class="model-picker-list"
+                role="group"
+                aria-label="مدل‌های صفحهٔ چت"
+              >
+                ${rows.map(
+                  (row) => html`
+                    <div class="model-picker-row" key=${row.id}>
+                      <label class="zen-model-toggle">
+                        <input
+                          type="checkbox"
+                          checked=${selected.includes(row.id)}
+                          disabled=${!enabled || anyBusy}
+                          onChange=${(event) =>
+                            toggleModel(row.id, event.currentTarget.checked)}
+                        />
+                        <span class="model-picker-id" dir="ltr">${row.id}</span>
+                      </label>
+                      ${row.custom ? html`<span class="badge">سفارشی</span>` : null}
+                      ${!row.custom && row.outsideCatalog
+                        ? html`<span class="badge">خارج از کاتالوگ</span>`
+                        : null}
+                      ${row.custom
+                        ? html`
+                            <button
+                              type="button"
+                              class="btn btn-small btn-ghost"
+                              disabled=${!enabled || anyBusy}
+                              onClick=${() => removeCustom(row.id)}
+                              aria-label=${"حذف مدل سفارشی " + row.id}
+                            >
+                              حذف
+                            </button>
+                          `
+                        : null}
+                    </div>
+                  `,
+                )}
+              </div>
+              ${catalogLoaded
+                ? html`<span class="hint">
+                    منبع کاتالوگ:
+                    ${catalogSource === "live"
+                      ? "کاتالوگ زندهٔ Zen"
+                      : "فهرست داخلی پلاگین (کاتالوگ زنده در دسترس نبود)"}
+                  </span>`
+                : html`<span class="hint">
+                    برای دیدن همهٔ مدل‌های در دسترس، «بارگذاری مدل‌ها» را بزنید.
+                  </span>`}
+            `
+          : html`<p class="muted">
+              هنوز مدلی بارگذاری نشده است. روی «بارگذاری مدل‌ها» بزنید تا
+              فهرست مدل‌های در دسترس با کادر انتخاب نمایش داده شود.
+            </p>`}
+      <div class="field zen-custom-field">
+        <label for="zen-custom-model">
+          افزودن مدل سفارشی (خارج از فهرست)
+        </label>
+        <div class="row zen-custom-row">
+          <input
+            id="zen-custom-model"
+            class="input grow"
+            dir="ltr"
+            type="text"
+            autocomplete="off"
+            placeholder="subq-savant-1.4-free"
+            value=${customInput}
+            disabled=${!enabled || anyBusy}
+            onInput=${(event) => setCustomInput(event.currentTarget.value)}
+            onKeyDown=${(event) => {
+              if (event.key === "Enter") {
+                event.preventDefault();
+                addCustom();
+              }
+            }}
+          />
+          <button
+            type="button"
+            class="btn btn-small"
+            disabled=${!enabled || anyBusy || !customInput.trim()}
+            onClick=${addCustom}
+          >
+            افزودن
+          </button>
+        </div>
+        <span class="hint">
+          شناسهٔ دقیق مدل را بدون فاصله وارد کنید؛ مثلاً
+          <code dir="ltr">subq-savant-1.4-free</code>. مدل‌های سفارشی همان‌طور
+          که نوشته‌اید در درخواست‌ها به Zen فرستاده می‌شوند.
+        </span>
+      </div>
+      <div class="row">
+        <button
+          type="button"
+          class="btn btn-primary"
+          disabled=${!enabled || anyBusy}
+          onClick=${saveSelection}
+        >
+          ${busy === "save" ? "در حال ذخیره…" : "ذخیرهٔ مدل‌ها"}
+        </button>
+        <span class="hint">
+          ${configured
+            ? "انتخاب ذخیره‌شده جایگزین فهرست کامل مدل‌های Zen در صفحهٔ چت می‌شود."
+            : "تا وقتی انتخاب ذخیره نشود، همهٔ مدل‌های Zen نمایش داده می‌شوند."}
+        </span>
+      </div>
+    </section>
+  `;
+}
+
 /*
  * The detail page of one installed plugin. Its settings form is rendered
  * from the `[[config]]` block the plugin declares in `plugin.toml` (served
@@ -2056,6 +2442,7 @@ function PluginDetail({
   onBack,
   onToggle,
   onRemove,
+  onRefreshModels,
   providerMode = false,
 }) {
   const fields = useMemo(() => pluginConfigFields(plugin), [plugin]);
@@ -2352,6 +2739,14 @@ function PluginDetail({
               `}
       </section>
 
+      ${plugin.id === "zenproxy"
+        ? html`<${ZenModelSettings}
+            plugin=${plugin}
+            enabled=${loaded && plugin.enabled !== false}
+            onRefreshModels=${onRefreshModels}
+          />`
+        : null}
+
       <section class="card stack">
         <h2>مدیریت</h2>
         <div class="plugin-actions">
@@ -2375,7 +2770,7 @@ function PluginDetail({
   `;
 }
 
-function PluginsPage({ initialPluginId = "" } = {}) {
+function PluginsPage({ initialPluginId = "", onRefreshModels } = {}) {
   const [plugins, setPlugins] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -2544,6 +2939,7 @@ function PluginsPage({ initialPluginId = "" } = {}) {
           onBack=${() => setSelectedId("")}
           onToggle=${toggle}
           onRemove=${remove}
+          onRefreshModels=${onRefreshModels}
           providerMode=${Boolean(initialPluginId)}
         />
         ${confirmDialog.pending
@@ -5770,7 +6166,12 @@ function App() {
               onRefreshModels=${refreshModels}
             />`
           : null}
-        ${page === "plugins" ? html`<${PluginsPage} key="plugins" />` : null}
+        ${page === "plugins"
+          ? html`<${PluginsPage}
+              key="plugins"
+              onRefreshModels=${refreshModels}
+            />`
+          : null}
         ${page === "skills"
           ? html`<${SkillsPage}
               skills=${skills}

@@ -1519,3 +1519,15 @@ button { cursor: pointer; }
   text-align: left;
   unicode-bidi: plaintext;
 }
+
+.zen-model-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+  cursor: pointer;
+}
+.zen-custom-field { margin-bottom: 0; }
+.zen-custom-row { align-items: stretch; }
+.zen-custom-row .input { flex: 1; min-width: 180px; }

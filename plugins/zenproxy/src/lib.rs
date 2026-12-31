@@ -16,9 +16,16 @@
 //! - [`ZenProxyPlugin::models`] (`proxy.models`): GETs the live free-model
 //!   catalog from `https://opencode.ai/inference/v1/models` and falls back to
 //!   the baked catalog when upstream is unreachable or the body does not parse.
+//!   Once the user saves a chat-picker selection, only the chosen models (plus
+//!   any manually added custom ids) are offered here.
 //! - [`ZenProxyPlugin::health`] (`proxy.health`): the `/health` contract —
 //!   `{"ok": true, "upstream": "...", "models": N, "source": "live"|"baked"}`
 //!   — answered from inside the app instead of a listener.
+//! - [`ZenProxyPlugin::catalog`] (`proxy.catalog`): the complete live/baked
+//!   catalog, ignoring the saved chat-picker selection.
+//! - [`ZenProxyPlugin::selection_get`] / [`ZenProxyPlugin::selection_set`]
+//!   (`proxy.selection.get` / `proxy.selection.set`): the saved chat-picker
+//!   selection and manually added custom model ids, persisted in KV.
 //!
 //! ## Authentication
 //!
@@ -350,6 +357,47 @@ pub const BAKED_MODELS: &[&str] = &[
     "flint-v1.1-free",
 ];
 
+/// KV key holding the models chosen for the chat picker and the manually
+/// added custom ids ([`ModelSelection`]).
+pub const MODEL_SELECTION_KEY: &str = "zen:model_selection";
+
+/// A saved chat-picker selection.
+///
+/// `selected` is the active list offered by `proxy.models` (catalog models
+/// plus any custom ids the user ticked); `custom` keeps every manually added
+/// id visible in the settings editor even while unticked.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelSelection {
+    /// Model ids the chat picker offers, in display order.
+    #[serde(default)]
+    pub selected: Vec<String>,
+    /// Manually added model ids (may live outside the live catalog).
+    #[serde(default)]
+    pub custom: Vec<String>,
+}
+
+/// Trim model ids, drop the empty ones and keep the first occurrence of each.
+fn clean_model_ids(ids: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut cleaned = Vec::new();
+    for id in ids {
+        let id = id.trim().to_string();
+        if id.is_empty() || !seen.insert(id.clone()) {
+            continue;
+        }
+        cleaned.push(id);
+    }
+    cleaned
+}
+
+/// Whether `id` is a usable model identifier: non-empty, at most 200 bytes,
+/// with no whitespace or control characters (it is spliced into JSON bodies).
+fn valid_model_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id.chars().all(|ch| !ch.is_whitespace() && !ch.is_control())
+}
+
 /// The opencode agent preamble the free tier expects in front of the
 /// client's instructions. Upstream ships it as `agent-preamble.txt`; the
 /// exact text matters (generic boilerplate is refused with
@@ -576,8 +624,23 @@ pub const TOOLS: &[Tool] = &[
     ),
     Tool::with_schema(
         "proxy.models",
-        "List the free models OpenCode Zen serves: the live catalog when reachable, the baked catalog otherwise.",
+        "List the models the chat picker offers: the saved selection once one is set, otherwise the free models OpenCode Zen serves (the live catalog when reachable, the baked catalog otherwise).",
         r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
+        "proxy.catalog",
+        "List every free model OpenCode Zen currently serves (live catalog when reachable, baked catalog otherwise), ignoring the saved chat-picker selection.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
+        "proxy.selection.get",
+        "Return the saved chat-picker selection: {\"selected\":[...],\"custom\":[...],\"configured\":bool}.",
+        r#"{"type":"object","properties":{}}"#,
+    ),
+    Tool::with_schema(
+        "proxy.selection.set",
+        "Save which Zen models appear in the chat picker. At least one selected model is required; custom model ids may be outside the catalog.",
+        r#"{"type":"object","properties":{"selected":{"type":"array","description":"Model ids to offer in the chat picker.","items":{"type":"string"}},"custom":{"type":"array","description":"Manually added model ids to keep visible in settings.","items":{"type":"string"}}},"required":["selected"]}"#,
     ),
     Tool::with_schema(
         "proxy.health",
@@ -1114,14 +1177,21 @@ impl<C: Context> ZenProxyPlugin<C> {
         })
     }
 
-    /// The next free model to try after `current` failed: the first baked
-    /// model not tried yet, or `current` again when the catalog is exhausted
-    /// (the attempt cap still bounds the loop).
-    fn next_model(&self, current: &str, tried: &[String]) -> String {
-        BAKED_MODELS
-            .iter()
-            .map(|model| (*model).to_string())
-            .find(|model| !tried.contains(model) && model != current)
+    /// The next model to try after `current` failed: the next entry of the
+    /// saved chat-picker selection when there is one, otherwise the next
+    /// baked model not tried yet. `current` again when the chain is
+    /// exhausted (the attempt cap still bounds the loop).
+    fn next_model(&mut self, current: &str, tried: &[String]) -> String {
+        let models: Vec<String> = match self.stored_selection() {
+            Some(selection) if !selection.selected.is_empty() => selection.selected,
+            _ => BAKED_MODELS
+                .iter()
+                .map(|model| (*model).to_string())
+                .collect(),
+        };
+        models
+            .into_iter()
+            .find(|model| !tried.contains(model) && model.as_str() != current)
             .unwrap_or_else(|| current.to_string())
     }
 
@@ -1335,7 +1405,10 @@ impl<C: Context> ZenProxyPlugin<C> {
     /// endpoint needs no identity — a plain GET passes). Returns the
     /// response and the upstream that answered it; when both fail, the
     /// direct route's answer (or error) is the one reported.
-    fn catalog(&mut self, authorization: &str) -> Result<(HttpResponse, Upstream), PluginError> {
+    fn fetch_catalog(
+        &mut self,
+        authorization: &str,
+    ) -> Result<(HttpResponse, Upstream), PluginError> {
         let headers = [
             ("Authorization", authorization),
             ("User-Agent", USER_AGENT),
@@ -1373,34 +1446,150 @@ impl<C: Context> ZenProxyPlugin<C> {
         }
     }
 
-    /// GET the live free-model catalog (see [`Self::catalog`]); fall back to
-    /// [`BAKED_MODELS`] when upstream is unreachable or the body does not
-    /// parse. Output: `{"models":[...],"source":"live"|"baked"}`.
-    pub fn models(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+    /// The saved chat-picker selection from KV; absent or unreadable means
+    /// "nothing saved yet" so the full catalog stays on offer.
+    fn stored_selection(&mut self) -> Option<ModelSelection> {
+        let bytes = self.context.kv_get(MODEL_SELECTION_KEY).ok().flatten()?;
+        let selection: ModelSelection = serde_json::from_slice(&bytes).ok()?;
+        let selected = clean_model_ids(selection.selected);
+        if selected.is_empty() {
+            return None;
+        }
+        Some(ModelSelection {
+            selected,
+            custom: clean_model_ids(selection.custom),
+        })
+    }
+
+    /// The complete free-model catalog: the live ids when a 2xx parseable
+    /// body answers, [`BAKED_MODELS`] otherwise (even when neither route is
+    /// reachable).
+    fn catalog_models(&mut self) -> Result<(Vec<String>, &'static str), PluginError> {
         let authorization = self.authorization()?;
-        let (response, _via) = self.catalog(&authorization)?;
-        let live = (200..300)
-            .contains(&response.status)
-            .then(|| free_catalog_ids(&response.body))
-            .flatten();
-        let output = match live {
-            Some(ids) if !ids.is_empty() => json!({"models": ids, "source": "live"}),
-            _ => json!({"models": BAKED_MODELS, "source": "baked"}),
+        let live = match self.fetch_catalog(&authorization) {
+            Ok((response, _via)) if (200..300).contains(&response.status) => {
+                free_catalog_ids(&response.body)
+            }
+            Ok(_) => None,
+            Err(error) => {
+                self.context.log(
+                    LogLevel::Warn,
+                    &format!("model catalog unreachable ({error}); using the baked list"),
+                )?;
+                None
+            }
         };
+        Ok(match live {
+            Some(ids) if !ids.is_empty() => (ids, "live"),
+            _ => (
+                BAKED_MODELS.iter().map(|id| (*id).to_string()).collect(),
+                "baked",
+            ),
+        })
+    }
+
+    /// `proxy.models`: the models the chat picker offers. Once the user has
+    /// saved a selection (`proxy.selection.set`) those ids win; before that
+    /// the live free-model catalog (or [`BAKED_MODELS`]) is offered as
+    /// before. Output: `{"models":[...],"source":"selection"|"live"|"baked"}`.
+    pub fn models(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let (models, source): (Vec<String>, &'static str) = match self.stored_selection() {
+            Some(selection) => (selection.selected, "selection"),
+            None => self.catalog_models()?,
+        };
+        let output = json!({"models": models, "source": source});
         serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
             message: format!("encoding the model catalog: {error}"),
         })
     }
 
+    /// `proxy.catalog`: every free model the catalog currently offers,
+    /// ignoring the saved chat-picker selection (the settings page's
+    /// "load models" list). Output:
+    /// `{"models":[...],"source":"live"|"baked"}`.
+    pub fn catalog(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let (models, source) = self.catalog_models()?;
+        let output = json!({"models": models, "source": source});
+        serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
+            message: format!("encoding the model catalog: {error}"),
+        })
+    }
+
+    /// `proxy.selection.get`: the saved chat-picker selection. `configured`
+    /// is false until the user saves one, in which case the picker offers
+    /// the whole catalog.
+    pub fn selection_get(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let (selected, custom, configured) = match self.stored_selection() {
+            Some(selection) => (selection.selected, selection.custom, true),
+            None => (Vec::new(), Vec::new(), false),
+        };
+        let output = json!({
+            "selected": selected,
+            "custom": custom,
+            "configured": configured,
+        });
+        serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
+            message: format!("encoding the model selection: {error}"),
+        })
+    }
+
+    /// `proxy.selection.set`: persist the chat-picker selection under
+    /// [`MODEL_SELECTION_KEY`]. At least one selected model is required;
+    /// ids must be whitespace-free and at most 200 characters.
+    pub fn selection_set(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[derive(Deserialize)]
+        struct SelectionInput {
+            #[serde(default)]
+            selected: Vec<String>,
+            #[serde(default)]
+            custom: Vec<String>,
+        }
+        let input: SelectionInput = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(
+                "proxy.selection.set",
+                format!("expected a selection object: {error}"),
+            )
+        })?;
+        let selected = clean_model_ids(input.selected);
+        let custom = clean_model_ids(input.custom);
+        if selected.is_empty() {
+            return Err(PluginError::invalid_input(
+                "proxy.selection.set",
+                "select at least one model",
+            ));
+        }
+        for id in selected.iter().chain(custom.iter()) {
+            if !valid_model_id(id) {
+                return Err(PluginError::invalid_input(
+                    "proxy.selection.set",
+                    format!("invalid model id `{id}`"),
+                ));
+            }
+        }
+        let selection = ModelSelection { selected, custom };
+        let bytes = serde_json::to_vec(&selection).map_err(|error| PluginError::Internal {
+            message: format!("encoding the model selection: {error}"),
+        })?;
+        self.context.kv_set(MODEL_SELECTION_KEY, &bytes)?;
+        let output = json!({
+            "selected": selection.selected,
+            "custom": selection.custom,
+            "configured": true,
+        });
+        serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
+            message: format!("encoding the model selection: {error}"),
+        })
+    }
+
     /// The `/health` contract, answered from inside the app: GET the
-    /// free-model catalog (see [`Self::catalog`]) and report whether the
+    /// free-model catalog (see [`Self::fetch_catalog`]) and report whether the
     /// upstream answered. The body is always returned — an unreachable
     /// upstream is a result, not an error:
     /// `{"ok":bool,"upstream":"...","via":"gateway"|"opencode.ai","models":N,
     ///   "source":"live"|"baked"[,"error":...]}`.
     pub fn health(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
         let authorization = self.authorization()?;
-        let (response, via) = match self.catalog(&authorization) {
+        let (response, via) = match self.fetch_catalog(&authorization) {
             Ok(pair) => pair,
             // Neither upstream answered: report it instead of failing the
             // health probe, so `/health` still has a body to return.
@@ -1473,13 +1662,14 @@ impl<C: Context> Plugin for ZenProxyPlugin<C> {
         Manifest {
             id: PluginId::new("zenproxy").expect("`zenproxy` is a valid plugin id"),
             name: "Zen proxy".to_string(),
-            version: "0.1.0".parse().expect("`0.1.0` is a valid version"),
+            version: "0.2.0".parse().expect("`0.2.0` is a valid version"),
             // The `model` role: callers bridge to the service, not to this
             // plugin id, so another provider can take the role over.
             provides: [("model".to_owned(), Version::new(1, 0, 0))].into(),
             requires: BTreeMap::new(),
             capabilities: BTreeSet::from([
                 Capability::Log,
+                Capability::Kv,
                 Capability::Secrets,
                 Capability::Http(vec!["127.0.0.1".to_string(), "opencode.ai".to_string()]),
             ]),
@@ -1521,6 +1711,28 @@ impl<C: Context> Plugin for ZenProxyPlugin<C> {
                     .log(LogLevel::Info, "proxy.models listed the free-model catalog")?;
                 Ok(output)
             }
+            "proxy.catalog" => {
+                let output = self.catalog(input)?;
+                self.context
+                    .log(LogLevel::Info, "proxy.catalog listed the full catalog")?;
+                Ok(output)
+            }
+            "proxy.selection.get" => {
+                let output = self.selection_get(input)?;
+                self.context.log(
+                    LogLevel::Info,
+                    "proxy.selection.get read the saved model selection",
+                )?;
+                Ok(output)
+            }
+            "proxy.selection.set" => {
+                let output = self.selection_set(input)?;
+                self.context.log(
+                    LogLevel::Info,
+                    "proxy.selection.set saved the model selection",
+                )?;
+                Ok(output)
+            }
             "proxy.health" => {
                 let output = self.health(input)?;
                 self.context
@@ -1540,7 +1752,7 @@ impl<C: Context> Plugin for ZenProxyPlugin<C> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeSet, VecDeque};
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
     use kernel::{Capability, Manifest};
     use plugin_sdk::{
@@ -1552,7 +1764,8 @@ mod tests {
     use super::{
         API_KEY_SECRET, BAKED_MODELS, CHAT_COMPLETIONS_URL, ChatRequest, DEFAULT_API_KEY,
         DEFAULT_MODEL, GATEWAY_BASE, GATEWAY_CHAT_URL, GATEWAY_MODELS_URL, GATEWAY_PORT,
-        MODELS_URL, PREAMBLE_MARKER, TOOLS, UPSTREAM_BASE, USER_AGENT, ZenProxyPlugin,
+        MODEL_SELECTION_KEY, MODELS_URL, ModelSelection, PREAMBLE_MARKER, TOOLS, UPSTREAM_BASE,
+        USER_AGENT, ZenProxyPlugin,
     };
 
     /// A request the context received, with owned fields so it outlives the
@@ -1573,6 +1786,7 @@ mod tests {
         logs: Vec<(LogLevel, String)>,
         requests: Vec<CapturedRequest>,
         secret: Option<Vec<u8>>,
+        kv: BTreeMap<String, Vec<u8>>,
         /// Responses popped in order; the last one is reused when the queue
         /// runs dry, so a test only queues what it asserts about.
         responses: VecDeque<HttpResponse>,
@@ -1591,6 +1805,7 @@ mod tests {
                 logs: Vec::new(),
                 requests: Vec::new(),
                 secret: None,
+                kv: BTreeMap::new(),
                 responses: VecDeque::from([HttpResponse {
                     status: 200,
                     headers: Vec::new(),
@@ -1608,6 +1823,11 @@ mod tests {
 
         fn with_responses(mut self, responses: Vec<HttpResponse>) -> Self {
             self.responses = VecDeque::from(responses);
+            self
+        }
+
+        fn with_kv(mut self, kv: BTreeMap<String, Vec<u8>>) -> Self {
+            self.kv = kv;
             self
         }
 
@@ -1642,13 +1862,15 @@ mod tests {
             Ok(())
         }
 
-        fn kv_get(&mut self, _key: &str) -> Result<Option<Vec<u8>>, PluginError> {
+        fn kv_get(&mut self, key: &str) -> Result<Option<Vec<u8>>, PluginError> {
             self.require(&Capability::Kv)?;
-            Ok(None)
+            Ok(self.kv.get(key).cloned())
         }
 
-        fn kv_set(&mut self, _key: &str, _value: &[u8]) -> Result<(), PluginError> {
-            self.require(&Capability::Kv)
+        fn kv_set(&mut self, key: &str, value: &[u8]) -> Result<(), PluginError> {
+            self.require(&Capability::Kv)?;
+            self.kv.insert(key.to_string(), value.to_vec());
+            Ok(())
         }
 
         fn http(&mut self, request: HttpRequest<'_>) -> Result<HttpResponse, PluginError> {
@@ -1710,6 +1932,7 @@ mod tests {
     fn granted_context() -> RecordingContext {
         RecordingContext::with(vec![
             Capability::Log,
+            Capability::Kv,
             Capability::Secrets,
             Capability::Http(vec!["127.0.0.1".to_string(), "opencode.ai".to_string()]),
         ])
@@ -2293,6 +2516,176 @@ mod tests {
     }
 
     #[test]
+    fn selection_is_unconfigured_until_saved() {
+        let mut plugin = plugin();
+        let output = plugin.call("proxy.selection.get", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["selected"], json!([]));
+        assert_eq!(value["custom"], json!([]));
+        assert_eq!(value["configured"], json!(false));
+        assert!(plugin.context.kv.is_empty());
+    }
+
+    #[test]
+    fn catalog_ignores_the_saved_selection() {
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![response(
+            200,
+            br#"{"data":[{"id":"big-pickle"},{"id":"iceman-free"}]}"#,
+        )]));
+        let saved = serde_json::to_vec(&ModelSelection {
+            selected: vec!["iceman-free".to_string()],
+            custom: vec!["subq-savant-1.4-free".to_string()],
+        })
+        .unwrap();
+        plugin
+            .context
+            .kv
+            .insert(MODEL_SELECTION_KEY.to_string(), saved);
+        let output = plugin.call("proxy.catalog", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["source"], json!("live"));
+        assert_eq!(value["models"], json!(["big-pickle", "iceman-free"]));
+    }
+
+    #[test]
+    fn catalog_falls_back_to_the_baked_list_when_unreachable() {
+        let mut plugin =
+            ZenProxyPlugin::new(granted_context().with_direct_down().with_gateway_down());
+        plugin
+            .call(
+                "proxy.selection.set",
+                br#"{"selected":["subq-savant-1.4-free"]}"#,
+            )
+            .unwrap();
+        let output = plugin.call("proxy.catalog", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["source"], json!("baked"));
+        assert_eq!(
+            value["models"].as_array().unwrap().len(),
+            BAKED_MODELS.len()
+        );
+    }
+
+    #[test]
+    fn the_saved_selection_drives_the_chat_picker_models() {
+        let mut plugin = plugin();
+        let saved = plugin
+            .call(
+                "proxy.selection.set",
+                br#"{"selected":["iceman-free","subq-savant-1.4-free"," iceman-free "],"custom":["subq-savant-1.4-free"]}"#,
+            )
+            .unwrap();
+        let value: Value = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(value["configured"], json!(true));
+        assert_eq!(
+            value["selected"],
+            json!(["iceman-free", "subq-savant-1.4-free"])
+        );
+        assert_eq!(value["custom"], json!(["subq-savant-1.4-free"]));
+        let output = plugin.call("proxy.models", b"{}").unwrap();
+        let models: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(models["source"], json!("selection"));
+        assert_eq!(
+            models["models"],
+            json!(["iceman-free", "subq-savant-1.4-free"])
+        );
+        assert!(
+            plugin.context.requests.is_empty(),
+            "a saved selection answers without touching the network"
+        );
+        let stored = plugin
+            .context
+            .kv
+            .get(MODEL_SELECTION_KEY)
+            .expect("the selection is stored in KV");
+        let parsed: ModelSelection = serde_json::from_slice(stored).unwrap();
+        assert_eq!(parsed.selected, ["iceman-free", "subq-savant-1.4-free"]);
+    }
+
+    #[test]
+    fn the_saved_selection_survives_a_plugin_restart() {
+        let mut plugin = plugin();
+        plugin
+            .call(
+                "proxy.selection.set",
+                br#"{"selected":["subq-savant-1.4-free"],"custom":["subq-savant-1.4-free"]}"#,
+            )
+            .unwrap();
+        let kv = plugin.context.kv.clone();
+        let mut restarted = ZenProxyPlugin::new(granted_context().with_kv(kv));
+        let output = restarted.call("proxy.selection.get", b"{}").unwrap();
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["configured"], json!(true));
+        assert_eq!(value["selected"], json!(["subq-savant-1.4-free"]));
+        assert_eq!(value["custom"], json!(["subq-savant-1.4-free"]));
+        let output = restarted.call("proxy.models", b"{}").unwrap();
+        let models: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(models["models"], json!(["subq-savant-1.4-free"]));
+    }
+
+    #[test]
+    fn the_fallback_chain_uses_the_saved_selection() {
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
+            response(503, b"down"),
+            response(
+                200,
+                br#"{"choices":[{"message":{"content":"ok"}}],"model":"second-free"}"#,
+            ),
+        ]));
+        plugin
+            .call(
+                "proxy.selection.set",
+                br#"{"selected":["first-free","second-free"],"custom":[]}"#,
+            )
+            .unwrap();
+        let input = br#"{"model":"first-free","messages":[{"role":"user","content":"hi"}]}"#;
+        let output = plugin.call("model.chat", input).unwrap();
+        assert_eq!(plugin.context.requests.len(), 2);
+        let second: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
+        assert_eq!(second["model"], json!("second-free"));
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], json!("ok"));
+    }
+
+    #[test]
+    fn an_empty_or_malformed_selection_is_invalid_input() {
+        let mut plugin = plugin();
+        let error = plugin
+            .call("proxy.selection.set", br#"{"selected":[],"custom":[]}"#)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            PluginError::InvalidInput { ref tool, .. } if tool == "proxy.selection.set"
+        ));
+        let error = plugin
+            .call("proxy.selection.set", br#"{"selected":["has space"]}"#)
+            .unwrap_err();
+        assert!(matches!(error, PluginError::InvalidInput { .. }));
+        assert!(plugin.context.kv.is_empty());
+
+        let error = plugin.call("proxy.selection.set", b"not json").unwrap_err();
+        assert!(matches!(error, PluginError::InvalidInput { .. }));
+    }
+
+    #[test]
+    fn saving_a_selection_without_kv_is_refused() {
+        let mut plugin = ZenProxyPlugin::new(RecordingContext::with(vec![
+            Capability::Log,
+            Capability::Secrets,
+            Capability::Http(vec!["opencode.ai".to_string()]),
+        ]));
+        let error = plugin
+            .call("proxy.selection.set", br#"{"selected":["iceman-free"]}"#)
+            .unwrap_err();
+        assert_eq!(
+            error,
+            PluginError::PermissionDenied {
+                capability: "kv".to_string()
+            }
+        );
+    }
+
+    #[test]
     fn health_reports_ok_when_upstream_answers() {
         let mut plugin = ZenProxyPlugin::new(
             granted_context()
@@ -2363,7 +2756,7 @@ mod tests {
         let manifest = ZenProxyPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "zenproxy");
         assert_eq!(manifest.name, "Zen proxy");
-        assert_eq!(manifest.version.to_string(), "0.1.0");
+        assert_eq!(manifest.version.to_string(), "0.2.0");
         assert_eq!(
             manifest
                 .provides
@@ -2379,6 +2772,7 @@ mod tests {
             manifest.capabilities,
             [
                 Capability::Log,
+                Capability::Kv,
                 Capability::Secrets,
                 Capability::Http(vec!["127.0.0.1".to_string(), "opencode.ai".to_string()]),
             ]
@@ -2397,6 +2791,9 @@ mod tests {
             [
                 "model.chat",
                 "proxy.models",
+                "proxy.catalog",
+                "proxy.selection.get",
+                "proxy.selection.set",
                 "proxy.health",
                 "model.tools.list"
             ]
@@ -2422,6 +2819,9 @@ mod tests {
             .collect();
         assert!(names.contains(&"model.chat"));
         assert!(names.contains(&"proxy.models"));
+        assert!(names.contains(&"proxy.catalog"));
+        assert!(names.contains(&"proxy.selection.get"));
+        assert!(names.contains(&"proxy.selection.set"));
         assert!(names.contains(&"proxy.health"));
         assert!(names.contains(&"model.tools.list"));
     }
