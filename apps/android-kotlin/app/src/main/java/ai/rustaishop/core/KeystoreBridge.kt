@@ -69,6 +69,22 @@ object KeystoreBridge {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putString(name, encoded).apply()
     }
 
+    /**
+     * Remove a secret from the encrypted prefs and the in-memory cache, so
+     * the next `readSecret` sees it as absent immediately. Returns false when
+     * the remove could not be committed; the cached value is then kept.
+     */
+    fun deleteSecret(context: Context, name: String): Boolean {
+        val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (!prefs.contains(name)) {
+            cache.remove(name)
+            return true
+        }
+        val removed = prefs.edit().remove(name).commit()
+        if (removed) cache.remove(name)
+        return removed
+    }
+
     fun hasSecret(context: Context, name: String): Boolean =
         runCatching { !readSecretWithContext(context, name).isNullOrBlank() }.getOrDefault(false)
 

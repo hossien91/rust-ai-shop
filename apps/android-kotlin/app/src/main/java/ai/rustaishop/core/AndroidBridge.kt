@@ -27,8 +27,8 @@ import org.json.JSONObject
  * and chat over the loopback HTTP gateway (`/call`, `/plugins`, `/health`,
  * ...). This bridge only carries what the WebView cannot obtain from HTTP:
  * the minted loopback bearer token, the engine/bootstrap lifecycle, a reload
- * request, and write-only Keystore access. Secret values can be set and
- * tested for presence, never read back.
+ * request, and write/delete-only Keystore access. Secret values can be set,
+ * tested for presence, or deleted, never read back.
  *
  * It also owns the five-second `uiReady` watchdog: when an `/ui/` page load
  * starts, [onUiPageStarted] arms a timer; a successful `uiReady` call from the
@@ -184,6 +184,22 @@ class AndroidBridge(
             true
         } catch (error: Throwable) {
             Log.w("AndroidBridge", "secret write failed for $name: ${error.javaClass.simpleName}")
+            false
+        }
+    }
+
+    /**
+     * Remove a stored secret from the Android Keystore-backed store. Returns
+     * false on an invalid name or a Keystore failure; the value is never
+     * logged.
+     */
+    @JavascriptInterface
+    fun secretDelete(name: String): Boolean {
+        if (!secretName.matches(name)) return false
+        return try {
+            KeystoreBridge.deleteSecret(appContext, name)
+        } catch (error: Throwable) {
+            Log.w("AndroidBridge", "secret delete failed for $name: ${error.javaClass.simpleName}")
             false
         }
     }

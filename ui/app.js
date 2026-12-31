@@ -178,6 +178,19 @@ function saveSecret(name, value) {
   if (!ok) throw new Error("ذخیرهٔ کلید در Keystore ناموفق بود.");
 }
 
+function deleteSecret(name) {
+  if (
+    !window.android ||
+    typeof window.android.secretDelete !== "function"
+  ) {
+    throw new Error(
+      "حذف کلید در این نسخهٔ اپ پشتیبانی نمی‌شود؛ لطفاً اپلیکیشن را به‌روزرسانی کنید.",
+    );
+  }
+  const ok = window.android.secretDelete(name);
+  if (!ok) throw new Error("حذف کلید از Keystore ناموفق بود.");
+}
+
 function reloadUi() {
   try {
     if (window.android && typeof window.android.reload === "function") {
@@ -2146,6 +2159,13 @@ function fieldDefaultValue(field) {
   return String(field.default);
 }
 
+function secretFieldName(field) {
+  const label = String(field.label || field.key)
+    .replace(/\s*\(اختیاری\)\s*/g, "")
+    .trim();
+  return label || field.key;
+}
+
 function pluginConfigFields(plugin) {
   const config = plugin && plugin.config;
   if (!config || !Array.isArray(config.fields)) return [];
@@ -2642,6 +2662,24 @@ function PluginDetail({
   const setValue = (key, value) =>
     setValues((previous) => ({ ...previous, [key]: value }));
 
+  const clearSecret = async (field) => {
+    const name = secretFieldName(field);
+    const approved = await confirm(
+      `مقدار «${name}» از Keystore حذف شود؟`,
+    );
+    if (!approved) return;
+    setError("");
+    setNotice("");
+    try {
+      deleteSecret(field.key);
+      setValues((previous) => ({ ...previous, [field.key]: "" }));
+      refreshPresence();
+      setNotice("کلید حذف شد.");
+    } catch (caught) {
+      setError(errorMessage(caught));
+    }
+  };
+
   const save = async () => {
     setSaving(true);
     setError("");
@@ -2845,11 +2883,23 @@ function PluginDetail({
                           </span>`
                         : null}
                       ${isSecret
-                        ? html`<span class="hint">
+                        ? html`<div class="row">
+                            <span class="hint">
+                              ${presence[field.key]
+                                ? "✓ در Keystore ذخیره شده است"
+                                : "هنوز ذخیره نشده است"}
+                            </span>
                             ${presence[field.key]
-                              ? "✓ در Keystore ذخیره شده است"
-                              : "هنوز ذخیره نشده است"}
-                          </span>`
+                              ? html`<button
+                                  type="button"
+                                  class="btn btn-small btn-danger"
+                                  disabled=${saving}
+                                  onClick=${() => clearSecret(field)}
+                                >
+                                  حذف ${secretFieldName(field)}
+                                </button>`
+                              : null}
+                          </div>`
                         : null}
                     </div>
                   `;

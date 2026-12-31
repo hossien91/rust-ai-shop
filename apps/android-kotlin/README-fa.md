@@ -59,8 +59,8 @@ aarch64-linux-android`) و `libc++_shared.so` (از NDK) هنگام بیلد CI 
 - `uiReady(version)` — UI پس از اولین رندر صدا می‌زند؛
 - `reload()`، `openUi()` و `bootStart()`؛
 - `bootInstallCore()`، `bootInstallUi()` و `bootStatus()` (JSON رشته‌ای)؛
-- `secretHas(name)` و `secretSet(name, value)` — رازها فقط نوشته یا بررسی
-  می‌شوند و هرگز خوانده یا لاگ نمی‌شوند.
+- `secretHas(name)`، `secretSet(name, value)` و `secretDelete(name)` — رازها
+  فقط نوشته، بررسی یا حذف می‌شوند و هرگز خوانده یا لاگ نمی‌شوند.
 
 پس از شروع بارگذاری هر صفحهٔ `/ui/`، `onUiPageStarted` یک watchdog پنج‌ثانیه‌ای
 را دوباره فعال می‌کند. اگر `uiReady` تا آن موقع نرسد، پوسته پیام خطا نشان
@@ -112,9 +112,10 @@ rollback رابط کاربری.
   `model-openai` و `store.configure` در `store-woo`.
 - فیلدهای `kind = "secret"` هرگز از HTTP محلی رد نمی‌شوند: مقدارشان با
   `window.android.secretSet(key, value)` مستقیم در Android Keystore ذخیره
-  می‌شود و پلاگین همان را با نام `key` از سرویس `secrets` می‌خواند. برای
-  همین، `key` فیلد secret باید دقیقاً نام secret مورد انتظار پلاگین باشد
-  (مثل `openai_api_key`، `zen_api_key` یا `wc_consumer_key`).
+  می‌شود، با `window.android.secretDelete(key)` حذف می‌شود و پلاگین همان را
+  با نام `key` از سرویس `secrets` می‌خواند. برای همین، `key` فیلد secret
+  باید دقیقاً نام secret مورد انتظار پلاگین باشد (مثل `openai_api_key`،
+  `zen_api_key` یا `wc_consumer_key`).
 - host نوع فیلد را محدود نمی‌کند: `kind` هر رشته‌ای می‌تواند باشد و ویژگی‌های
   اضافه (مثل `options` یا `placeholder`) دست‌نخورده به UI می‌رسند. UI فعلی
   نوع‌های `text`، `number`، `boolean` و `secret` را می‌شناسد و نوع ناشناخته را

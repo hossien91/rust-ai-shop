@@ -317,9 +317,10 @@ kind = "secret"
 ```
 
 فیلد `secret` هرگز از HTTP محلی رد نمی‌شود: UI مقدار را با
-`window.android.secretSet(key, value)` در Keystore می‌نویسد و پلاگین همان را
-با نام `key` می‌خواند. فیلدهای دیگر یک‌جا به `config_tool` می‌روند و
-`config_read_tool` (اگر باشد) مقادیر فعلی را برای پر کردن فرم برمی‌گرداند.
+`window.android.secretSet(key, value)` در Keystore می‌نویسد، با
+`window.android.secretDelete(key)` حذف می‌کند و پلاگین همان را با نام `key`
+می‌خواند. فیلدهای دیگر یک‌جا به `config_tool` می‌روند و `config_read_tool`
+(اگر باشد) مقادیر فعلی را برای پر کردن فرم برمی‌گرداند.
 
 host عمداً فقط ناقل است: `kind` یک رشتهٔ باز است، `default` می‌تواند هر مقدار
 TOML باشد و هر ویژگی ناشناختهٔ `[[config]]` (مثل `options` یا `placeholder`)
