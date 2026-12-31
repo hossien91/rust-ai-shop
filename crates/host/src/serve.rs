@@ -1894,7 +1894,14 @@ impl CoreHandler for WasmCore {
             .engine
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match engine.handle(method, path, headers, body) {
+        let result = if is_conversation_request(method, path, body) {
+            // One agent turn makes several upstream model requests, so the
+            // engine's ordinary deadline would interrupt it between steps.
+            engine.handle_with_timeout(method, path, headers, body, CORE_CONVERSATION_TIMEOUT)
+        } else {
+            engine.handle(method, path, headers, body)
+        };
+        match result {
             Ok(response) => response,
             Err(error) => {
                 eprintln!("rust-ai-shop: core request {method} {path} failed: {error}");
@@ -1954,6 +1961,31 @@ impl CoreHandler for NativeCore {
 const CORE_PROBE_FUEL: u64 = 50_000_000;
 /// Wall-clock timeout for the boot `/live` probe.
 const CORE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Wall-clock timeout for one chat/agent conversation request. An agent turn
+/// runs up to `max_steps` model requests plus its tool calls inside a single
+/// HTTP request; the ordinary `CoreEngine` timeout is meant for one route, not
+/// for that whole loop. Each upstream request already has its own 30-second
+/// timeout, so eight slow steps plus tool work still fit under five minutes.
+const CORE_CONVERSATION_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Whether `method path body` is a chat or agent conversation that may span
+/// several upstream calls and therefore needs [`CORE_CONVERSATION_TIMEOUT`].
+fn is_conversation_request(method: &str, path: &str, body: &[u8]) -> bool {
+    if !method.eq_ignore_ascii_case("POST") {
+        return false;
+    }
+    let route = path.split('?').next().unwrap_or(path);
+    if route == "/v1/chat/completions" {
+        return true;
+    }
+    if route != "/call" {
+        return false;
+    }
+    let Ok(request) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    request.get("tool").and_then(Value::as_str) == Some("agent.run")
+}
 
 /// Boot the live core from `roots.core` and return a handler for it.
 ///
@@ -2301,6 +2333,38 @@ mod tests {
     use crate::core_host::{CoreRoots, NativeCoreHost};
 
     use super::*;
+
+    #[test]
+    fn agent_and_chat_requests_get_the_conversation_timeout() {
+        assert!(is_conversation_request(
+            "POST",
+            "/call",
+            br#"{"tool":"agent.run","input":{"task":"hi"}}"#
+        ));
+        assert!(is_conversation_request(
+            "POST",
+            "/call?trace=1",
+            br#"{"tool":"agent.run","input":{"task":"hi"}}"#
+        ));
+        assert!(is_conversation_request(
+            "POST",
+            "/v1/chat/completions",
+            b"{}"
+        ));
+    }
+
+    #[test]
+    fn ordinary_requests_keep_the_engine_default_timeout() {
+        assert!(!is_conversation_request("GET", "/live", b""));
+        assert!(!is_conversation_request("POST", "/call", b"{}"));
+        assert!(!is_conversation_request(
+            "POST",
+            "/call",
+            br#"{"tool":"fs.list","input":{"path":"."}}"#
+        ));
+        assert!(!is_conversation_request("POST", "/v1/models", b"{}"));
+        assert!(!is_conversation_request("GET", "/v1/chat/completions", b""));
+    }
 
     /// Wraps the real native host and replaces only the clock, so approval
     /// expiry can be tested by moving time instead of sleeping.

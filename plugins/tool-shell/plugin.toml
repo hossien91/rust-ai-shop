@@ -3,7 +3,7 @@
 # `plugin_toml_matches_the_manifest` keeps the two in sync.
 id = "tool-shell"
 name = "Shell tools"
-version = "0.1.0"
+version = "0.1.1"
 capabilities = ["log", "process"]
 
 # The role this plugin plays for others: the agent asks the host's service

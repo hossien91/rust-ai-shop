@@ -489,7 +489,21 @@ impl RuntimeServices for BuiltinsServices {
     fn list_services(&self) -> Vec<String> {
         // Every role the bridge publishes — what `host_list_services`
         // hands an orchestrator so it can build its tool catalog.
-        self.bridge.services()
+        let services = self.bridge.services();
+        // Android refuses the `process` capability outright (see
+        // `wasm_engine::host::granted`), so a `tool-shell` provider can never
+        // run there. Keep its role out of the catalog instead of advertising
+        // a tool the agent can only call to receive a capability error. The
+        // dead-end stays honest for direct `tool.call` attempts through the
+        // provider's own capability error.
+        if cfg!(target_os = "android") {
+            services
+                .into_iter()
+                .filter(|service| service != "shell")
+                .collect()
+        } else {
+            services
+        }
     }
 
     fn system_info(&self) -> plugin_sdk::SystemInfo {

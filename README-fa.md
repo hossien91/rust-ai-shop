@@ -302,6 +302,13 @@ APK اندروید فقط یک پوستهٔ WebView است:
 - **بازبینی APK در CI:** دو step «Audit the Android shell» و «Audit APK contents»
   فقط `assets/boot.html`، چهار فایل Kotlin و دو کتابخانهٔ native را می‌پذیرند و
   هر `.wasm/.zip/.toml` یا پوشهٔ `assets/plugins|ui|core` را رد می‌کنند.
+- **محدودیت‌های ابزار روی اندروید:** اجرای shell (`shell.run`) روی اندروید
+  ممکن نیست؛ هاست عمداً capability `process` را روی اندروید نمی‌دهد
+  (`crates/wasm-engine/src/host.rs`). به همین دلیل سرویس `shell` از کاتالوگ
+  ابزار ایجنت روی اندروید حذف می‌شود. ابزارهای خواندنی `tool-fs` از طریق
+  `tool.call` کار می‌کنند، اما نوشتن (`fs.write`، `fs.edit`، `fs.delete` و ...)
+  از داخل `tool.call` عمداً fail-closed رد می‌شود؛ نوشتن از مسیر UI با تأیید
+  هسته انجام می‌شود.
 
 ## تست‌ها و CI
 

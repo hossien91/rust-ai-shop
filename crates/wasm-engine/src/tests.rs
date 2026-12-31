@@ -791,3 +791,24 @@ fn core_engine_stops_a_runaway_module() {
         "expected a timeout error, got {error}"
     );
 }
+
+#[test]
+fn a_per_call_timeout_overrides_the_engine_default() {
+    let bytes = loop_core_wat();
+    // The engine default is long; only the override passed to this call may
+    // stop the loop, which is what agent turns rely on.
+    let mut engine = CoreEngine::with_limits(
+        &bytes,
+        Arc::new(FakeCoreHost::default()),
+        u64::MAX / 2,
+        Duration::from_secs(30),
+    )
+    .expect("core engine");
+    let error = engine
+        .handle_with_timeout("GET", "/spin", &[], b"", Duration::from_millis(80))
+        .expect_err("the per-call deadline must stop the loop");
+    assert!(
+        error.to_string().contains("timed out"),
+        "expected a timeout error, got {error}"
+    );
+}

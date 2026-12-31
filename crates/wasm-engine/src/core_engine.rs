@@ -212,7 +212,24 @@ impl CoreEngine {
         headers: &[(String, String)],
         body: &[u8],
     ) -> Result<CoreResponse, CoreError> {
-        let _deadline = self.begin_call()?;
+        self.handle_with_timeout(method, path, headers, body, self.timeout)
+    }
+
+    /// Route one HTTP request through the core with a per-request timeout.
+    ///
+    /// The timeout used to construct the engine stays the default for later
+    /// calls; this only overrides the deadline of this one call. Long-running
+    /// routes (an agent turn with several model requests) use it so the
+    /// engine's short default does not interrupt them between steps.
+    pub fn handle_with_timeout(
+        &mut self,
+        method: &str,
+        path: &str,
+        headers: &[(String, String)],
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<CoreResponse, CoreError> {
+        let _deadline = self.begin_call_with_timeout(timeout)?;
         self.call::<(), ()>("core_reset", ())?;
         let (method_ptr, method_len) = self.write_input(method.as_bytes())?;
         let (path_ptr, path_len) = self.write_input(path.as_bytes())?;
@@ -246,11 +263,17 @@ impl CoreEngine {
 
     /// Refill fuel and arm the epoch timer for one exported call.
     fn begin_call(&mut self) -> Result<Deadline, CoreError> {
+        self.begin_call_with_timeout(self.timeout)
+    }
+
+    /// Refill fuel and arm the epoch timer for one exported call with an
+    /// explicit wall-clock deadline.
+    fn begin_call_with_timeout(&mut self, timeout: Duration) -> Result<Deadline, CoreError> {
         self.store.set_fuel(self.fuel).map_err(|error| {
             CoreError::new(format!("unable to reset the core fuel budget: {error}"))
         })?;
         self.store.set_epoch_deadline(1);
-        Ok(Deadline::start(self.store.engine().clone(), self.timeout))
+        Ok(Deadline::start(self.store.engine().clone(), timeout))
     }
 
     fn export<I, O>(&mut self, name: &'static str) -> Result<TypedFunc<I, O>, CoreError>

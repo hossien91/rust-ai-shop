@@ -3,8 +3,9 @@
 //! WASM plugin that provides shell command execution tools.
 //! It provides the `shell` service (version `1.0.0`) that other plugins reach
 //! through the host's service bridge, and asks for `log` and `process`. It
-//! exposes one tool, `shell.run`, which executes a shell command and returns
-//! JSON `{status, stdout, stderr}`.
+//! exposes `shell.run`, which executes a shell command and returns JSON
+//! `{status, stdout, stderr}`, together with `shell.tools.list` so the host's
+//! bridge and the agent's tool catalog can see it.
 //!
 //! The plugin logic is ordinary Rust, so it runs natively in unit tests with
 //! a recording [`Context`]; the shell execution goes through
@@ -35,11 +36,14 @@ use std::collections::{BTreeMap, BTreeSet};
 mod abi;
 
 /// Tools this plugin exposes.
-pub const TOOLS: &[Tool] = &[Tool::with_schema(
-    "shell.run",
-    "Execute a shell command and return JSON with status, stdout, and stderr.",
-    r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"args":{"type":"array","items":{"type":"string"},"description":"Arguments for the command"},"cwd":{"type":"string","description":"Working directory for the command"}},"required":["command","args"]}"#,
-)];
+pub const TOOLS: &[Tool] = &[
+    Tool::with_schema(
+        "shell.run",
+        "Execute a shell command and return JSON with status, stdout, and stderr.",
+        r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"args":{"type":"array","items":{"type":"string"},"description":"Arguments for the command"},"cwd":{"type":"string","description":"Working directory for the command"}},"required":["command","args"]}"#,
+    ),
+    Tool::new("shell.tools.list", "List this plugin's tools."),
+];
 
 /// The shell service plugin: dispatches `shell.run` through the
 /// host's [`Context::exec`].
@@ -51,6 +55,7 @@ impl<C: Context> Plugin for ToolShellPlugin<C> {
     fn call(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         match tool {
             "shell.run" => self.run(input),
+            "shell.tools.list" => self.tools_list(),
             _ => Err(unsupported(tool)),
         }
     }
@@ -59,7 +64,7 @@ impl<C: Context> Plugin for ToolShellPlugin<C> {
         Manifest {
             id: PluginId::new("tool-shell").expect("static id is valid"),
             name: "Shell tools".to_string(),
-            version: "0.1.0".parse().expect("static version is valid"),
+            version: "0.1.1".parse().expect("static version is valid"),
             provides: [(
                 "shell".to_owned(),
                 "1.0.0".parse().expect("static version is valid"),
@@ -105,6 +110,38 @@ impl<C: Context> ToolShellPlugin<C> {
         });
         Ok(serde_json::to_vec(&json_value).unwrap_or_default())
     }
+
+    /// List this plugin's tools (`shell.tools.list`).
+    ///
+    /// The host's bridge discovers a plugin's tools by calling
+    /// `<role>.tools.list` — `shell` here — so without this entry `shell.run`
+    /// is absent from `POST /call`'s index and from the agent's catalog.
+    fn tools_list(&mut self) -> Result<Vec<u8>, PluginError> {
+        // Android refuses the `process` capability outright, so advertising
+        // shell.run there only leads to a capability error. Keep the list
+        // empty on that platform; the host also omits the shell role from
+        // its catalog on Android.
+        let android = self
+            .context
+            .system_info()
+            .map(|info| info.os == "android")
+            .unwrap_or(false);
+        let tools: Vec<Value> = if android {
+            Vec::new()
+        } else {
+            TOOLS
+                .iter()
+                .map(|tool| {
+                    serde_json::json!({
+                        "name": tool.name,
+                        "description": tool.description,
+                        "input_schema": tool.input_schema,
+                    })
+                })
+                .collect()
+        };
+        Ok(serde_json::to_vec(&serde_json::json!({ "tools": tools })).unwrap_or_default())
+    }
 }
 
 #[cfg(test)]
@@ -114,6 +151,7 @@ mod tests {
 
     struct RecordingContext {
         exec_calls: Vec<(String, Vec<String>, Option<String>)>,
+        android: bool,
     }
 
     impl Context for RecordingContext {
@@ -174,9 +212,11 @@ mod tests {
         }
 
         fn system_info(&mut self) -> Result<plugin_sdk::SystemInfo, PluginError> {
-            Err(PluginError::Host {
-                operation: "system_info",
-                message: "not available".to_string(),
+            Ok(plugin_sdk::SystemInfo {
+                os: if self.android { "android" } else { "linux" }.to_string(),
+                arch: "aarch64".to_string(),
+                hostname: "test".to_string(),
+                path_separator: "/".to_string(),
             })
         }
 
@@ -208,7 +248,10 @@ mod tests {
 
     #[test]
     fn run_executes_echo_hello() {
-        let ctx = RecordingContext { exec_calls: vec![] };
+        let ctx = RecordingContext {
+            exec_calls: vec![],
+            android: false,
+        };
         let mut plugin = ToolShellPlugin::new(ctx);
         let input = br#"{"command":"echo","args":["hello"],"cwd":"/tmp"}"#;
         let output = plugin.call("shell.run", input).unwrap();
@@ -224,7 +267,10 @@ mod tests {
 
     #[test]
     fn run_rejects_invalid_json() {
-        let ctx = RecordingContext { exec_calls: vec![] };
+        let ctx = RecordingContext {
+            exec_calls: vec![],
+            android: false,
+        };
         let mut plugin = ToolShellPlugin::new(ctx);
         let error = plugin.call("shell.run", b"not json").unwrap_err();
         assert!(matches!(error, PluginError::InvalidInput { .. }));
@@ -232,7 +278,10 @@ mod tests {
 
     #[test]
     fn run_rejects_missing_command_field() {
-        let ctx = RecordingContext { exec_calls: vec![] };
+        let ctx = RecordingContext {
+            exec_calls: vec![],
+            android: false,
+        };
         let mut plugin = ToolShellPlugin::new(ctx);
         let error = plugin.call("shell.run", br#"{"args":[]}"#).unwrap_err();
         assert!(matches!(error, PluginError::InvalidInput { .. }));
@@ -240,10 +289,48 @@ mod tests {
 
     #[test]
     fn run_rejects_unknown_tool() {
-        let ctx = RecordingContext { exec_calls: vec![] };
+        let ctx = RecordingContext {
+            exec_calls: vec![],
+            android: false,
+        };
         let mut plugin = ToolShellPlugin::new(ctx);
         let error = plugin.call("shell.unknown", br#"{}"#).unwrap_err();
         assert!(matches!(error, PluginError::UnsupportedTool { .. }));
+    }
+
+    #[test]
+    fn tools_list_returns_every_tool() {
+        // The host's bridge builds its routing index from this list: an
+        // entry missing here means the tool cannot be reached over /call.
+        let ctx = RecordingContext {
+            exec_calls: vec![],
+            android: false,
+        };
+        let mut plugin = ToolShellPlugin::new(ctx);
+        let output = plugin.call("shell.tools.list", b"{}").unwrap();
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+        let names: Vec<&str> = parsed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"shell.run"));
+        assert!(names.contains(&"shell.tools.list"));
+    }
+
+    #[test]
+    fn tools_list_is_empty_on_android() {
+        // The host denies `process` there, so the agent must not be offered a
+        // shell tool that can only fail at execution time.
+        let ctx = RecordingContext {
+            exec_calls: vec![],
+            android: true,
+        };
+        let mut plugin = ToolShellPlugin::new(ctx);
+        let output = plugin.call("shell.tools.list", b"{}").unwrap();
+        let parsed: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(parsed["tools"], serde_json::json!([]));
     }
 
     #[test]
