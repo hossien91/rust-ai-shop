@@ -705,6 +705,7 @@ function useConfirm() {
 function ChatPage({
   mode,
   session,
+  hidden,
   skills,
   model,
   models,
@@ -729,6 +730,18 @@ function ChatPage({
   const imageInputRef = useRef(null);
   const abortRef = useRef(null);
   const copyTimerRef = useRef(null);
+  const sessionId = session && session.id;
+
+  useEffect(() => {
+    // The pane stays mounted across session switches so an in-flight model
+    // request keeps running and still lands in its own session; only the
+    // per-composer state resets for the newly shown session.
+    setInput("");
+    setAttachments([]);
+    setOpenMenu("");
+    setError("");
+    setCopiedKey("");
+  }, [sessionId]);
 
   useEffect(() => {
     if (logRef.current) {
@@ -1098,7 +1111,7 @@ function ChatPage({
     copiedKey === String(key) ? "کپی شد" : label || "کپی متن";
 
   return html`
-    <section class="card chat-card">
+    <section class="card chat-card" hidden=${!!hidden}>
       <div class="chat-log" ref=${logRef}>
         <div class="bubble-wrap assistant">
           <div class="bubble assistant">
@@ -7182,14 +7195,26 @@ function App() {
 
   const drawerSessions = sessionsFor(agentMode);
   const drawerActiveSession = sessionFor(agentMode);
-  const currentChatSession =
-    page === "chat" || page === "assistant" ? sessionFor(page) : null;
-  const activeChatSkills =
-    page === "chat" || page === "assistant"
-      ? skills.filter(
-          (skill) => skill.scope === page && skill.enabled !== false,
-        )
-      : [];
+  // Both chat panes stay mounted so an in-flight model request (and its
+  // "busy" state) survives a trip to another page; the inactive pane is
+  // hidden instead of being unmounted, because unmounting aborts the request.
+  const chatPanes = ["chat", "assistant"].map((chatMode) => {
+    const chatSession = sessionFor(chatMode);
+    if (!chatSession) return null;
+    return html`<${ChatPage}
+      key=${chatMode}
+      mode=${chatMode}
+      session=${chatSession}
+      hidden=${page !== chatMode}
+      skills=${skills.filter(
+        (skill) => skill.scope === chatMode && skill.enabled !== false,
+      )}
+      model=${model}
+      models=${models}
+      onModel=${selectModel}
+      onMessagesChange=${updateSessionMessages}
+    />`;
+  });
 
   return html`
     <div class="app">
@@ -7233,20 +7258,7 @@ function App() {
       </header>
 
       <main class="main">
-        ${page === "chat" || page === "assistant"
-          ? currentChatSession
-            ? html`<${ChatPage}
-                key=${page + ":" + currentChatSession.id}
-                mode=${page}
-                session=${currentChatSession}
-                skills=${activeChatSkills}
-                model=${model}
-                models=${models}
-                onModel=${selectModel}
-                onMessagesChange=${updateSessionMessages}
-              />`
-            : null
-          : null}
+        ${chatPanes}
         ${page === "store"
           ? html`<${StorePage} run=${runner.run} onStatus=${refreshHealth} />`
           : null}
