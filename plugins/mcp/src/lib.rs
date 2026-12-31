@@ -8,19 +8,23 @@
 //!
 //! ## Tools
 //!
-//! - `mcp.connect` — Connect to an MCP server (performs the initialize handshake)
-//! - `mcp.tools.list` — List available tools on the connected server
-//! - `mcp.tools.call` — Call a tool on the connected server
-//! - `mcp.configure` — Save the server URL shown in the MCP settings page
-//! - `mcp.settings` — Read the saved non-secret settings
-//! - `mcp.status` — Report the saved URL and current session (never secrets)
-//! - `mcp.disconnect` — Drop the current session
+//! - `mcp.servers.list` — List configured MCP servers with enabled/connected status
+//! - `mcp.servers.save` — Create or update one MCP server profile
+//! - `mcp.servers.delete` — Remove a server profile and its session
+//! - `mcp.servers.setEnabled` — Enable or disable a server profile
+//! - `mcp.connect` — Connect one server (by profile `id` or legacy `url`)
+//! - `mcp.tools.list` — List available tools on a connected server
+//! - `mcp.tools.call` — Call a tool on a connected server
+//! - `mcp.disconnect` — Drop one server's session
+//! - `mcp.configure` — Save the legacy single-server URL (settings form)
+//! - `mcp.settings` — Read the saved legacy non-secret settings
+//! - `mcp.status` — Report a server's saved URL and session (never secrets)
 //!
 //! ## Capabilities
 //!
 //! - `log` — Structured logging
 //! - `kv` — Session state persistence
-//! - `secrets` — Optional `mcp_authorization` / `mcp_cookie` headers
+//! - `secrets` — Optional per-server Authorization / Cookie Keystore entries
 //! - `http:*` — HTTP access to the server URL the operator configures
 
 #![deny(missing_docs)]
@@ -42,6 +46,8 @@ mod abi;
 pub const PROTOCOL_VERSION: &str = "2025-11-25";
 /// Key under which the MCP session state is stored in the host KV.
 pub const SESSION_KEY: &str = "mcp:session";
+/// Key under which the list of MCP server profiles is stored.
+pub const SERVERS_KEY: &str = "mcp:servers";
 /// Key under which the saved non-secret MCP settings are stored.
 pub const CONFIG_KEY: &str = "mcp:config";
 /// Keystore entry holding the optional `Authorization` header value.
@@ -61,10 +67,39 @@ const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/53
 /// One tool this plugin exposes to the agent / host.
 pub const TOOLS: &[Tool] = &[
     Tool::with_schema(
+        "mcp.servers.list",
+        "List configured MCP servers with their enabled and connection status. \
+         Output: {\"servers\": [{id, name, url, enabled, connected, \
+         protocol_version, authorization_secret, cookie_secret, \
+         secret_present: {...}}]}. Secret values are never returned.",
+        r#"{"type":"object"}"#,
+    ),
+    Tool::with_schema(
+        "mcp.servers.save",
+        "Create or update an MCP server profile. Input: {\"id\"?: string, \
+         \"name\": string, \"url\": string, \"enabled\"?: bool, \
+         \"authorization_secret\"?: string, \"cookie_secret\"?: string}. \
+         Output: the updated server list.",
+        r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"url":{"type":"string"},"enabled":{"type":"boolean"},"authorization_secret":{"type":"string"},"cookie_secret":{"type":"string"}},"required":["name","url"]}"#,
+    ),
+    Tool::with_schema(
+        "mcp.servers.delete",
+        "Delete an MCP server profile and drop its session. \
+         Input: {\"id\": string}. Output: the updated server list.",
+        r#"{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}"#,
+    ),
+    Tool::with_schema(
+        "mcp.servers.setEnabled",
+        "Enable or disable an MCP server profile. Disabling drops its session. \
+         Input: {\"id\": string, \"enabled\": bool}. Output: the server list.",
+        r#"{"type":"object","properties":{"id":{"type":"string"},"enabled":{"type":"boolean"}},"required":["id","enabled"]}"#,
+    ),
+    Tool::with_schema(
         "mcp.connect",
-        "Connect to an MCP server. Input: {\"url\": \"https://host/path\"}. \
+        "Connect to a saved MCP server with {\"id\": \"...\"} (or a one-off \
+         {\"url\": \"https://host/path\"} for legacy callers). \
          Output: {\"connected\": true, \"protocol_version\": \"...\", \"server\": {...}}",
-        r#"{"type":"object","properties":{"url":{"type":"string","description":"MCP server URL, e.g. https://example.com/mcp"}},"required":["url"]}"#,
+        r#"{"type":"object","properties":{"id":{"type":"string","description":"Saved server profile id"},"url":{"type":"string","description":"MCP server URL, e.g. https://example.com/mcp"}}}"#,
     ),
     Tool::with_schema(
         "mcp.configure",
@@ -80,29 +115,32 @@ pub const TOOLS: &[Tool] = &[
     ),
     Tool::with_schema(
         "mcp.status",
-        "Report the saved MCP URL and current connection status. \
+        "Report one server's saved URL and current connection status. \
+         Input: {\"id\"?: string}. \
          Output: {\"configured\": bool, \"url\": \"...\", \"connected\": bool, \
          \"protocol_version\": \"...\" or null}",
-        r#"{"type":"object"}"#,
+        r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
     ),
     Tool::with_schema(
         "mcp.disconnect",
-        "Drop the current MCP session. The saved server URL stays; \
+        "Drop one server's MCP session ({\"id\": string}); omitting id drops \
+         the legacy session. The saved server profile stays; \
          reconnect with mcp.connect or from the MCP page.",
-        r#"{"type":"object"}"#,
+        r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
     ),
     Tool::with_schema(
         "mcp.tools.list",
-        "List the tools available on the connected MCP server. \
+        "List the tools available on one connected MCP server \
+         ({\"id\"?: string}). \
          Output: {\"tools\": [...], \"nextCursor\": \"...\" or null}",
-        r#"{"type":"object"}"#,
+        r#"{"type":"object","properties":{"id":{"type":"string"}}}"#,
     ),
     Tool::with_schema(
         "mcp.tools.call",
         "Call a tool on the connected MCP server. \
-         Input: {\"name\": \"tool_name\", \"arguments\": {...}} or {\"name\": \"tool_name\"}. \
+         Input: {\"id\"?: string, \"name\": \"tool_name\", \"arguments\": {...}}. \
          Output: MCP CallToolResult JSON {\"content\": [...], \"isError\": ...}",
-        r#"{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name"]}"#,
+        r#"{"type":"object","properties":{"id":{"type":"string"},"name":{"type":"string"},"arguments":{"type":"object"}},"required":["name"]}"#,
     ),
 ];
 
@@ -119,6 +157,47 @@ struct Session {
     /// (`Authorization`, `Cookie`, ...) and that ride along on every request.
     #[serde(default)]
     headers: BTreeMap<String, String>,
+    /// Keystore entry supplying the `Authorization` header, if any.
+    #[serde(default = "default_authorization_secret")]
+    authorization_secret: String,
+    /// Keystore entry supplying the `Cookie` header, if any.
+    #[serde(default = "default_cookie_secret")]
+    cookie_secret: String,
+}
+
+/// One configured MCP server profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ServerProfile {
+    /// Stable profile id, safe inside KV keys and JSON.
+    id: String,
+    /// Display name shown on the MCP page.
+    name: String,
+    /// Meets the current `scheme://host[:port]/path` validation.
+    url: String,
+    /// Disabled servers cannot be connected until re-enabled.
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+    /// Keystore entry for the optional `Authorization` header.
+    #[serde(default = "default_authorization_secret")]
+    authorization_secret: String,
+    /// Keystore entry for the optional `Cookie` header.
+    #[serde(default = "default_cookie_secret")]
+    cookie_secret: String,
+}
+
+/// A fresh profile is enabled by default.
+fn default_enabled() -> bool {
+    true
+}
+
+/// Legacy/default Authorization Keystore entry.
+fn default_authorization_secret() -> String {
+    AUTHORIZATION_SECRET.to_string()
+}
+
+/// Legacy/default Cookie Keystore entry.
+fn default_cookie_secret() -> String {
+    COOKIE_SECRET.to_string()
 }
 
 /// Saved non-secret MCP settings.
@@ -130,24 +209,79 @@ struct Config {
 }
 
 /// Validate and trim an MCP endpoint URL.
-fn validate_url(input: &str) -> Result<String, PluginError> {
+fn validate_url(input: &str, tool: &'static str) -> Result<String, PluginError> {
     let url = input.trim();
     let Some(rest) = url
         .strip_prefix("https://")
         .or_else(|| url.strip_prefix("http://"))
     else {
         return Err(PluginError::invalid_input(
-            "mcp.configure",
+            tool,
             format!("`url` must start with http:// or https://, got `{url}`"),
         ));
     };
     if rest.is_empty() || rest.starts_with('/') || url.chars().any(char::is_whitespace) {
         return Err(PluginError::invalid_input(
-            "mcp.configure",
+            tool,
             format!("`url` is not a valid MCP endpoint: `{url}`"),
         ));
     }
     Ok(url.to_string())
+}
+
+/// Parse a tool input JSON object, treating an empty slice as `{}`.
+fn parse_request(input: &[u8], operation: &'static str) -> Result<Value, PluginError> {
+    if input.is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_slice(input)
+        .map_err(|error| PluginError::invalid_input(operation, format!("expected JSON: {error}")))
+}
+
+/// A profile id or Keystore entry name: lowercase ASCII, digits and `_ . -`.
+fn is_valid_profile_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id.chars().all(|ch| {
+            ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '.' | '-')
+        })
+}
+
+/// Derive a unique, key-safe profile id from a display name.
+fn slugify(name: &str) -> String {
+    let mut slug = String::new();
+    for ch in name.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.trim_matches('-').chars().take(48).collect();
+    if slug.is_empty() {
+        "mcp".to_string()
+    } else {
+        slug
+    }
+}
+
+/// Create a KV-safe Keystore entry name for one profile header.
+fn derived_secret_name(id: &str, header: &str) -> String {
+    let safe: String = id
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .take(80)
+        .collect();
+    format!("mcp_{safe}_{header}")
+}
+
+/// A friendly default name for the legacy URL-only settings.
+fn legacy_profile_name(url: &str) -> String {
+    url.split_once("://")
+        .and_then(|(_, rest)| rest.split('/').next())
+        .filter(|host| !host.is_empty())
+        .unwrap_or("MCP server")
+        .to_string()
 }
 
 /// Unwrap a JSON-RPC response envelope: return the `result` object, or turn
@@ -247,27 +381,90 @@ impl<C: Context> McpPlugin<C> {
             })
     }
 
-    /// The stored session, if one exists and parses, without failing calls
-    /// that only want to know whether the plugin is connected.
-    fn stored_session(&mut self) -> Option<Session> {
+    /// The configured server profiles. A legacy single URL (saved before
+    /// profiles existed) is presented as one enabled `default` profile; a
+    /// fresh install with neither profiles nor a legacy URL has none.
+    fn servers(&mut self) -> Vec<ServerProfile> {
+        if let Some(bytes) = self.context.kv_get(SERVERS_KEY).ok().flatten() {
+            return serde_json::from_slice::<Vec<ServerProfile>>(&bytes).unwrap_or_default();
+        }
+        let config = self.read_config();
+        if config.url.is_empty() {
+            return Vec::new();
+        }
+        vec![ServerProfile {
+            id: "default".to_string(),
+            name: legacy_profile_name(&config.url),
+            url: config.url,
+            enabled: true,
+            authorization_secret: AUTHORIZATION_SECRET.to_string(),
+            cookie_secret: COOKIE_SECRET.to_string(),
+        }]
+    }
+
+    /// Persist the server profile list.
+    fn write_servers(&mut self, servers: &[ServerProfile]) -> Result<(), PluginError> {
+        let text = serde_json::to_string(servers).map_err(|error| PluginError::Host {
+            operation: "mcp.write_servers",
+            message: format!("serialize servers: {error}"),
+        })?;
         self.context
-            .kv_get(SESSION_KEY)
+            .kv_set(SERVERS_KEY, text.as_bytes())
+            .map_err(|error| {
+                PluginError::invalid_input("mcp.write_servers", format!("kv_set failed: {error}"))
+            })
+    }
+
+    /// KV key holding a profile's session. The legacy/default profile keeps
+    /// using [`SESSION_KEY`] so old sessions and callers keep working.
+    fn session_key(id: &str) -> String {
+        if id == "default" {
+            SESSION_KEY.to_string()
+        } else {
+            format!("mcp:session:{id}")
+        }
+    }
+
+    /// The stored session at one KV key, if it exists and parses.
+    fn stored_session_at(&mut self, key: &str) -> Option<Session> {
+        self.context
+            .kv_get(key)
             .ok()
             .flatten()
             .filter(|bytes| !bytes.is_empty())
             .and_then(|bytes| serde_json::from_slice::<Session>(&bytes).ok())
     }
 
-    /// Merge operator-configured secret headers (`Authorization`, `Cookie`)
-    /// over the non-secret extras. The returned map is used on the wire only;
-    /// it is never persisted in the session KV.
-    fn effective_headers(&mut self, extra: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    /// The legacy session stored under [`SESSION_KEY`].
+    fn stored_session(&mut self) -> Option<Session> {
+        self.stored_session_at(SESSION_KEY)
+    }
+
+    /// Clear one session key while keeping the saved profile.
+    fn clear_session(&mut self, key: &str) -> Result<(), PluginError> {
+        self.context.kv_set(key, b"").map_err(|error| {
+            PluginError::invalid_input("mcp.disconnect", format!("kv_set failed: {error}"))
+        })
+    }
+
+    /// Merge one profile's configured secret headers over the non-secret
+    /// extras. The returned map is used on the wire only; it is never
+    /// persisted in the session KV.
+    fn effective_headers(
+        &mut self,
+        extra: &BTreeMap<String, String>,
+        authorization_secret: &str,
+        cookie_secret: &str,
+    ) -> BTreeMap<String, String> {
         let mut headers = extra.clone();
         if self.context.granted(&Capability::Secrets) {
             for (secret_name, header_name) in [
-                (AUTHORIZATION_SECRET, "Authorization"),
-                (COOKIE_SECRET, "Cookie"),
+                (authorization_secret, "Authorization"),
+                (cookie_secret, "Cookie"),
             ] {
+                if secret_name.is_empty() {
+                    continue;
+                }
                 let overridden = headers
                     .keys()
                     .any(|name| name.eq_ignore_ascii_case(header_name));
@@ -286,14 +483,14 @@ impl<C: Context> McpPlugin<C> {
         headers
     }
 
-    /// Check whether the plugin is currently connected to an MCP server.
+    /// Check whether the legacy/default session is connected.
     fn is_connected(&mut self) -> bool {
         self.stored_session().is_some()
     }
 
-    /// Read the stored session, or return an error.
-    fn read_session(&mut self) -> Result<Session, PluginError> {
-        let bytes = self.context.kv_get(SESSION_KEY).map_err(|e| {
+    /// Read the session at one KV key, or return an error.
+    fn read_session_at(&mut self, key: &str) -> Result<Session, PluginError> {
+        let bytes = self.context.kv_get(key).map_err(|e| {
             PluginError::invalid_input("mcp.read_session", format!("kv_get failed: {e}"))
         })?;
         let bytes = match bytes {
@@ -310,60 +507,302 @@ impl<C: Context> McpPlugin<C> {
         })
     }
 
-    /// Store a session in the KV.
-    fn write_session(&mut self, session: &Session) -> Result<(), PluginError> {
+    /// Store a session at one KV key.
+    fn write_session_at(&mut self, key: &str, session: &Session) -> Result<(), PluginError> {
         let json = serde_json::to_string(session).map_err(|e| PluginError::Host {
             operation: "mcp.write_session",
             message: format!("serialize session: {e}"),
         })?;
-        self.context
-            .kv_set(SESSION_KEY, json.as_bytes())
-            .map_err(|e| {
-                PluginError::invalid_input("mcp.write_session", format!("kv_set failed: {e}"))
-            })?;
+        self.context.kv_set(key, json.as_bytes()).map_err(|e| {
+            PluginError::invalid_input("mcp.write_session", format!("kv_set failed: {e}"))
+        })?;
         Ok(())
+    }
+
+    /// One server profile as the UI sees it: status plus secret *names* and
+    /// presence only, never secret values.
+    fn server_json(&mut self, profile: &ServerProfile) -> Value {
+        let session = self.stored_session_at(&Self::session_key(&profile.id));
+        let connected = session.is_some();
+        let protocol_version = session.as_ref().map(|item| item.protocol_version.clone());
+        let mut secret_present = serde_json::Map::new();
+        if self.context.granted(&Capability::Secrets) {
+            for (key, name) in [
+                ("authorization", &profile.authorization_secret),
+                ("cookie", &profile.cookie_secret),
+            ] {
+                let present = !name.is_empty() && self.context.secret(name).is_ok();
+                secret_present.insert(key.to_string(), Value::Bool(present));
+            }
+        }
+        json!({
+            "id": profile.id,
+            "name": profile.name,
+            "url": profile.url,
+            "enabled": profile.enabled,
+            "connected": connected,
+            "protocol_version": protocol_version,
+            "authorization_secret": profile.authorization_secret,
+            "cookie_secret": profile.cookie_secret,
+            "secret_present": secret_present,
+        })
+    }
+
+    /// `mcp.servers.list` output.
+    fn servers_output(&mut self) -> Result<Vec<u8>, PluginError> {
+        let servers = self.servers();
+        let items: Vec<Value> = servers.iter().map(|item| self.server_json(item)).collect();
+        serde_json::to_vec(&json!({ "servers": items })).map_err(|error| PluginError::Host {
+            operation: "mcp.servers.list",
+            message: format!("serialize servers: {error}"),
+        })
+    }
+
+    /// `mcp.servers.list`.
+    fn list_servers(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        self.servers_output()
+    }
+
+    /// `mcp.servers.save`: create or update one server profile. Changing a
+    /// profile's URL, secret names or disabling it drops its old session.
+    fn save_server(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[derive(Debug, Default, Deserialize)]
+        struct SaveServerRequest {
+            #[serde(default)]
+            id: Option<String>,
+            #[serde(default)]
+            name: Option<String>,
+            #[serde(default)]
+            url: Option<String>,
+            #[serde(default)]
+            enabled: Option<bool>,
+            #[serde(default)]
+            authorization_secret: Option<String>,
+            #[serde(default)]
+            cookie_secret: Option<String>,
+        }
+        let request: SaveServerRequest = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(
+                "mcp.servers.save",
+                format!("expected a server profile: {error}"),
+            )
+        })?;
+        let mut servers = self.servers();
+        let requested_id = request
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
+        if let Some(id) = &requested_id
+            && !is_valid_profile_id(id)
+        {
+            return Err(PluginError::invalid_input(
+                "mcp.servers.save",
+                format!("server id `{id}` may only contain a-z, 0-9, `_`, `-` and `.`"),
+            ));
+        }
+        let existing_index = requested_id
+            .as_ref()
+            .and_then(|id| servers.iter().position(|item| &item.id == id));
+        let is_new = existing_index.is_none();
+        let previous = existing_index.map(|index| servers[index].clone());
+        let mut profile = previous.clone().unwrap_or(ServerProfile {
+            id: String::new(),
+            name: String::new(),
+            url: String::new(),
+            enabled: true,
+            authorization_secret: String::new(),
+            cookie_secret: String::new(),
+        });
+        if let Some(id) = &requested_id {
+            profile.id = id.clone();
+        }
+
+        if let Some(name) = request
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            profile.name = name.to_string();
+        } else if is_new {
+            return Err(PluginError::invalid_input(
+                "mcp.servers.save",
+                "a server name is required",
+            ));
+        }
+        if let Some(raw) = request
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            profile.url = validate_url(raw, "mcp.servers.save")?;
+        } else if is_new {
+            return Err(PluginError::invalid_input(
+                "mcp.servers.save",
+                "a server URL is required",
+            ));
+        }
+        if let Some(enabled) = request.enabled {
+            profile.enabled = enabled;
+        }
+        for (value, target) in [
+            (
+                request.authorization_secret.as_deref(),
+                &mut profile.authorization_secret,
+            ),
+            (request.cookie_secret.as_deref(), &mut profile.cookie_secret),
+        ] {
+            let Some(name) = value.map(str::trim).filter(|name| !name.is_empty()) else {
+                continue;
+            };
+            if !is_valid_profile_id(name) {
+                return Err(PluginError::invalid_input(
+                    "mcp.servers.save",
+                    format!("secret name `{name}` may only contain a-z, 0-9, `_`, `-` and `.`"),
+                ));
+            }
+            *target = name.to_string();
+        }
+        if profile.id.is_empty() {
+            let base = slugify(&profile.name);
+            let mut id = base.clone();
+            let mut suffix = 2;
+            while servers.iter().any(|item| item.id == id) {
+                id = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            profile.id = id;
+        }
+        if profile.authorization_secret.is_empty() {
+            profile.authorization_secret = derived_secret_name(&profile.id, "authorization");
+        }
+        if profile.cookie_secret.is_empty() {
+            profile.cookie_secret = derived_secret_name(&profile.id, "cookie");
+        }
+        if !is_valid_profile_id(&profile.authorization_secret)
+            || !is_valid_profile_id(&profile.cookie_secret)
+        {
+            return Err(PluginError::invalid_input(
+                "mcp.servers.save",
+                "derived secret names are invalid",
+            ));
+        }
+
+        let invalidate_session = previous.as_ref().is_some_and(|old| {
+            old.url != profile.url
+                || (old.enabled && !profile.enabled)
+                || old.authorization_secret != profile.authorization_secret
+                || old.cookie_secret != profile.cookie_secret
+        });
+        let profile_id = profile.id.clone();
+        match existing_index {
+            Some(index) => servers[index] = profile,
+            None => servers.push(profile),
+        }
+        self.write_servers(&servers)?;
+        if invalidate_session {
+            self.clear_session(&Self::session_key(&profile_id))?;
+        }
+        self.servers_output()
+    }
+
+    /// `mcp.servers.delete`: remove one profile and drop its session.
+    fn delete_server(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = parse_request(input, "mcp.servers.delete")?;
+        let id = request
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .ok_or_else(|| PluginError::invalid_input("mcp.servers.delete", "missing `id`"))?;
+        let mut servers = self.servers();
+        let before = servers.len();
+        servers.retain(|item| item.id != id);
+        if servers.len() == before {
+            return Err(PluginError::invalid_input(
+                "mcp.servers.delete",
+                format!("no server named `{id}`"),
+            ));
+        }
+        self.write_servers(&servers)?;
+        self.clear_session(&Self::session_key(id))?;
+        self.servers_output()
+    }
+
+    /// `mcp.servers.setEnabled`: toggle one profile. Disabling drops its
+    /// session; enabling leaves connection to an explicit `mcp.connect`.
+    fn set_server_enabled(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        #[derive(Debug, Deserialize)]
+        struct EnableRequest {
+            id: String,
+            enabled: bool,
+        }
+        let request: EnableRequest = serde_json::from_slice(input).map_err(|error| {
+            PluginError::invalid_input(
+                "mcp.servers.setEnabled",
+                format!("expected `id` and `enabled`: {error}"),
+            )
+        })?;
+        let id = request.id.trim();
+        let mut servers = self.servers();
+        let profile = servers
+            .iter_mut()
+            .find(|item| item.id == id)
+            .ok_or_else(|| {
+                PluginError::invalid_input(
+                    "mcp.servers.setEnabled",
+                    format!("no server named `{id}`"),
+                )
+            })?;
+        profile.enabled = request.enabled;
+        self.write_servers(&servers)?;
+        if !request.enabled {
+            self.clear_session(&Self::session_key(id))?;
+        }
+        self.servers_output()
     }
 
     /// Dispatch one tool call to the appropriate MCP hander.
     fn dispatch(&mut self, tool: &str, input: &[u8]) -> Result<Vec<u8>, PluginError> {
         match tool {
+            "mcp.servers.list" => self.list_servers(input),
+            "mcp.servers.save" => self.save_server(input),
+            "mcp.servers.delete" => self.delete_server(input),
+            "mcp.servers.setEnabled" => self.set_server_enabled(input),
             "mcp.connect" => self.connect(input),
             "mcp.configure" => self.configure(input),
             "mcp.settings" => self.settings(),
-            "mcp.status" => self.status(),
-            "mcp.disconnect" => self.disconnect(),
+            "mcp.status" => self.status(input),
+            "mcp.disconnect" => self.disconnect(input),
             "mcp.tools.list" => self.list_tools(input),
             "mcp.tools.call" => self.call_tool(input),
             other => Err(unsupported(other)),
         }
     }
 
-    /// Save the MCP server URL. Changing it drops a session pointed at the
-    /// old server so the next connect goes to the new one.
+    /// Save the legacy single-server URL. Changing it drops the legacy
+    /// session so the next connect goes to the new one.
     fn configure(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        let request: Value = serde_json::from_slice(input).map_err(|error| {
-            PluginError::invalid_input("mcp.configure", format!("expected JSON: {error}"))
-        })?;
+        let request = parse_request(input, "mcp.configure")?;
         let raw = request
             .get("url")
             .and_then(Value::as_str)
             .ok_or_else(|| PluginError::invalid_input("mcp.configure", "missing `url`"))?;
-        let url = validate_url(raw)?;
+        let url = validate_url(raw, "mcp.configure")?;
         let previous = self.read_config();
         let changed = previous.url != url;
         self.write_config(&Config { url: url.clone() })?;
         if changed && self.is_connected() {
-            self.context.kv_set(SESSION_KEY, b"").map_err(|error| {
-                PluginError::invalid_input(
-                    "mcp.configure",
-                    format!("clearing the old session failed: {error}"),
-                )
-            })?;
+            self.clear_session(SESSION_KEY)?;
         }
-        self.status()
+        self.status(b"{}")
     }
 
-    /// `mcp.settings`: the non-secret fields the settings form opens with.
+    /// `mcp.settings`: the non-secret fields the legacy settings form opens
+    /// with.
     fn settings(&mut self) -> Result<Vec<u8>, PluginError> {
         let config = self.read_config();
         serde_json::to_vec(&json!({ "url": config.url })).map_err(|error| PluginError::Host {
@@ -372,10 +811,49 @@ impl<C: Context> McpPlugin<C> {
         })
     }
 
-    /// `mcp.status`: saved URL plus live session metadata. Secrets and
-    /// operator headers never appear in the output.
-    fn status(&mut self) -> Result<Vec<u8>, PluginError> {
+    /// Status of one profile: saved URL plus session metadata.
+    fn status_for_server(&mut self, id: &str) -> Result<Vec<u8>, PluginError> {
+        let profile = self
+            .servers()
+            .into_iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| {
+                PluginError::invalid_input("mcp.status", format!("no server named `{id}`"))
+            })?;
+        let session = self.stored_session_at(&Self::session_key(&profile.id));
+        let connected = session.is_some();
+        let protocol_version = session.as_ref().map(|item| item.protocol_version.clone());
+        serde_json::to_vec(&json!({
+            "id": profile.id,
+            "configured": true,
+            "url": profile.url,
+            "connected": connected,
+            "protocol_version": protocol_version,
+        }))
+        .map_err(|error| PluginError::Host {
+            operation: "mcp.status",
+            message: format!("serialize status: {error}"),
+        })
+    }
+
+    /// `mcp.status`: one profile when `id` is given, otherwise the legacy
+    /// URL plus session metadata. Secrets and operator headers never appear.
+    fn status(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = parse_request(input, "mcp.status")?;
+        if let Some(id) = request
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            return self.status_for_server(id);
+        }
         let config = self.read_config();
+        if config.url.is_empty()
+            && let Some(profile) = self.servers().into_iter().next()
+        {
+            return self.status_for_server(&profile.id);
+        }
         let session = self.stored_session();
         let connected = session.is_some();
         let protocol_version = session.as_ref().map(|item| item.protocol_version.clone());
@@ -391,55 +869,55 @@ impl<C: Context> McpPlugin<C> {
         })
     }
 
-    /// `mcp.disconnect`: clear the session but keep the saved URL.
-    fn disconnect(&mut self) -> Result<Vec<u8>, PluginError> {
-        self.context.kv_set(SESSION_KEY, b"").map_err(|error| {
-            PluginError::invalid_input("mcp.disconnect", format!("kv_set failed: {error}"))
-        })?;
-        self.status()
+    /// `mcp.disconnect`: clear one (or the legacy) session but keep the
+    /// saved profile.
+    fn disconnect(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = parse_request(input, "mcp.disconnect")?;
+        if let Some(id) = request
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            self.clear_session(&Self::session_key(id))?;
+            return self.status_for_server(id);
+        }
+        self.clear_session(SESSION_KEY)?;
+        self.status(b"{}")
+    }
+
+    /// Choose the session a `tools.list` / `tools.call` request targets.
+    fn resolve_session_key(&mut self, requested_id: Option<&str>) -> String {
+        if let Some(id) = requested_id {
+            return Self::session_key(id);
+        }
+        if self.stored_session_at(SESSION_KEY).is_some() {
+            return SESSION_KEY.to_string();
+        }
+        for profile in self.servers() {
+            let key = Self::session_key(&profile.id);
+            if key != SESSION_KEY && self.stored_session_at(&key).is_some() {
+                return key;
+            }
+        }
+        SESSION_KEY.to_string()
     }
 
     /// Execute the MCP connect handshake.
     fn connect(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        // Parse input: {"url": "https://host/path"} with an optional `headers`
-        // object. The URL may be omitted once `mcp.configure` saved one.
-        let request: Value = serde_json::from_slice(input).map_err(|e| {
-            PluginError::invalid_input("mcp.connect", format!("expected JSON: {e}"))
-        })?;
+        let request = parse_request(input, "mcp.connect")?;
+        let requested_id = request
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string);
         let requested_url = request
             .get("url")
-            .and_then(|v| v.as_str())
+            .and_then(Value::as_str)
             .map(str::trim)
             .filter(|url| !url.is_empty())
             .map(str::to_string);
-        let url = match requested_url {
-            Some(url) => validate_url(&url).map_err(|error| {
-                PluginError::invalid_input("mcp.connect", format!("invalid `url`: {error}"))
-            })?,
-            None => self.read_config().url,
-        };
-        if url.is_empty() {
-            return Err(PluginError::invalid_input(
-                "mcp.connect",
-                "missing `url` (save one with mcp.configure first)",
-            ));
-        }
-        let previous = self.read_config();
-        if previous.url != url {
-            self.write_config(&Config { url: url.clone() })?;
-            if self.is_connected() {
-                self.context.kv_set(SESSION_KEY, b"").map_err(|error| {
-                    PluginError::invalid_input(
-                        "mcp.connect",
-                        format!("clearing the old session failed: {error}"),
-                    )
-                })?;
-            }
-        }
-
-        // Optional extra headers ({"Authorization": "Basic ...", ...}) the
-        // operator configured for this server; they are sent with every
-        // request of the session.
         let headers: BTreeMap<String, String> = match request.get("headers") {
             None | Some(Value::Null) => BTreeMap::new(),
             Some(value) => serde_json::from_value(value.clone()).map_err(|error| {
@@ -450,24 +928,106 @@ impl<C: Context> McpPlugin<C> {
             })?,
         };
 
+        // Resolve the target: a saved profile when `id` is given (the MCP
+        // page always does), otherwise the legacy URL/settings path.
+        let (profile_id, url, authorization_secret, cookie_secret) = if let Some(id) = requested_id
+        {
+            let profile = self
+                .servers()
+                .into_iter()
+                .find(|item| item.id == id)
+                .ok_or_else(|| {
+                    PluginError::invalid_input("mcp.connect", format!("no server named `{id}`"))
+                })?;
+            if !profile.enabled {
+                return Err(PluginError::invalid_input(
+                    "mcp.connect",
+                    format!("server `{}` is disabled", profile.name),
+                ));
+            }
+            (
+                Some(profile.id),
+                profile.url,
+                profile.authorization_secret,
+                profile.cookie_secret,
+            )
+        } else if let Some(raw) = requested_url {
+            let url = validate_url(&raw, "mcp.connect")?;
+            let previous = self.read_config();
+            if previous.url != url {
+                self.write_config(&Config { url: url.clone() })?;
+                self.clear_session(SESSION_KEY)?;
+            }
+            (
+                None,
+                url,
+                AUTHORIZATION_SECRET.to_string(),
+                COOKIE_SECRET.to_string(),
+            )
+        } else {
+            let config = self.read_config();
+            if !config.url.is_empty() {
+                if let Some(profile) = self.servers().into_iter().find(|item| item.id == "default")
+                {
+                    (
+                        Some(profile.id),
+                        profile.url,
+                        profile.authorization_secret,
+                        profile.cookie_secret,
+                    )
+                } else {
+                    (
+                        None,
+                        config.url,
+                        AUTHORIZATION_SECRET.to_string(),
+                        COOKIE_SECRET.to_string(),
+                    )
+                }
+            } else if let Some(profile) = self.servers().into_iter().find(|item| item.enabled) {
+                (
+                    Some(profile.id),
+                    profile.url,
+                    profile.authorization_secret,
+                    profile.cookie_secret,
+                )
+            } else {
+                return Err(PluginError::invalid_input(
+                    "mcp.connect",
+                    "missing `url` or `id` (add a server on the MCP page first)",
+                ));
+            }
+        };
+
         // Perform the Streamable HTTP initialize handshake.
-        let effective_headers = self.effective_headers(&headers);
+        let effective_headers =
+            self.effective_headers(&headers, &authorization_secret, &cookie_secret);
         let session = self
-            .perform_initialize(&url, &effective_headers, &headers)
+            .perform_initialize(
+                &url,
+                &effective_headers,
+                &headers,
+                &authorization_secret,
+                &cookie_secret,
+            )
             .map_err(|e| {
                 PluginError::invalid_input("mcp.connect", format!("initialize failed: {e}"))
             })?;
 
-        // Persist the session.
-        self.write_session(&session)?;
+        let key = profile_id
+            .as_deref()
+            .map(Self::session_key)
+            .unwrap_or_else(|| SESSION_KEY.to_string());
+        self.write_session_at(&key, &session)?;
 
         // Return a JSON output the model can read. The server view is built
         // field by field so the configured headers (credentials!) never leak
         // into the tool output.
         let output = json!({
             "connected": true,
+            "id": profile_id,
             "protocol_version": session.protocol_version,
             "server": {
+                "id": profile_id,
                 "url": session.url,
                 "session_id": session.session_id,
                 "protocol_version": session.protocol_version,
@@ -482,6 +1042,8 @@ impl<C: Context> McpPlugin<C> {
         url: &str,
         wire_headers: &BTreeMap<String, String>,
         stored_headers: &BTreeMap<String, String>,
+        authorization_secret: &str,
+        cookie_secret: &str,
     ) -> Result<Session, PluginError> {
         // Base headers common to every MCP request, plus the operator-supplied
         // extras (Authorization, Cookie, ...).
@@ -497,7 +1059,7 @@ impl<C: Context> McpPlugin<C> {
                 "capabilities": {},
                 "clientInfo": {
                     "name": "rust-ai-shop-mcp",
-                    "version": "0.1.0",
+                    "version": "0.2.0",
                 },
             },
         });
@@ -540,6 +1102,8 @@ impl<C: Context> McpPlugin<C> {
             session_id,
             protocol_version,
             headers: stored_headers.clone(),
+            authorization_secret: authorization_secret.to_string(),
+            cookie_secret: cookie_secret.to_string(),
         };
         Ok(session)
     }
@@ -660,10 +1224,21 @@ impl<C: Context> McpPlugin<C> {
         })
     }
 
-    /// List available tools from the connected MCP server.
-    fn list_tools(&mut self, _input: &[u8]) -> Result<Vec<u8>, PluginError> {
-        let session = self.read_session()?;
-        let effective = self.effective_headers(&session.headers);
+    /// List available tools from one connected MCP server.
+    fn list_tools(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let request = parse_request(input, "mcp.tools.list")?;
+        let requested_id = request
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        let key = self.resolve_session_key(requested_id);
+        let session = self.read_session_at(&key)?;
+        let effective = self.effective_headers(
+            &session.headers,
+            &session.authorization_secret,
+            &session.cookie_secret,
+        );
         let headers = mcp_headers(&effective, session.session_id.as_deref());
 
         // MCP tools/list request (id=2).
@@ -710,9 +1285,19 @@ impl<C: Context> McpPlugin<C> {
             .to_string();
 
         let args = request.get("arguments").cloned().unwrap_or(json!({}));
+        let requested_id = request
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
 
-        let session = self.read_session()?;
-        let effective = self.effective_headers(&session.headers);
+        let key = self.resolve_session_key(requested_id);
+        let session = self.read_session_at(&key)?;
+        let effective = self.effective_headers(
+            &session.headers,
+            &session.authorization_secret,
+            &session.cookie_secret,
+        );
         let headers = mcp_headers(&effective, session.session_id.as_deref());
 
         // MCP tools/call request (id=3).
@@ -741,7 +1326,7 @@ impl<C: Context> Plugin for McpPlugin<C> {
         Manifest {
             id: PluginId::new("mcp").expect("`mcp` is a valid plugin id"),
             name: "MCP client".to_string(),
-            version: "0.1.1".parse().expect("`0.1.1` is a valid version"),
+            version: "0.2.0".parse().expect("`0.2.0` is a valid version"),
             // The `mcp` role bridges to the service; another provider can take over.
             provides: [("mcp".to_owned(), Version::new(1, 0, 0))].into(),
             requires: BTreeMap::new(),
@@ -1038,19 +1623,24 @@ mod tests {
         // Simulate a successful connect flow:
         // 1. kv_set the initialize response body under SESSION_KEY so is_connected() returns true.
         plugin
-            .write_session(&Session {
-                url: "https://example.com/mcp".to_string(),
-                session_id: Some("session-123".to_string()),
-                protocol_version: "2025-11-25".to_string(),
-                headers: BTreeMap::new(),
-            })
+            .write_session_at(
+                SESSION_KEY,
+                &Session {
+                    url: "https://example.com/mcp".to_string(),
+                    session_id: Some("session-123".to_string()),
+                    protocol_version: "2025-11-25".to_string(),
+                    headers: BTreeMap::new(),
+                    authorization_secret: AUTHORIZATION_SECRET.to_string(),
+                    cookie_secret: COOKIE_SECRET.to_string(),
+                },
+            )
             .expect("write session");
 
         // Verify is_connected now returns true.
         assert!(plugin.is_connected());
 
         // Read back the session and check fields.
-        let stored = plugin.read_session().expect("read session");
+        let stored = plugin.read_session_at(SESSION_KEY).expect("read session");
         assert_eq!(stored.url, "https://example.com/mcp");
         assert_eq!(stored.protocol_version, "2025-11-25");
     }
@@ -1164,6 +1754,234 @@ mod tests {
         assert_eq!(plugin.read_config().url, "");
     }
 
+    #[test]
+    fn server_profiles_can_be_added_edited_disabled_and_deleted() {
+        let mut ctx = TestRecordingContext::new();
+        ctx.capabilities.push(Capability::Secrets);
+        let mut plugin = McpPlugin::<TestRecordingContext>::new(ctx);
+
+        let empty: Value =
+            serde_json::from_slice(&plugin.call("mcp.servers.list", b"{}").unwrap()).unwrap();
+        assert_eq!(empty["servers"], json!([]));
+
+        let first: Value = serde_json::from_slice(
+            &plugin
+                .call(
+                    "mcp.servers.save",
+                    json!({
+                        "id": "first",
+                        "name": "First server",
+                        "url": "https://first.example/mcp",
+                        "enabled": true,
+                        "authorization_secret": "mcp_first_auth",
+                        "cookie_secret": "mcp_first_cookie",
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(first["servers"][0]["id"], json!("first"));
+        assert_eq!(first["servers"][0]["name"], json!("First server"));
+        assert_eq!(first["servers"][0]["enabled"], json!(true));
+        assert_eq!(
+            first["servers"][0]["secret_present"]["authorization"],
+            json!(false)
+        );
+
+        let added: Value = serde_json::from_slice(
+            &plugin
+                .call(
+                    "mcp.servers.save",
+                    json!({
+                        "id": "second",
+                        "name": "Second server",
+                        "url": "https://second.example/mcp",
+                        "enabled": false,
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(added["servers"].as_array().unwrap().len(), 2);
+        assert_eq!(added["servers"][1]["enabled"], json!(false));
+        // Missing secret names are derived from the id, never global.
+        assert_eq!(
+            added["servers"][1]["authorization_secret"],
+            json!("mcp_second_authorization")
+        );
+
+        let edited: Value = serde_json::from_slice(
+            &plugin
+                .call("mcp.servers.save", br#"{"id":"first","name":"Renamed"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(edited["servers"][0]["name"], json!("Renamed"));
+        assert_eq!(
+            edited["servers"][0]["url"],
+            json!("https://first.example/mcp")
+        );
+
+        let disabled: Value = serde_json::from_slice(
+            &plugin
+                .call(
+                    "mcp.servers.setEnabled",
+                    br#"{"id":"first","enabled":false}"#,
+                )
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(disabled["servers"][0]["enabled"], json!(false));
+        let error = plugin
+            .call("mcp.connect", br#"{"id":"first"}"#)
+            .unwrap_err();
+        assert!(error.to_string().contains("disabled"), "{error}");
+
+        let deleted: Value = serde_json::from_slice(
+            &plugin
+                .call("mcp.servers.delete", br#"{"id":"first"}"#)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(deleted["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(deleted["servers"][0]["id"], json!("second"));
+        assert!(
+            plugin
+                .call("mcp.servers.delete", br#"{"id":"missing"}"#)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn profiles_keep_separate_connections_and_secret_headers() {
+        let mut ctx = TestRecordingContext::new();
+        ctx.capabilities.push(Capability::Secrets);
+        ctx.secrets
+            .insert("mcp_first_auth".to_string(), b"Bearer first".to_vec());
+        ctx.secrets
+            .insert("mcp_second_auth".to_string(), b"Bearer second".to_vec());
+        let mut plugin = McpPlugin::<TestRecordingContext>::new(ctx);
+        for (id, url, secret) in [
+            ("first", "https://first.example/mcp", "mcp_first_auth"),
+            ("second", "https://second.example/mcp", "mcp_second_auth"),
+        ] {
+            plugin
+                .call(
+                    "mcp.servers.save",
+                    json!({
+                        "id": id,
+                        "name": id,
+                        "url": url,
+                        "enabled": true,
+                        "authorization_secret": secret,
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .unwrap();
+        }
+
+        plugin.call("mcp.connect", br#"{"id":"first"}"#).unwrap();
+        assert_eq!(plugin.context.requests[0].0, "https://first.example/mcp");
+        assert!(plugin.context.requests[0].1.iter().any(|(name, value)| {
+            name.eq_ignore_ascii_case("authorization") && value == "Bearer first"
+        }));
+        plugin.call("mcp.connect", br#"{"id":"second"}"#).unwrap();
+        assert_eq!(
+            plugin.context.requests.last().unwrap().0,
+            "https://second.example/mcp"
+        );
+        assert!(
+            plugin
+                .context
+                .requests
+                .last()
+                .unwrap()
+                .1
+                .iter()
+                .any(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization") && value == "Bearer second"
+                })
+        );
+
+        plugin.call("mcp.tools.list", br#"{"id":"first"}"#).unwrap();
+        assert_eq!(
+            plugin.context.requests.last().unwrap().0,
+            "https://first.example/mcp"
+        );
+        assert!(
+            plugin
+                .context
+                .requests
+                .last()
+                .unwrap()
+                .1
+                .iter()
+                .any(|(name, value)| {
+                    name.eq_ignore_ascii_case("authorization") && value == "Bearer first"
+                })
+        );
+
+        let first_status: Value =
+            serde_json::from_slice(&plugin.call("mcp.status", br#"{"id":"first"}"#).unwrap())
+                .unwrap();
+        let second_status: Value =
+            serde_json::from_slice(&plugin.call("mcp.status", br#"{"id":"second"}"#).unwrap())
+                .unwrap();
+        assert_eq!(first_status["connected"], json!(true));
+        assert_eq!(second_status["connected"], json!(true));
+
+        plugin.call("mcp.disconnect", br#"{"id":"first"}"#).unwrap();
+        let first_status: Value =
+            serde_json::from_slice(&plugin.call("mcp.status", br#"{"id":"first"}"#).unwrap())
+                .unwrap();
+        let second_status: Value =
+            serde_json::from_slice(&plugin.call("mcp.status", br#"{"id":"second"}"#).unwrap())
+                .unwrap();
+        assert_eq!(first_status["connected"], json!(false));
+        assert_eq!(second_status["connected"], json!(true));
+
+        // Editing a connected profile's URL drops only its session.
+        plugin
+            .call(
+                "mcp.servers.save",
+                br#"{"id":"second","url":"https://new-second.example/mcp"}"#,
+            )
+            .unwrap();
+        let second_status: Value =
+            serde_json::from_slice(&plugin.call("mcp.status", br#"{"id":"second"}"#).unwrap())
+                .unwrap();
+        assert_eq!(second_status["connected"], json!(false));
+        assert_eq!(
+            second_status["url"],
+            json!("https://new-second.example/mcp")
+        );
+    }
+
+    #[test]
+    fn a_legacy_configured_url_lists_as_the_default_profile() {
+        let mut ctx = TestRecordingContext::new();
+        ctx.capabilities.push(Capability::Secrets);
+        let mut plugin = McpPlugin::<TestRecordingContext>::new(ctx);
+        plugin
+            .call("mcp.configure", br#"{"url":"https://legacy.example/mcp"}"#)
+            .unwrap();
+        let listed: Value =
+            serde_json::from_slice(&plugin.call("mcp.servers.list", b"{}").unwrap()).unwrap();
+        assert_eq!(listed["servers"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["servers"][0]["id"], json!("default"));
+        assert_eq!(listed["servers"][0]["name"], json!("legacy.example"));
+        assert_eq!(
+            listed["servers"][0]["authorization_secret"],
+            json!(AUTHORIZATION_SECRET)
+        );
+    }
+
     /// Test that tools/list can be called after connect and returns tools.
     #[test]
     fn list_tools_returns_tools_after_connect() {
@@ -1175,6 +1993,8 @@ mod tests {
             session_id: Some("session-123".to_string()),
             protocol_version: "2025-11-25".to_string(),
             headers: BTreeMap::new(),
+            authorization_secret: AUTHORIZATION_SECRET.to_string(),
+            cookie_secret: COOKIE_SECRET.to_string(),
         })
         .unwrap();
         ctx.kv_set(SESSION_KEY, session_json.as_bytes()).unwrap();
@@ -1204,6 +2024,8 @@ mod tests {
             session_id: Some("session-123".to_string()),
             protocol_version: "2025-11-25".to_string(),
             headers: BTreeMap::new(),
+            authorization_secret: AUTHORIZATION_SECRET.to_string(),
+            cookie_secret: COOKIE_SECRET.to_string(),
         })
         .unwrap();
         ctx.kv_set(SESSION_KEY, session_json.as_bytes()).unwrap();

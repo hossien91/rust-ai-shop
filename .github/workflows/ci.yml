@@ -341,7 +341,7 @@ jobs:
               --title "Plugin bundles (rolling)" \
               --notes "Runtime-installable WASM plugin bundles for rust-ai-shop. Rebuilt from main on every push; \`catalog-v2.json\` lists the stable-channel UI, core, and plugin packages the Android app installs at runtime (\`catalog.json\` stays for older builds). The APK itself ships no plugins."
           fi
-          gh release upload plugins plugin-dist/stable/* --repo "$GITHUB_REPOSITORY" --clobber
+          bash scripts/publish-release-assets.sh plugins plugin-dist/stable
       - name: Publish dev plugin bundles to the rolling release
         # The same commit's bundles are also published under `plugins-dev` for
         # devices that opt into the dev channel; stable stays on `plugins`.
@@ -357,7 +357,7 @@ jobs:
               --title "Plugin bundles (dev, rolling)" \
               --notes "Development-channel runtime-installable WASM plugin bundles for rust-ai-shop. Rebuilt from main on every push; \`catalog-v2.json\` lists the dev-channel UI, core, and plugin packages, with every package entry tagged \`dev\`. Stable packages are published from the same commit to the \`plugins\` release."
           fi
-          gh release upload plugins-dev plugin-dist/dev/* --repo "$GITHUB_REPOSITORY" --clobber
+          bash scripts/publish-release-assets.sh plugins-dev plugin-dist/dev
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-plugins

@@ -3763,58 +3763,294 @@ function LogsPage() {
 /* ------------------------------------------------------------------ */
 
 /*
- * The MCP page configures the `mcp` client plugin: the server URL and the
- * optional Authorization / Cookie secrets, connect and disconnect, and the
- * tool list the connected server offers. Settings live in plugin KV and the
- * Keystore; this page only mirrors them.
+ * The MCP page manages the saved MCP servers, mirroring the Providers page:
+ * a list of servers with add/edit/enable/disable/delete and per-server
+ * connect/disconnect plus the tool list of connected servers. The plugin
+ * keeps the profiles in its KV and the optional Authorization/Cookie values
+ * in the Keystore; this page only mirrors them.
  */
+function mcpSecretName(serverId, kind) {
+  const safe = String(serverId || "mcp")
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "_")
+    .slice(0, 80);
+  return "mcp_" + (safe || "mcp") + "_" + kind;
+}
+
+function McpServerModal({
+  server,
+  runTool,
+  onClose,
+  onSaved,
+  onDelete,
+}) {
+  const isNew = !server;
+  const draftId = useRef(
+    "mcp-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 7),
+  );
+  const serverId = isNew ? draftId.current : server.id;
+  const authSecret = isNew
+    ? mcpSecretName(serverId, "authorization")
+    : server.authorization_secret || mcpSecretName(serverId, "authorization");
+  const cookieSecret = isNew
+    ? mcpSecretName(serverId, "cookie")
+    : server.cookie_secret || mcpSecretName(serverId, "cookie");
+  const present = (server && server.secret_present) || {};
+  const [name, setName] = useState(server ? server.name || "" : "");
+  const [url, setUrl] = useState(server ? server.url || "" : "");
+  const [authorization, setAuthorization] = useState("");
+  const [cookie, setCookie] = useState("");
+  const [enabled, setEnabled] = useState(
+    server ? server.enabled !== false : true,
+  );
+  const [busy, setBusy] = useState("");
+  const [error, setError] = useState("");
+
+  const save = async () => {
+    if (busy) return;
+    setError("");
+    const cleanName = name.trim();
+    const cleanUrl = url.trim().replace(/\/+$/, "");
+    if (!cleanName) {
+      setError("نام سرور MCP را وارد کنید.");
+      return;
+    }
+    if (!/^https?:\/\//i.test(cleanUrl)) {
+      setError("آدرس سرور MCP باید با http:// یا https:// شروع شود.");
+      return;
+    }
+    const auth = authorization.trim();
+    const cookieValue = cookie.trim();
+    setBusy("save");
+    let payload = null;
+    try {
+      if (auth) saveSecret(authSecret, auth);
+      if (cookieValue) saveSecret(cookieSecret, cookieValue);
+      const response = await runTool(
+        "mcp.servers.save",
+        {
+          id: serverId,
+          name: cleanName,
+          url: cleanUrl,
+          enabled,
+          authorization_secret: authSecret,
+          cookie_secret: cookieSecret,
+        },
+        "mcp",
+      );
+      payload = providerToolResult(response) || {};
+    } catch (caught) {
+      setError(errorMessage(caught));
+      return;
+    } finally {
+      setBusy("");
+    }
+    onSaved(payload, cleanName);
+  };
+
+  return html`
+    <div
+      class="modal-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label=${isNew ? "افزودن سرور MCP" : "ویرایش سرور MCP"}
+      data-testid="mcp-server-modal"
+    >
+      <div class="modal modal-wide provider-modal">
+        <h2 class="modal-title">
+          ${isNew ? "افزودن MCP" : "ویرایش سرور MCP"}
+        </h2>
+        ${error ? html`<div class="error-box">${error}</div>` : null}
+        <div class="field">
+          <label for="mcp-server-name">نام سرور</label>
+          <input
+            id="mcp-server-name"
+            class="input"
+            type="text"
+            placeholder="مثلاً سرور ابزارهای فروشگاه"
+            value=${name}
+            disabled=${!!busy}
+            onInput=${(event) => {
+              setError("");
+              setName(event.currentTarget.value);
+            }}
+          />
+        </div>
+        <div class="field">
+          <label for="mcp-server-url">آدرس سرور MCP</label>
+          <input
+            id="mcp-server-url"
+            class="input"
+            dir="ltr"
+            type="url"
+            placeholder="https://example.com/mcp"
+            value=${url}
+            disabled=${!!busy}
+            onInput=${(event) => {
+              setError("");
+              setUrl(event.currentTarget.value);
+            }}
+          />
+          <span class="hint">
+            نشانی کامل سرور Streamable HTTP، مثلاً
+            <code dir="ltr">https://example.com/mcp</code>
+          </span>
+        </div>
+        <div class="field">
+          <label for="mcp-server-authorization">
+            Authorization (اختیاری)
+          </label>
+          <input
+            id="mcp-server-authorization"
+            class="input"
+            dir="ltr"
+            type="password"
+            autocomplete="off"
+            placeholder=${present.authorization
+              ? "ذخیره‌شده در Keystore؛ برای تغییر مقدار جدید را وارد کنید"
+              : "Bearer … یا Basic …"}
+            value=${authorization}
+            disabled=${!!busy}
+            onInput=${(event) => setAuthorization(event.currentTarget.value)}
+          />
+          <span class="hint">
+            ${present.authorization
+              ? "✓ در Keystore ذخیره شده است"
+              : "هنوز ذخیره نشده است"}
+          </span>
+        </div>
+        <div class="field">
+          <label for="mcp-server-cookie">Cookie (اختیاری)</label>
+          <input
+            id="mcp-server-cookie"
+            class="input"
+            dir="ltr"
+            type="password"
+            autocomplete="off"
+            placeholder=${present.cookie
+              ? "ذخیره‌شده در Keystore؛ برای تغییر مقدار جدید را وارد کنید"
+              : "__test=…"}
+            value=${cookie}
+            disabled=${!!busy}
+            onInput=${(event) => setCookie(event.currentTarget.value)}
+          />
+          <span class="hint">
+            ${present.cookie
+              ? "✓ در Keystore ذخیره شده است"
+              : "هنوز ذخیره نشده است"}
+          </span>
+        </div>
+        <div class="field">
+          <label class="provider-toggle">
+            <input
+              id="mcp-server-enabled"
+              type="checkbox"
+              checked=${enabled}
+              disabled=${!!busy}
+              onChange=${(event) =>
+                setEnabled(event.currentTarget.checked)}
+            />
+            <span>سرور فعال باشد</span>
+          </label>
+          <span class="hint">
+            سرور غیرفعال در فهرست می‌ماند ولی تا فعال‌کردن دوباره قابل اتصال
+            نیست.
+          </span>
+        </div>
+        <div class="row top-gap">
+          <button
+            type="button"
+            class="btn btn-primary grow"
+            disabled=${!!busy}
+            onClick=${save}
+          >
+            ${busy === "save" ? "در حال ذخیره…" : "ذخیرهٔ سرور"}
+          </button>
+          <button
+            type="button"
+            class="btn btn-ghost grow"
+            disabled=${!!busy}
+            onClick=${onClose}
+          >
+            انصراف
+          </button>
+        </div>
+        ${!isNew && onDelete
+          ? html`
+              <div class="row top-gap">
+                <button
+                  type="button"
+                  class="btn btn-danger btn-small"
+                  disabled=${!!busy}
+                  onClick=${() => onDelete(server)}
+                >
+                  حذف سرور
+                </button>
+              </div>
+            `
+          : null}
+      </div>
+    </div>
+  `;
+}
+
 function McpPage() {
   const [plugin, setPlugin] = useState(null);
-  const [values, setValues] = useState({});
-  const [presence, setPresence] = useState({});
-  const [status, setStatus] = useState({
-    configured: false,
-    url: "",
-    connected: false,
-    protocol_version: "",
-  });
-  const [tools, setTools] = useState([]);
-  const [toolsError, setToolsError] = useState("");
+  const [servers, setServers] = useState([]);
+  const [toolsById, setToolsById] = useState({});
+  const [toolErrors, setToolErrors] = useState({});
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
-  const fields = useMemo(() => pluginConfigFields(plugin), [plugin]);
+  const [serverModal, setServerModal] = useState(null);
+  const modalCounter = useRef(0);
+  const confirmDialog = useConfirm();
+  const confirmRef = useRef(confirmDialog.confirm);
+  confirmRef.current = confirmDialog.confirm;
 
-  const applyStatus = useCallback((response) => {
-    const data = providerToolResult(response) || {};
-    if (!data || typeof data !== "object") return;
-    setStatus({
-      configured: Boolean(data.configured),
-      url: typeof data.url === "string" ? data.url : "",
-      connected: Boolean(data.connected),
-      protocol_version:
-        typeof data.protocol_version === "string" ? data.protocol_version : "",
-    });
+  const runTool = useCallback(async (tool, input, target) => {
+    let result = await callTool(tool, input, target);
+    if (result && result.requires_approval) {
+      if (
+        !(await confirmRef.current(
+          "این عملیات نیاز به تأیید دارد. تأیید می‌کنید؟",
+        ))
+      ) {
+        throw new Error("عملیات تأیید نشد.");
+      }
+      result = await callTool(tool, input, target, result.approval);
+    }
+    return result;
   }, []);
 
-  const refreshStatus = useCallback(async () => {
-    const response = await callTool("mcp.status", {}, "mcp");
-    applyStatus(response);
-    return providerToolResult(response) || {};
-  }, [applyStatus]);
+  const applyServers = useCallback((payload) => {
+    if (payload && Array.isArray(payload.servers)) {
+      setServers(payload.servers);
+      return payload.servers;
+    }
+    return null;
+  }, []);
 
-  const refreshTools = useCallback(async () => {
-    setToolsError("");
+  const refreshServers = useCallback(async () => {
+    const response = await callTool("mcp.servers.list", {}, "mcp");
+    return applyServers(providerToolResult(response) || {});
+  }, [applyServers]);
+
+  const refreshTools = useCallback(async (id) => {
+    setToolErrors((previous) => ({ ...previous, [id]: "" }));
     try {
-      const response = await callTool("mcp.tools.list", {}, "mcp");
+      const response = await callTool("mcp.tools.list", { id }, "mcp");
       const data = providerToolResult(response) || {};
       const list = Array.isArray(data.tools) ? data.tools : [];
-      setTools(list);
+      setToolsById((previous) => ({ ...previous, [id]: list }));
       return list;
     } catch (caught) {
-      setTools([]);
-      setToolsError(errorMessage(caught));
+      setToolErrors((previous) => ({
+        ...previous,
+        [id]: errorMessage(caught),
+      }));
+      setToolsById((previous) => ({ ...previous, [id]: [] }));
       return null;
     }
   }, []);
@@ -3827,7 +4063,25 @@ function McpPage() {
         const data = await api("/plugins");
         const body = (data && data.result) || {};
         const list = Array.isArray(body) ? body : body.plugins || [];
-        if (!cancelled) setPlugin(list.find((item) => item.id === "mcp") || null);
+        const found = list.find((item) => item.id === "mcp") || null;
+        if (cancelled) return;
+        setPlugin(found);
+        if (
+          found &&
+          found.enabled !== false &&
+          (!found.status || found.status === "loaded")
+        ) {
+          const response = await callTool("mcp.servers.list", {}, "mcp");
+          if (cancelled) return;
+          const payload = providerToolResult(response) || {};
+          const items = Array.isArray(payload.servers) ? payload.servers : [];
+          setServers(items);
+          for (const item of items) {
+            if (item && item.connected) {
+              await refreshTools(item.id);
+            }
+          }
+        }
       } catch (caught) {
         if (!cancelled) setError(errorMessage(caught));
       } finally {
@@ -3837,7 +4091,7 @@ function McpPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshTools]);
 
   const mcpReady = Boolean(
     plugin &&
@@ -3845,129 +4099,115 @@ function McpPage() {
       (!plugin.status || plugin.status === "loaded"),
   );
 
-  useEffect(() => {
-    let cancelled = false;
-    setValues({});
-    setPresence({});
-    setTools([]);
-    setToolsError("");
+  const openNewServer = () => {
+    modalCounter.current += 1;
     setError("");
     setNotice("");
-    setStatus({
-      configured: false,
-      url: "",
-      connected: false,
-      protocol_version: "",
+    setServerModal({ key: "new-" + modalCounter.current, server: null });
+  };
+
+  const openEditServer = (server) => {
+    modalCounter.current += 1;
+    setError("");
+    setNotice("");
+    setServerModal({
+      key: "edit-" + server.id + "-" + modalCounter.current,
+      server,
     });
-    if (!plugin || !mcpReady) return undefined;
+  };
 
-    const foundFields = pluginConfigFields(plugin);
-    const defaults = {};
-    const initialPresence = {};
-    for (const field of foundFields) {
-      if (fieldKind(field) === "secret") {
-        initialPresence[field.key] = hasSecret(field.key);
-      } else {
-        defaults[field.key] = fieldDefaultValue(field);
-      }
+  const closeModal = () => setServerModal(null);
+
+  const handleSaved = (payload, savedName) => {
+    const applied = applyServers(payload);
+    if (!applied) {
+      refreshServers().catch((caught) => setError(errorMessage(caught)));
     }
-    setValues(defaults);
-    setPresence(initialPresence);
+    setServerModal(null);
+    setNotice("سرور MCP ذخیره شد: " + savedName);
+  };
 
-    (async () => {
-      const config = (plugin && plugin.config) || {};
-      if (config.read_tool) {
-        try {
-          const response = await callTool(config.read_tool, {}, "mcp");
-          if (cancelled) return;
-          const data = providerToolResult(response) || {};
-          if (data && typeof data === "object") {
-            setValues((previous) => {
-              const next = { ...previous };
-              for (const field of foundFields) {
-                if (fieldKind(field) === "secret") continue;
-                const value = data[field.key];
-                if (value === undefined || value === null) continue;
-                next[field.key] = String(value);
-              }
-              return next;
-            });
-          }
-        } catch (_) {
-          /* keep the declared defaults when the read tool is unavailable */
-        }
-      }
-      if (cancelled) return;
+  const removeServer = useCallback(
+    async (server) => {
+      const approved = await confirmDialog.confirm(
+        "سرور «" + (server.name || server.id) + "» حذف شود؟",
+      );
+      if (!approved) return false;
+      setBusy("delete:" + server.id);
+      setError("");
+      setNotice("");
       try {
-        const current = await refreshStatus();
-        if (cancelled) return;
-        if (current.connected) await refreshTools();
+        const response = await runTool(
+          "mcp.servers.delete",
+          { id: server.id },
+          "mcp",
+        );
+        const applied = applyServers(providerToolResult(response));
+        if (!applied) await refreshServers();
+        setServerModal(null);
+        setToolsById((previous) => {
+          const next = { ...previous };
+          delete next[server.id];
+          return next;
+        });
+        setNotice("سرور MCP حذف شد: " + (server.name || server.id));
+        return true;
       } catch (caught) {
-        if (!cancelled) setError(errorMessage(caught));
+        setError(errorMessage(caught));
+        return false;
+      } finally {
+        setBusy("");
       }
-    })();
+    },
+    [applyServers, confirmDialog, refreshServers, runTool],
+  );
 
-    return () => {
-      cancelled = true;
-    };
-  }, [plugin, mcpReady, refreshStatus, refreshTools]);
-
-  const setValue = (key, value) =>
-    setValues((previous) => ({ ...previous, [key]: value }));
-
-  const saveAndConnect = async () => {
-    setBusy("connect");
+  const toggleServer = async (server) => {
+    if (busy) return;
+    const enabled = !(server.enabled !== false);
+    setBusy("toggle:" + server.id);
     setError("");
     setNotice("");
-    setToolsError("");
     try {
-      const input = {};
-      const secrets = [];
-      for (const field of fields) {
-        const raw = values[field.key];
-        const kind = fieldKind(field);
-        if (kind === "secret") {
-          const secret = (raw || "").trim();
-          if (secret) secrets.push([field.key, secret]);
-          continue;
-        }
-        const text = raw === undefined || raw === null ? "" : String(raw).trim();
-        if (text === "") {
-          if (field.required) {
-            throw new Error("مقدار «" + field.label + "» الزامی است.");
-          }
-          continue;
-        }
-        input[field.key] = text;
-      }
-      const config = (plugin && plugin.config) || {};
-      const saveTool = config.tool || "mcp.configure";
-      if (Object.keys(input).length > 0) {
-        await callTool(saveTool, input, "mcp");
-      }
-      for (const [name, value] of secrets) saveSecret(name, value);
-      if (secrets.length > 0) {
-        setValues((previous) => {
+      const response = await runTool(
+        "mcp.servers.setEnabled",
+        { id: server.id, enabled },
+        "mcp",
+      );
+      const applied = applyServers(providerToolResult(response));
+      if (!applied) await refreshServers();
+      if (!enabled) {
+        setToolsById((previous) => {
           const next = { ...previous };
-          for (const field of fields) {
-            if (fieldKind(field) === "secret") next[field.key] = "";
-          }
-          return next;
-        });
-        setPresence((previous) => {
-          const next = { ...previous };
-          for (const [name] of secrets) next[name] = true;
+          delete next[server.id];
           return next;
         });
       }
-      await callTool("mcp.connect", {}, "mcp");
-      await refreshStatus();
-      setNotice("اتصال برقرار شد.");
-      await refreshTools();
+      setNotice(
+        (enabled ? "سرور فعال شد: " : "سرور غیرفعال شد: ") +
+          (server.name || server.id),
+      );
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setBusy("");
+    }
+  };
+
+  const connectServer = async (server) => {
+    if (busy) return;
+    setBusy("connect:" + server.id);
+    setError("");
+    setNotice("");
+    try {
+      await runTool("mcp.connect", { id: server.id }, "mcp");
+      await refreshServers();
+      await refreshTools(server.id);
+      setNotice("اتصال برقرار شد: " + (server.name || server.id));
     } catch (caught) {
       setError(errorMessage(caught));
       try {
-        await refreshStatus();
+        await refreshServers();
       } catch (_) {
         /* keep the connect error visible */
       }
@@ -3976,16 +4216,20 @@ function McpPage() {
     }
   };
 
-  const disconnect = async () => {
-    setBusy("disconnect");
+  const disconnectServer = async (server) => {
+    if (busy) return;
+    setBusy("disconnect:" + server.id);
     setError("");
     setNotice("");
     try {
-      await callTool("mcp.disconnect", {}, "mcp");
-      await refreshStatus();
-      setTools([]);
-      setToolsError("");
-      setNotice("اتصال قطع شد.");
+      await runTool("mcp.disconnect", { id: server.id }, "mcp");
+      await refreshServers();
+      setToolsById((previous) => {
+        const next = { ...previous };
+        delete next[server.id];
+        return next;
+      });
+      setNotice("اتصال قطع شد: " + (server.name || server.id));
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -3993,11 +4237,13 @@ function McpPage() {
     }
   };
 
-  const reloadTools = async () => {
-    setBusy("tools");
+  const reloadTools = async (server) => {
+    if (busy) return;
+    setBusy("tools:" + server.id);
+    setError("");
     setNotice("");
     try {
-      const list = await refreshTools();
+      const list = await refreshTools(server.id);
       if (list) {
         setNotice(
           list.length > 0
@@ -4011,179 +4257,237 @@ function McpPage() {
   };
 
   return html`
-    <div class="stack" data-testid="mcp-page">
-      <section class="card stack">
+    <div class="stack provider-page" data-testid="mcp-page">
+      ${notice ? html`<div class="notice">${notice}</div>` : null}
+      ${error ? html`<div class="error-box">${error}</div>` : null}
+      ${!loading && !error && !mcpReady
+        ? html`
+            <div class="warn-box">
+              پلاگین «mcp» فعال یا بارگذاری نشده است. برای مدیریت سرورها ابتدا
+              آن را از بخش «پلاگین‌ها» نصب و فعال کنید.
+            </div>
+          `
+        : null}
+
+      <section class="card">
         <div class="row-between">
-          <div>
+          <div class="provider-intro">
             <h2>MCP</h2>
-            <span class="hint">
-              اتصال به سرور Model Context Protocol و ابزارهای آن
-            </span>
+            <p class="muted">
+              سرورهای Model Context Protocol را مدیریت کنید؛ هر سرور می‌تواند
+              جداگانه فعال، متصل و دارای ابزارهای مخصوص خود باشد.
+            </p>
           </div>
-          <span class=${"badge " + (status.connected ? "ok" : "")}>
-            ${status.connected ? "متصل" : "قطع"}
-          </span>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled=${!mcpReady || !!busy || loading}
+            onClick=${openNewServer}
+          >
+            افزودن MCP
+          </button>
         </div>
-        ${loading
-          ? html`<p class="muted">در حال بررسی پلاگین MCP…</p>`
-          : !plugin
-            ? html`<p class="muted">
-                پلاگین MCP نصب یا فعال نیست. آن را از بخش «پلاگین‌ها» نصب و
-                فعال کنید.
-              </p>`
-            : !mcpReady
-              ? html`<div class="warn-box">
-                  پلاگین MCP نصب است ولی بارگذاری نشده است؛ ابتدا آن را فعال
-                  کنید.
-                </div>`
-              : null}
-        ${!mcpReady && error
-          ? html`<div class="error-box">${error}</div>`
-          : null}
       </section>
 
-      ${!loading && plugin && mcpReady
-        ? html`
-            <section class="card stack">
-              <h2>تنظیمات سرور</h2>
-              ${notice ? html`<div class="notice">${notice}</div>` : null}
-              ${error ? html`<div class="error-box">${error}</div>` : null}
-              ${fields.length === 0
-                ? html`<p class="muted">
-                    این نسخهٔ پلاگین MCP فیلد تنظیماتی اعلام نکرده است.
-                  </p>`
-                : fields.map((field) => {
-                    const id = "mcp-" + field.key;
-                    const kind = fieldKind(field);
-                    const isSecret = kind === "secret";
-                    return html`
-                      <div class="field" key=${field.key}>
-                        <label for=${id}>
-                          ${field.label}${field.required ? " *" : ""}
-                        </label>
-                        ${kind === "boolean"
-                          ? html`<input
-                              id=${id}
-                              type="checkbox"
-                              checked=${Boolean(values[field.key])}
-                              disabled=${!!busy}
-                              onChange=${(event) =>
-                                setValue(
-                                  field.key,
-                                  event.currentTarget.checked,
-                                )}
-                            />`
-                          : html`<input
-                              id=${id}
-                              class="input"
-                              dir="ltr"
-                              type=${isSecret
-                                ? "password"
-                                : kind === "number"
-                                  ? "number"
-                                  : "text"}
-                              autocomplete="off"
-                              disabled=${!!busy}
-                              value=${values[field.key] ?? ""}
-                              placeholder=${isSecret && presence[field.key]
-                                ? "ذخیره شده — برای تغییر مقدار جدید وارد کنید"
-                                : field.default === undefined ||
-                                    field.default === null ||
-                                    typeof field.default === "object"
-                                  ? ""
-                                  : String(field.default)}
-                              onInput=${(event) =>
-                                setValue(field.key, event.currentTarget.value)}
-                            />`}
-                        ${field.hint
-                          ? html`<span class="hint">${field.hint}</span>`
-                          : null}
-                        ${isSecret
-                          ? html`<span class="hint">
-                              ${presence[field.key]
-                                ? "✓ در Keystore ذخیره شده است"
-                                : "هنوز ذخیره نشده است"}
-                            </span>`
-                          : null}
-                      </div>
-                    `;
-                  })}
-              <div class="row">
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  disabled=${!!busy}
-                  onClick=${saveAndConnect}
-                >
-                  ${busy === "connect"
-                    ? "در حال اتصال…"
-                    : status.connected
-                      ? "ذخیره و اتصال دوباره"
-                      : "ذخیره و اتصال"}
-                </button>
-                ${status.connected
-                  ? html`<button
-                      type="button"
-                      class="btn btn-ghost"
-                      disabled=${!!busy}
-                      onClick=${disconnect}
-                    >
-                      ${busy === "disconnect" ? "در حال قطع…" : "قطع اتصال"}
-                    </button>`
-                  : null}
+      <div class="provider-list" data-testid="mcp-list">
+        ${loading
+          ? html`
+              <div class="card">
+                <p class="muted">در حال بارگذاری سرورهای MCP…</p>
               </div>
-            </section>
-
-            ${status.connected
-              ? html`
-                  <section class="card stack" data-testid="mcp-tools">
-                    <div class="row-between">
-                      <div>
-                        <h2>ابزارهای سرور</h2>
-                        <span class="hint" dir="ltr">${status.url}</span>
-                        ${status.protocol_version
-                          ? html`<span class="hint" dir="ltr">
-                              پروتکل ${status.protocol_version}
-                            </span>`
-                          : null}
-                      </div>
-                      <button
-                        type="button"
-                        class="btn btn-small"
-                        disabled=${!!busy}
-                        onClick=${reloadTools}
-                      >
-                        ${busy === "tools" ? "در حال دریافت…" : "به‌روزرسانی"}
-                      </button>
+            `
+          : servers.map((server) => {
+              const enabled = server.enabled !== false;
+              const connected = Boolean(server.connected);
+              const present = server.secret_present || {};
+              const tools = toolsById[server.id];
+              const toolsError = toolErrors[server.id] || "";
+              return html`
+                <section
+                  class="card stack provider-card"
+                  key=${server.id}
+                  data-server-id=${server.id}
+                >
+                  <div class="row-between">
+                    <div class="provider-heading">
+                      <h2>${server.name || "بدون نام"}</h2>
+                      <span class="muted provider-url" dir="ltr">
+                        ${server.url}
+                      </span>
                     </div>
-                    ${toolsError
-                      ? html`<div class="error-box">${toolsError}</div>`
+                    <div class="row">
+                      <span class="badge ${enabled ? "ok" : "failed"}">
+                        ${enabled ? "فعال" : "غیرفعال"}
+                      </span>
+                      <span class="badge ${connected ? "ok" : ""}">
+                        ${connected ? "متصل" : "قطع"}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="provider-meta">
+                    <span>
+                      Authorization:
+                      ${present.authorization ? "ذخیره‌شده" : "ذخیره‌نشده"}
+                    </span>
+                    <span>
+                      Cookie:
+                      ${present.cookie ? "ذخیره‌شده" : "ذخیره‌نشده"}
+                    </span>
+                    ${connected && server.protocol_version
+                      ? html`
+                          <span>
+                            پروتکل:
+                            <span dir="ltr">${server.protocol_version}</span>
+                          </span>
+                        `
                       : null}
-                    ${tools.length === 0 && !toolsError
-                      ? html`<p class="muted">
-                          هنوز ابزاری نمایش داده نشده است؛ «به‌روزرسانی» را
-                          بزنید.
-                        </p>`
-                      : null}
-                    ${tools.map(
-                      (tool, index) => html`
-                        <div
-                          class="mcp-tool"
-                          key=${(tool && tool.name) || "tool-" + index}
+                  </div>
+                  <div class="provider-actions">
+                    <button
+                      type="button"
+                      class="btn btn-small btn-primary"
+                      disabled=${!!busy}
+                      onClick=${() => openEditServer(server)}
+                    >
+                      تنظیمات
+                    </button>
+                    ${connected
+                      ? html`
+                          <button
+                            type="button"
+                            class="btn btn-small"
+                            disabled=${!!busy}
+                            onClick=${() => disconnectServer(server)}
+                          >
+                            ${busy === "disconnect:" + server.id
+                              ? "در حال قطع…"
+                              : "قطع اتصال"}
+                          </button>
+                        `
+                      : html`
+                          <button
+                            type="button"
+                            class="btn btn-small btn-primary"
+                            disabled=${!enabled || !!busy}
+                            onClick=${() => connectServer(server)}
+                          >
+                            ${busy === "connect:" + server.id
+                              ? "در حال اتصال…"
+                              : "اتصال"}
+                          </button>
+                        `}
+                    <button
+                      type="button"
+                      class="btn btn-small"
+                      disabled=${!!busy}
+                      onClick=${() => toggleServer(server)}
+                    >
+                      ${busy === "toggle:" + server.id
+                        ? "در حال تغییر…"
+                        : enabled
+                          ? "غیرفعال کردن"
+                          : "فعال کردن"}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-small btn-danger"
+                      disabled=${!!busy}
+                      onClick=${() => removeServer(server)}
+                    >
+                      ${busy === "delete:" + server.id
+                        ? "در حال حذف…"
+                        : "حذف"}
+                    </button>
+                  </div>
+                  ${connected
+                    ? html`
+                        <section
+                          class="stack"
+                          data-testid="mcp-tools"
+                          data-server-id=${server.id}
                         >
-                          <strong dir="ltr">
-                            ${(tool && tool.name) || "بی‌نام"}
-                          </strong>
-                          ${tool && tool.description
-                            ? html`<span class="hint">${tool.description}</span>`
+                          <div class="row-between">
+                            <h3>ابزارهای سرور</h3>
+                            <button
+                              type="button"
+                              class="btn btn-small"
+                              disabled=${!!busy}
+                              onClick=${() => reloadTools(server)}
+                            >
+                              ${busy === "tools:" + server.id
+                                ? "در حال دریافت…"
+                                : "به‌روزرسانی"}
+                            </button>
+                          </div>
+                          ${toolsError
+                            ? html`<div class="error-box">${toolsError}</div>`
                             : null}
-                        </div>
-                      `,
-                    )}
-                  </section>
-                `
-              : null}
+                          ${tools === undefined && !toolsError
+                            ? html`<p class="muted">
+                                در حال دریافت ابزارهای سرور…
+                              </p>`
+                            : null}
+                          ${Array.isArray(tools) && tools.length === 0
+                            ? html`<p class="muted">
+                                این سرور ابزاری برنگرداند.
+                              </p>`
+                            : null}
+                          ${Array.isArray(tools)
+                            ? tools.map(
+                                (tool, index) => html`
+                                  <div
+                                    class="mcp-tool"
+                                    key=${(tool && tool.name) ||
+                                    "tool-" + index}
+                                  >
+                                    <strong dir="ltr">
+                                      ${(tool && tool.name) || "بی‌نام"}
+                                    </strong>
+                                    ${tool && tool.description
+                                      ? html`<span class="hint">
+                                          ${tool.description}
+                                        </span>`
+                                      : null}
+                                  </div>
+                                `,
+                              )
+                            : null}
+                        </section>
+                      `
+                    : null}
+                </section>
+              `;
+            })}
+
+        ${!loading && servers.length === 0 && mcpReady
+          ? html`
+              <div class="card">
+                <p class="muted">
+                  هنوز سرور MCP ثبت نشده است. با «افزودن MCP» اولین سرور را
+                  اضافه کنید.
+                </p>
+              </div>
+            `
+          : null}
+      </div>
+
+      ${serverModal
+        ? html`
+            <${McpServerModal}
+              key=${serverModal.key}
+              server=${serverModal.server}
+              runTool=${runTool}
+              onClose=${closeModal}
+              onSaved=${handleSaved}
+              onDelete=${removeServer}
+            />
           `
+        : null}
+      ${confirmDialog.pending
+        ? html`<${ConfirmDialog}
+            message=${confirmDialog.pending}
+            onDecide=${confirmDialog.decide}
+          />`
         : null}
     </div>
   `;

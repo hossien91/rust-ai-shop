@@ -1,13 +1,15 @@
-# MCP client: connects to one MCP server over Streamable HTTP and exposes
-# its tools. The server URL is chosen on the MCP page, so `http:*` grants
-# every host; the optional Authorization / Cookie headers are Keystore secrets.
+# MCP client: manages multiple MCP servers over Streamable HTTP and exposes
+# the tools of each connected server. Server URLs are chosen on the MCP page,
+# so `http:*` grants every host; the optional Authorization / Cookie headers
+# live in per-server Keystore entries.
 id = "mcp"
 name = "MCP client"
-version = "0.1.1"
+version = "0.2.0"
 capabilities = ["log", "kv", "secrets", "http:*"]
 
-# Settings shown on the MCP page and the generic plugin detail page.
-# `mcp.configure` saves the URL; `mcp.settings` reads it back (never secrets).
+# The MCP page drives the multi-server tools (`mcp.servers.*`); the generic
+# plugin detail page still uses this single-server form, which saves the
+# legacy default URL through `mcp.configure` (never secrets).
 config_tool = "mcp.configure"
 config_read_tool = "mcp.settings"
 
