@@ -11,6 +11,29 @@ import htm from "./vendor/htm.module.js";
 const html = htm.bind(h);
 const TOKEN_KEY = "aishop.token";
 const MODEL_KEY = "aishop.model";
+const SESSIONS_KEY = "aishop.sessions.v1";
+const SKILLS_KEY = "aishop.skills.v1";
+const ACTIVE_SESSIONS_KEY = "aishop.activeSessions.v1";
+const SESSION_TITLE = "نشست جدید";
+
+const AGENT_MODES = {
+  chat: {
+    label: "چت",
+    greeting: "سلام! در بخش چت چه کمکی می‌توانم بکنم؟",
+    placeholder: "پیام خود را در بخش چت بنویسید…",
+  },
+  assistant: {
+    label: "دستیار",
+    greeting: "سلام! من دستیار فروشگاه هستم. چه کاری برایتان انجام دهم؟",
+    placeholder: "چه کاری برای فروشگاه انجام دهم؟",
+  },
+};
+
+// Both tabs run through the same chat endpoint (`/v1/chat/completions`); the
+// only difference is the greeting and which skill set is injected as the
+// system message. A skill belongs to exactly one of "chat" or "assistant".
+const CHAT_BASE_PROMPT =
+  "شما دستیار هوشمند فروشگاه هستید. پاسخ‌ها را دقیق، مفید و به زبان کاربر بنویسید.";
 
 /* ------------------------------------------------------------------ */
 /* Token and HTTP helpers                                              */
@@ -182,6 +205,327 @@ function orderCustomer(order) {
 }
 
 /* ------------------------------------------------------------------ */
+/* Icons and local state helpers                                       */
+/* ------------------------------------------------------------------ */
+
+const ICONS = {
+  menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+  more:
+    '<circle cx="12" cy="5" r="1.7" fill="currentColor" stroke="none"/>' +
+    '<circle cx="12" cy="12" r="1.7" fill="currentColor" stroke="none"/>' +
+    '<circle cx="12" cy="19" r="1.7" fill="currentColor" stroke="none"/>',
+  close: '<path d="M6 6l12 12M18 6L6 18"/>',
+  plus: '<path d="M12 5v14M5 12h14"/>',
+  check: '<path d="M5 13l4 4L19 7"/>',
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
+  send: '<path d="M21 3L10 14M21 3l-7 18-4-7-7-4 18-7z"/>',
+  stop: '<rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" stroke="none"/>',
+  paperclip:
+    '<path d="M21 11.5l-8.8 8.8a5 5 0 0 1-7.1-7.1l9.2-9.2a3.3 3.3 0 0 1 4.7 4.7l-9.2 9.2a1.7 1.7 0 0 1-2.4-2.4l8.5-8.5"/>',
+  image:
+    '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="M21 15l-5-5L5 20"/>',
+  shield:
+    '<path d="M12 3l7 3v6c0 4.5-3 7.5-7 9-4-1.5-7-4.5-7-9V6l7-3z"/><path d="M9 12l2 2 4-4"/>',
+  activity: '<path d="M3 12h4l2.5-7 4 14 2.5-7h5"/>',
+  pencil: '<path d="M4 20h4L19 9l-4-4L4 16v4z"/><path d="M14 6l4 4"/>',
+  trash:
+    '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"/>',
+  "chevron-down": '<path d="M6 9l6 6 6-6"/>',
+  "chevron-left": '<path d="M15 6l-6 6 6 6"/>',
+  chat: '<path d="M21 12a8 8 0 0 1-8 8H5l-2 2V12a8 8 0 0 1 8-8h2a8 8 0 0 1 8 8z"/>',
+  store:
+    '<path d="M4 9l1.5-5h13L20 9M5 9v11h14V9M9 20v-6h6v6"/><path d="M4 9h16"/>',
+  assistant:
+    '<path d="M12 3v3M7 6h10a3 3 0 0 1 3 3v6a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V9a3 3 0 0 1 3-3z"/><path d="M9 11h.01M15 11h.01M9 15h6"/>',
+  server:
+    '<rect x="4" y="5" width="16" height="6" rx="1.5"/><rect x="4" y="13" width="16" height="6" rx="1.5"/><path d="M8 8h.01M8 16h.01"/>',
+  plugins:
+    '<path d="M10 3a2 2 0 0 1 4 0v2h3a1 1 0 0 1 1 1v3h2a2 2 0 0 1 0 4h-2v3a1 1 0 0 1-1 1h-3v-2a2 2 0 0 0-4 0v2H6a1 1 0 0 1-1-1v-3H3a2 2 0 0 1 0-4h2V6a1 1 0 0 1 1-1h4V3z"/>',
+  skills:
+    '<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3z"/><path d="M19 15l.8 2.2L22 18l-2.2.8L19 21l-.8-2.2L16 18l2.2-.8L19 15z"/>',
+  settings:
+    '<path d="M4 6h16M4 12h16M4 18h16M8 4v4M16 10v4M8 16v4"/>',
+  package:
+    '<path d="M21 8l-9-5-9 5 9 5 9-5zM3 8v8l9 5 9-5V8M12 13v8"/>',
+  folder:
+    '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>',
+  file: '<path d="M6 3h8l4 4v14H6zM14 3v4h4"/>',
+  sessions:
+    '<path d="M8 6h12M8 12h12M8 18h12"/><path d="M4 6h.01M4 12h.01M4 18h.01"/>',
+};
+
+function Icon({ name, size = 20, className = "" }) {
+  return html`<svg
+    class=${"icon" + (className ? " " + className : "")}
+    width=${size}
+    height=${size}
+    viewBox="0 0 24 24"
+    fill="none"
+    stroke="currentColor"
+    stroke-width="1.8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    aria-hidden="true"
+    dangerouslySetInnerHTML=${{ __html: ICONS[name] || "" }}
+  ></svg>`;
+}
+
+function uniqueId(prefix) {
+  const random =
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID().slice(0, 8)
+      : Math.random().toString(36).slice(2, 10);
+  return prefix + "-" + Date.now().toString(36) + "-" + random;
+}
+
+function readStoredJson(key, fallback) {
+  try {
+    const raw = window.localStorage.getItem(key);
+    if (!raw) return fallback;
+    const value = JSON.parse(raw);
+    return value === null || value === undefined ? fallback : value;
+  } catch (_) {
+    return fallback;
+  }
+}
+
+function writeStoredJson(key, value) {
+  try {
+    window.localStorage.setItem(key, JSON.stringify(value));
+  } catch (_) {
+    /* storage may be full or unavailable; the in-memory state still works */
+  }
+}
+
+function makeDefaultSession(mode) {
+  return {
+    id: uniqueId("session"),
+    mode,
+    title: SESSION_TITLE,
+    messages: [],
+    updatedAt: Date.now(),
+  };
+}
+
+function normalizeUsage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const prompt = Number(raw.prompt_tokens);
+  const completion = Number(raw.completion_tokens);
+  const total = Number(raw.total_tokens);
+  if (![prompt, completion, total].some(Number.isFinite)) return null;
+  const promptTokens = Number.isFinite(prompt) ? Math.max(0, prompt) : 0;
+  const completionTokens = Number.isFinite(completion)
+    ? Math.max(0, completion)
+    : 0;
+  return {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: Number.isFinite(total)
+      ? Math.max(0, total)
+      : promptTokens + completionTokens,
+  };
+}
+
+function normalizeAttachment(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const name = typeof raw.name === "string" ? raw.name.trim() : "";
+  if (!name) return null;
+  const id =
+    typeof raw.id === "string" && raw.id.trim() ? raw.id : uniqueId("att");
+  if (raw.kind === "image") {
+    if (
+      typeof raw.dataUrl !== "string" ||
+      !raw.dataUrl.startsWith("data:image/")
+    ) {
+      return null;
+    }
+    return { id, kind: "image", name, dataUrl: raw.dataUrl };
+  }
+  if (typeof raw.content !== "string") return null;
+  return { id, kind: "file", name, content: raw.content };
+}
+
+function normalizeMessage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if (raw.role !== "user" && raw.role !== "assistant") return null;
+  const message = {
+    role: raw.role,
+    content: String(raw.content == null ? "" : raw.content),
+  };
+  if (Array.isArray(raw.calls)) message.calls = raw.calls;
+  if (raw.meta) message.meta = String(raw.meta);
+  if (raw.error) message.error = true;
+  const usage = normalizeUsage(raw.usage);
+  if (usage) message.usage = usage;
+  const attachments = Array.isArray(raw.attachments)
+    ? raw.attachments.map(normalizeAttachment).filter(Boolean)
+    : [];
+  if (attachments.length > 0) message.attachments = attachments;
+  return message;
+}
+
+function normalizeSession(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  if (typeof raw.id !== "string" || !raw.id.trim()) return null;
+  const mode = raw.mode === "assistant" ? "assistant" : "chat";
+  const messages = Array.isArray(raw.messages)
+    ? raw.messages.map(normalizeMessage).filter(Boolean)
+    : [];
+  return {
+    id: raw.id,
+    mode,
+    title:
+      typeof raw.title === "string" && raw.title.trim()
+        ? raw.title.trim()
+        : SESSION_TITLE,
+    messages,
+    updatedAt: Number(raw.updatedAt) || Date.now(),
+  };
+}
+
+function loadSessions() {
+  const stored = readStoredJson(SESSIONS_KEY, []);
+  const sessions = Array.isArray(stored)
+    ? stored.map(normalizeSession).filter(Boolean)
+    : [];
+  for (const mode of ["chat", "assistant"]) {
+    if (!sessions.some((session) => session.mode === mode)) {
+      sessions.push(makeDefaultSession(mode));
+    }
+  }
+  return sessions;
+}
+
+function loadActiveSessions() {
+  const stored = readStoredJson(ACTIVE_SESSIONS_KEY, {});
+  const active = { chat: "", assistant: "" };
+  for (const mode of ["chat", "assistant"]) {
+    if (stored && typeof stored[mode] === "string") active[mode] = stored[mode];
+  }
+  return active;
+}
+
+function loadSkills() {
+  const stored = readStoredJson(SKILLS_KEY, []);
+  if (!Array.isArray(stored)) return [];
+  return stored
+    .map((raw) => {
+      if (
+        !raw ||
+        typeof raw !== "object" ||
+        typeof raw.id !== "string" ||
+        !raw.id.trim()
+      ) {
+        return null;
+      }
+      const name = typeof raw.name === "string" ? raw.name.trim() : "";
+      const content = typeof raw.content === "string" ? raw.content : "";
+      if (!name || !content.trim()) return null;
+      return {
+        id: raw.id,
+        scope: raw.scope === "assistant" ? "assistant" : "chat",
+        name,
+        content,
+        enabled: raw.enabled !== false,
+        updatedAt: Number(raw.updatedAt) || Date.now(),
+      };
+    })
+    .filter(Boolean);
+}
+
+function buildChatSystemPrompt(mode, skills) {
+  const config = AGENT_MODES[mode] || AGENT_MODES.chat;
+  const active = (Array.isArray(skills) ? skills : []).filter(
+    (skill) =>
+      skill &&
+      skill.enabled !== false &&
+      skill.scope === mode &&
+      String(skill.name || "").trim() &&
+      String(skill.content || "").trim(),
+  );
+  if (active.length === 0) return CHAT_BASE_PROMPT;
+  return (
+    CHAT_BASE_PROMPT +
+    "\n\nمهارت‌های فعال بخش «" +
+    config.label +
+    "» (فقط در همین بخش استفاده شوند):\n\n" +
+    active
+      .map(
+        (skill) =>
+          "### " +
+          String(skill.name).trim() +
+          "\n" +
+          String(skill.content).trim(),
+      )
+      .join("\n\n")
+  );
+}
+
+// The provider plugin accepts one text string per message, so attachments are
+// folded into the user message before the request leaves the UI.
+function messageForRequest(message) {
+  const content = typeof message.content === "string" ? message.content : "";
+  const attachments = Array.isArray(message.attachments)
+    ? message.attachments
+    : [];
+  if (attachments.length === 0) {
+    return { role: message.role, content };
+  }
+  const parts = [];
+  if (content.trim()) parts.push(content.trim());
+  for (const attachment of attachments) {
+    if (attachment.kind === "file") {
+      parts.push(
+        "[محتوای فایل پیوست «" +
+          attachment.name +
+          "»]\n" +
+          String(attachment.content == null ? "" : attachment.content),
+      );
+    } else if (attachment.kind === "image") {
+      parts.push(
+        "[تصویر پیوست «" +
+          attachment.name +
+          "» — مدل متنی فعلی محتوای تصویر را نمی‌بیند.]",
+      );
+    }
+  }
+  return { role: message.role, content: parts.join("\n\n") };
+}
+
+async function copyText(text) {
+  try {
+    if (
+      typeof navigator !== "undefined" &&
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function"
+    ) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (_) {
+    /* fall back to the selection based copy below */
+  }
+  let area = null;
+  try {
+    area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const ok = document.execCommand("copy");
+    if (area.parentNode) area.parentNode.removeChild(area);
+    return ok;
+  } catch (_) {
+    if (area && area.parentNode) area.parentNode.removeChild(area);
+    return false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Approval gate                                                       */
 /* ------------------------------------------------------------------ */
 
@@ -305,24 +649,85 @@ function useConfirm() {
 /* Chat                                                                */
 /* ------------------------------------------------------------------ */
 
-function ChatPage({ model, models, onModel }) {
-  const [messages, setMessages] = useState(() => [
-    {
-      role: "assistant",
-      content: "سلام! من دستیار فروشگاه هستم. چه کاری برایتان انجام دهم؟",
-    },
-  ]);
+function ChatPage({
+  mode,
+  session,
+  skills,
+  model,
+  models,
+  onModel,
+  onMessagesChange,
+}) {
+  const config = AGENT_MODES[mode] || AGENT_MODES.chat;
+  const messages =
+    (session && Array.isArray(session.messages) && session.messages) || [];
   const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState([]);
+  const [openMenu, setOpenMenu] = useState("");
+  const [access, setAccess] = useState("ask");
+  const [accessBusy, setAccessBusy] = useState("");
+  const [accessError, setAccessError] = useState("");
+  const [copiedKey, setCopiedKey] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const logRef = useRef(null);
+  const toolbarRef = useRef(null);
+  const fileInputRef = useRef(null);
+  const imageInputRef = useRef(null);
   const abortRef = useRef(null);
+  const copyTimerRef = useRef(null);
 
   useEffect(() => {
     if (logRef.current) {
       logRef.current.scrollTop = logRef.current.scrollHeight;
     }
   }, [messages, busy]);
+
+  useEffect(
+    () => () => {
+      if (abortRef.current) {
+        abortRef.current.abort();
+        abortRef.current = null;
+      }
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!openMenu) return undefined;
+    const onPointerDown = (event) => {
+      if (toolbarRef.current && !toolbarRef.current.contains(event.target)) {
+        setOpenMenu("");
+      }
+    };
+    const onKeyDown = (event) => {
+      if (event.key === "Escape") setOpenMenu("");
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [openMenu]);
+
+  useEffect(() => {
+    if (openMenu !== "access") return undefined;
+    let cancelled = false;
+    setAccessError("");
+    api("/access")
+      .then((data) => {
+        if (cancelled) return;
+        setAccess((data && data.result && data.result.mode) || "ask");
+      })
+      .catch((caught) => {
+        if (!cancelled) setAccessError(errorMessage(caught));
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [openMenu]);
 
   const stop = () => {
     if (abortRef.current) {
@@ -332,57 +737,178 @@ function ChatPage({ model, models, onModel }) {
     setBusy(false);
   };
 
+  const toggleMenu = (name) => {
+    setOpenMenu((current) => (current === name ? "" : name));
+  };
+
+  const pickFile = () => {
+    setOpenMenu("");
+    if (fileInputRef.current) {
+      fileInputRef.current.value = "";
+      fileInputRef.current.click();
+    }
+  };
+
+  const pickImage = () => {
+    setOpenMenu("");
+    if (imageInputRef.current) {
+      imageInputRef.current.value = "";
+      imageInputRef.current.click();
+    }
+  };
+
+  const handleFilePick = async (event) => {
+    const file = event.target.files && event.target.files[0];
+    event.target.value = "";
+    if (!file) return;
+    setError("");
+    if (file.size > 512 * 1024) {
+      setError("حجم فایل متنی باید کمتر از ۵۱۲ کیلوبایت باشد.");
+      return;
+    }
+    try {
+      const content = await file.text();
+      setAttachments((current) => [
+        ...current,
+        {
+          id: uniqueId("att"),
+          kind: "file",
+          name: file.name || "فایل",
+          content: content.slice(0, 80000),
+        },
+      ]);
+    } catch (_) {
+      setError("خواندن فایل ممکن نشد.");
+    }
+  };
+
+  const handleImagePick = (event) => {
+    const file = event.target.files && event.target.files[0];
+    event.target.value = "";
+    if (!file) return;
+    setError("");
+    if (file.size > 2 * 1024 * 1024) {
+      setError("حجم عکس باید کمتر از ۲ مگابایت باشد.");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== "string") return;
+      setAttachments((current) => [
+        ...current,
+        {
+          id: uniqueId("att"),
+          kind: "image",
+          name: file.name || "عکس",
+          dataUrl: reader.result,
+        },
+      ]);
+    };
+    reader.onerror = () => setError("خواندن عکس ممکن نشد.");
+    reader.readAsDataURL(file);
+  };
+
+  const removeAttachment = (id) => {
+    setAttachments((current) =>
+      current.filter((attachment) => attachment.id !== id),
+    );
+  };
+
+  const changeAccess = async (mode) => {
+    setAccessBusy(mode);
+    setAccessError("");
+    try {
+      const data = await api("/access", { method: "PUT", body: { mode } });
+      setAccess((data && data.result && data.result.mode) || mode);
+      setOpenMenu("");
+    } catch (caught) {
+      setAccessError(errorMessage(caught));
+    } finally {
+      setAccessBusy("");
+    }
+  };
+
+  const copyMessage = async (key, text) => {
+    const ok = await copyText(String(text == null ? "" : text));
+    if (!ok) {
+      setError("کپی متن ممکن نشد.");
+      return;
+    }
+    setCopiedKey(String(key));
+    if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => {
+      setCopiedKey("");
+      copyTimerRef.current = null;
+    }, 1400);
+  };
+
   const send = async (event) => {
     if (event) event.preventDefault();
     const text = input.trim();
-    if (!text || busy) return;
-    const next = [...messages, { role: "user", content: text }];
-    setMessages(next);
+    const pendingAttachments = attachments;
+    if (
+      (!text && pendingAttachments.length === 0) ||
+      busy ||
+      !session
+    ) {
+      return;
+    }
+    const userMessage = { role: "user", content: text };
+    if (pendingAttachments.length > 0) {
+      userMessage.attachments = pendingAttachments;
+    }
+    const next = [...messages, userMessage];
+    onMessagesChange(session.id, next);
     setInput("");
+    setAttachments([]);
+    setOpenMenu("");
     setBusy(true);
     setError("");
     const controller = new AbortController();
     abortRef.current = controller;
     try {
+      const history = next
+        .filter((message) => !message.error)
+        .map(messageForRequest);
       const payload = {
         model,
-        messages: next.map(({ role, content }) => ({ role, content })),
+        messages: [
+          {
+            role: "system",
+            content: buildChatSystemPrompt(mode, skills),
+          },
+          ...history,
+        ],
       };
       const data = await api("/v1/chat/completions", {
         method: "POST",
         body: payload,
         signal: controller.signal,
       });
-      const choice = data && data.choices && data.choices[0];
-      const message = (choice && choice.message) || {};
-      let content = message.content;
-      if (Array.isArray(content)) {
-        content = content
-          .map((part) =>
-            typeof part === "string" ? part : part && part.text ? part.text : "",
-          )
-          .join("\n");
-      }
-      if (content === null || content === undefined) content = "";
-      const calls = Array.isArray(message.tool_calls) ? message.tool_calls : [];
-      const meta =
-        data && data.model ? String(data.model) : model;
-      setMessages([
-        ...next,
-        {
-          role: "assistant",
-          content: String(content) || "(پاسخی برنگشت)",
-          calls,
-          meta,
-        },
-      ]);
+      const content =
+        data && data.choices && data.choices[0] && data.choices[0].message
+          ? data.choices[0].message.content
+          : "";
+      const calls = Array.isArray(data && data.usage && data.tool_calls)
+        ? data.usage.tool_calls
+        : [];
+      const meta = data && data.model ? "مدل: " + data.model : "";
+      const usage = normalizeUsage(data && data.usage);
+      const reply = {
+        role: "assistant",
+        content: String(content) || "(پاسخی برنگشت)",
+        calls,
+        meta,
+      };
+      if (usage) reply.usage = usage;
+      onMessagesChange(session.id, [...next, reply]);
     } catch (caught) {
       if (caught && (caught.name === "AbortError" || caught.code === 20)) {
         return;
       }
       const message = errorMessage(caught);
       setError(message);
-      setMessages([
+      onMessagesChange(session.id, [
         ...next,
         {
           role: "assistant",
@@ -405,102 +931,615 @@ function ChatPage({ model, models, onModel }) {
     return list;
   }, [models, model]);
 
+  const usageSummary = useMemo(() => {
+    let promptTokens = 0;
+    let completionTokens = 0;
+    let totalTokens = 0;
+    let responses = 0;
+    for (const message of messages) {
+      if (message.role !== "assistant" || !message.usage) continue;
+      promptTokens += Number(message.usage.prompt_tokens) || 0;
+      completionTokens += Number(message.usage.completion_tokens) || 0;
+      totalTokens += Number(message.usage.total_tokens) || 0;
+      responses += 1;
+    }
+    return { promptTokens, completionTokens, totalTokens, responses };
+  }, [messages]);
+
+  const canSend = (input.trim() !== "" || attachments.length > 0) && !busy;
+  const activeAccess =
+    ACCESS_MODES.find(([modeName]) => modeName === access) || ACCESS_MODES[0];
+  const copyLabel = (key, label) =>
+    copiedKey === String(key) ? "کپی شد" : label || "کپی متن";
+
   return html`
     <section class="card chat-card">
       <div class="chat-log" ref=${logRef}>
+        <div class="bubble-wrap assistant">
+          <div class="bubble assistant">
+            <div class="bubble-text">${config.greeting}</div>
+            <div class="bubble-tools">
+              <button
+                type="button"
+                class=${"copy-btn" + (copiedKey === "greeting" ? " copied" : "")}
+                aria-label=${copyLabel("greeting", "کپی سلام")}
+                title=${copyLabel("greeting", "کپی")}
+                onClick=${() => copyMessage("greeting", config.greeting)}
+              >
+                <${Icon}
+                  name=${copiedKey === "greeting" ? "check" : "copy"}
+                  size=${11}
+                />
+              </button>
+            </div>
+          </div>
+        </div>
         ${messages.map(
           (message, index) => html`
             <div
               key=${index}
-              class=${"bubble " +
-              (message.role === "user" ? "user" : "assistant") +
-              (message.error ? " error" : "")}
+              class=${"bubble-wrap " + (message.role === "user" ? "user" : "assistant")}
             >
-              ${message.content}
-              ${message.calls && message.calls.length > 0
-                ? html`<span class="bubble-meta"
-                    >درخواست ابزار:
-                    ${message.calls
-                      .map((call) =>
-                        call && call.function
-                          ? call.function.name
-                          : call && call.name
-                            ? call.name
-                            : "ابزار",
-                      )
-                      .join("، ")}</span
-                  >`
-                : null}
-              ${message.meta
-                ? html`<span class="bubble-meta">${message.meta}</span>`
-                : null}
+              <div
+                class=${"bubble " +
+                (message.role === "user" ? "user" : "assistant") +
+                (message.error ? " error" : "")}
+              >
+                <div class="bubble-text">${message.content}</div>
+                ${Array.isArray(message.attachments) &&
+                message.attachments.length > 0
+                  ? html`<div class="bubble-attachments">
+                      ${message.attachments.map((attachment) =>
+                        attachment.kind === "image"
+                          ? html`<img
+                              key=${attachment.id}
+                              class="bubble-image"
+                              src=${attachment.dataUrl}
+                              alt=${attachment.name}
+                              title=${attachment.name}
+                            />`
+                          : html`<span key=${attachment.id} class="bubble-attachment">
+                              <${Icon} name="file" size=${12} />
+                              <span dir="auto">${attachment.name}</span>
+                            </span>`,
+                      )}
+                    </div>`
+                  : null}
+                ${message.calls && message.calls.length > 0
+                  ? html`<span class="bubble-meta">
+                      اجرای ابزار: ${faNumber(message.calls.length)}
+                    </span>`
+                  : null}
+                ${message.meta
+                  ? html`<span class="bubble-meta" dir="ltr">${message.meta}</span>`
+                  : null}
+                <div class="bubble-tools">
+                  <button
+                    type="button"
+                    class=${"copy-btn" + (copiedKey === String(index) ? " copied" : "")}
+                    aria-label=${copyLabel(index, "کپی متن")}
+                    title=${copyLabel(index, "کپی")}
+                    onClick=${() => copyMessage(index, message.content)}
+                  >
+                    <${Icon}
+                      name=${copiedKey === String(index) ? "check" : "copy"}
+                      size=${11}
+                    />
+                  </button>
+                </div>
+              </div>
             </div>
           `,
         )}
         ${busy
-          ? html`<div class="bubble assistant"><span class="typing"
-              >در حال فکر کردن…</span
-            ></div>`
+          ? html`<div class="bubble-wrap assistant">
+              <div class="bubble assistant typing">در حال نوشتن…</div>
+            </div>`
           : null}
       </div>
+
       ${error
         ? html`<div class="error-box chat-error">${error}</div>`
         : null}
+
       <form class="composer" onSubmit=${send}>
-        <div class="composer-row">
-          <select
-            class="select"
-            value=${model}
-            onChange=${(event) => onModel(event.currentTarget.value)}
-            aria-label="مدل"
-          >
-            ${modelOptions.map(
-              (name) => html`<option key=${name} value=${name}>${name}</option>`,
-            )}
-          </select>
-          <button
-            type="button"
-            class="btn btn-ghost btn-small"
-            onClick=${() =>
-              setMessages([
-                {
-                  role: "assistant",
-                  content: "سلام! من دستیار فروشگاه هستم. چه کاری برایتان انجام دهم؟",
-                },
-              ])}
-          >
-            گفتگوی جدید
-          </button>
-        </div>
-        <textarea
-          class="textarea"
-          rows="2"
-          placeholder="پیام خود را بنویسید…"
-          value=${input}
-          onInput=${(event) => setInput(event.currentTarget.value)}
-          onKeyDown=${(event) => {
-            if (event.key === "Enter" && !event.shiftKey) {
-              event.preventDefault();
-              send();
-            }
-          }}
-        ></textarea>
-        <div class="composer-row">
-          <button
-            type="submit"
-            class="btn btn-primary grow"
-            disabled=${busy || !input.trim()}
-          >
-            ${busy ? "در حال ارسال…" : "ارسال"}
-          </button>
+        ${attachments.length > 0
+          ? html`<div class="composer-attachments">
+              ${attachments.map((attachment) => html`
+                <span class="attachment-chip" key=${attachment.id}>
+                  ${attachment.kind === "image"
+                    ? html`<img
+                        class="attachment-thumb"
+                        src=${attachment.dataUrl}
+                        alt=${attachment.name}
+                      />`
+                    : html`<${Icon} name="file" size=${14} />`}
+                  <span class="attachment-name" dir="auto">${attachment.name}</span>
+                  <button
+                    type="button"
+                    class="attachment-remove"
+                    aria-label=${"حذف " + attachment.name}
+                    title="حذف"
+                    onClick=${() => removeAttachment(attachment.id)}
+                  >
+                    <${Icon} name="close" size=${12} />
+                  </button>
+                </span>
+              `)}
+            </div>`
+          : null}
+
+        <div class="composer-input-row">
+          <textarea
+            class="textarea composer-input"
+            rows="1"
+            placeholder=${config.placeholder}
+            value=${input}
+            onInput=${(event) => {
+              setInput(event.currentTarget.value);
+              event.currentTarget.style.height = "auto";
+              event.currentTarget.style.height =
+                Math.min(event.currentTarget.scrollHeight, 132) + "px";
+            }}
+            onKeyDown=${(event) => {
+              if (event.key === "Enter" && !event.shiftKey) {
+                event.preventDefault();
+                if (canSend) send(event);
+              }
+            }}
+          ></textarea>
           ${busy
-            ? html`<button type="button" class="btn btn-ghost" onClick=${stop}>
-                توقف
+            ? html`<button
+                type="button"
+                class="send-btn stop"
+                aria-label="توقف"
+                title="توقف"
+                onClick=${stop}
+              >
+                <${Icon} name="stop" size=${16} />
               </button>`
-            : null}
+            : html`<button
+                type="submit"
+                class="send-btn"
+                aria-label="ارسال"
+                title="ارسال"
+                disabled=${!canSend}
+              >
+                <${Icon} name="send" size=${18} />
+              </button>`}
         </div>
+
+        <div class="composer-tools" ref=${toolbarRef}>
+          <div class="composer-tool-wrap">
+            <button
+              type="button"
+              class=${"composer-tool" + (openMenu === "attach" ? " active" : "")}
+              title="پیوست فایل یا عکس"
+              aria-label="پیوست فایل یا عکس"
+              aria-haspopup="menu"
+              aria-expanded=${openMenu === "attach" ? "true" : "false"}
+              onClick=${() => toggleMenu("attach")}
+            >
+              <${Icon} name="paperclip" size=${16} />
+            </button>
+            ${openMenu === "attach"
+              ? html`<div class="composer-popover" role="menu">
+                  <div class="popover-title">پیوست</div>
+                  <button
+                    type="button"
+                    class="popover-item"
+                    role="menuitem"
+                    onClick=${pickFile}
+                  >
+                    <${Icon} name="file" size=${15} />
+                    <span>فایل متنی</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="popover-item"
+                    role="menuitem"
+                    onClick=${pickImage}
+                  >
+                    <${Icon} name="image" size=${15} />
+                    <span>عکس</span>
+                  </button>
+                  <p class="popover-hint">
+                    فایل متنی داخل پیام قرار می‌گیرد. عکس فقط در همین گفتگو
+                    نمایش داده می‌شود؛ مدل متنی فعلی محتوای تصویر را نمی‌بیند.
+                  </p>
+                </div>`
+              : null}
+          </div>
+
+          <div class="composer-tool-wrap">
+            <button
+              type="button"
+              class=${"composer-tool" + (openMenu === "access" ? " active" : "")}
+              title="سطح دسترسی"
+              aria-label="سطح دسترسی"
+              aria-haspopup="menu"
+              aria-expanded=${openMenu === "access" ? "true" : "false"}
+              onClick=${() => toggleMenu("access")}
+            >
+              <${Icon} name="shield" size=${16} />
+            </button>
+            ${openMenu === "access"
+              ? html`<div class="composer-popover" role="menu">
+                  <div class="popover-title">سطح دسترسی</div>
+                  ${accessError
+                    ? html`<div class="popover-error">${accessError}</div>`
+                    : null}
+                  ${ACCESS_MODES.map(
+                    ([modeName, label, hint]) => html`
+                      <button
+                        type="button"
+                        key=${modeName}
+                        class=${"popover-item popover-option" +
+                        (access === modeName ? " selected" : "")}
+                        role="menuitemradio"
+                        aria-checked=${access === modeName ? "true" : "false"}
+                        disabled=${!!accessBusy}
+                        onClick=${() => changeAccess(modeName)}
+                      >
+                        <span class="popover-option-main">
+                          <span>${label}</span>
+                          ${access === modeName
+                            ? html`<${Icon} name="check" size=${14} />`
+                            : null}
+                        </span>
+                        <span class="popover-option-hint">${hint}</span>
+                      </button>
+                    `,
+                  )}
+                </div>`
+              : null}
+          </div>
+
+          <div class="composer-tool-wrap">
+            <button
+              type="button"
+              class=${"composer-tool" + (openMenu === "tokens" ? " active" : "")}
+              title="مصرف توکن"
+              aria-label="مصرف توکن"
+              aria-haspopup="menu"
+              aria-expanded=${openMenu === "tokens" ? "true" : "false"}
+              onClick=${() => toggleMenu("tokens")}
+            >
+              <${Icon} name="activity" size=${16} />
+            </button>
+            ${openMenu === "tokens"
+              ? html`<div class="composer-popover" role="menu">
+                  <div class="popover-title">مصرف توکن این نشست</div>
+                  ${usageSummary.responses === 0
+                    ? html`<p class="popover-hint">هنوز پاسخی دریافت نشده است.</p>`
+                    : html`
+                        <div class="usage-row">
+                          <span>ورودی</span>
+                          <b>${faNumber(usageSummary.promptTokens)}</b>
+                        </div>
+                        <div class="usage-row">
+                          <span>خروجی</span>
+                          <b>${faNumber(usageSummary.completionTokens)}</b>
+                        </div>
+                        <div class="usage-row total">
+                          <span>مجموع</span>
+                          <b>${faNumber(usageSummary.totalTokens)}</b>
+                        </div>
+                        <p class="popover-hint">
+                          ${faNumber(usageSummary.responses)} پاسخ با گزارش
+                          مصرف.
+                        </p>
+                      `}
+                </div>`
+              : null}
+          </div>
+
+          <div class="composer-tool-wrap composer-model-wrap">
+            <button
+              type="button"
+              class=${"composer-tool composer-model" + (openMenu === "model" ? " active" : "")}
+              title="انتخاب مدل"
+              aria-label="انتخاب مدل"
+              aria-haspopup="menu"
+              aria-expanded=${openMenu === "model" ? "true" : "false"}
+              onClick=${() => toggleMenu("model")}
+            >
+              <span class="composer-model-name" dir="ltr">${model}</span>
+              <${Icon} name="chevron-down" size=${13} />
+            </button>
+            ${openMenu === "model"
+              ? html`<div class="composer-popover popover-models" role="menu">
+                  <div class="popover-title">انتخاب مدل</div>
+                  <div class="popover-list">
+                    ${modelOptions.map(
+                      (name) => html`
+                        <button
+                          type="button"
+                          key=${name}
+                          class=${"popover-item" +
+                          (model === name ? " selected" : "")}
+                          role="menuitemradio"
+                          aria-checked=${model === name ? "true" : "false"}
+                          onClick=${() => {
+                            onModel(name);
+                            setOpenMenu("");
+                          }}
+                        >
+                          <span dir="ltr">${name}</span>
+                          ${model === name
+                            ? html`<${Icon} name="check" size=${14} />`
+                            : null}
+                        </button>
+                      `,
+                    )}
+                  </div>
+                </div>`
+              : null}
+          </div>
+        </div>
+
+        <input
+          type="file"
+          class="visually-hidden"
+          ref=${fileInputRef}
+          tabindex="-1"
+          aria-hidden="true"
+          accept=".txt,.md,.markdown,.json,.csv,.tsv,.log,.yaml,.yml,.xml,.html,.css,.js,.ts,.py,.rs,.toml,.sh,.sql"
+          onChange=${handleFilePick}
+        />
+        <input
+          type="file"
+          class="visually-hidden"
+          ref=${imageInputRef}
+          tabindex="-1"
+          aria-hidden="true"
+          accept="image/*"
+          onChange=${handleImagePick}
+        />
       </form>
     </section>
+  `;
+}
+
+/* ------------------------------------------------------------------ */
+/* Skills                                                              */
+/* ------------------------------------------------------------------ */
+
+function SkillsPage({ skills, onAdd, onUpdate, onRemove }) {
+  const [scope, setScope] = useState("chat");
+  const [name, setName] = useState("");
+  const [content, setContent] = useState("");
+  const [editingId, setEditingId] = useState("");
+  const [draftName, setDraftName] = useState("");
+  const [draftContent, setDraftContent] = useState("");
+  const confirmDialog = useConfirm();
+
+  const list = (skills || []).filter((skill) => skill.scope === scope);
+  const chatCount = (skills || []).filter((skill) => skill.scope === "chat").length;
+  const assistantCount = (skills || []).filter(
+    (skill) => skill.scope === "assistant",
+  ).length;
+  const config = AGENT_MODES[scope];
+
+  const switchScope = (next) => {
+    setScope(next);
+    setEditingId("");
+  };
+
+  const submitNew = (event) => {
+    event.preventDefault();
+    const cleanName = name.trim();
+    const cleanContent = content.trim();
+    if (!cleanName || !cleanContent) return;
+    onAdd(scope, cleanName, cleanContent);
+    setName("");
+    setContent("");
+  };
+
+  const beginEdit = (skill) => {
+    setEditingId(skill.id);
+    setDraftName(skill.name);
+    setDraftContent(skill.content);
+  };
+
+  const saveEdit = () => {
+    if (!editingId) return;
+    const cleanName = draftName.trim();
+    const cleanContent = draftContent.trim();
+    if (!cleanName || !cleanContent) return;
+    onUpdate(editingId, { name: cleanName, content: cleanContent });
+    setEditingId("");
+  };
+
+  const removeSkill = async (skill) => {
+    const approved = await confirmDialog.confirm(
+      "اسکیل «" + skill.name + "» حذف شود؟",
+    );
+    if (!approved) return;
+    if (editingId === skill.id) setEditingId("");
+    onRemove(skill.id);
+  };
+
+  return html`
+    <div class="stack">
+      <section class="card stack">
+        <h2>اسکیل‌ها</h2>
+        <p class="muted small">
+          اسکیل‌ها به‌صورت جداگانه به بخش‌های «چت» و «دستیار» تزریق می‌شوند؛
+          هر بخش فقط اسکیل‌های فعال خودش را می‌بیند. متن اسکیل‌های فعال به‌عنوان
+          دستور سیستمی به همان گفتگو اضافه می‌شود.
+        </p>
+        <div class="tabs" role="tablist" aria-label="بخش اسکیل‌ها">
+          <button
+            type="button"
+            role="tab"
+            class=${"tab" + (scope === "chat" ? " active" : "")}
+            aria-selected=${scope === "chat" ? "true" : "false"}
+            onClick=${() => switchScope("chat")}
+          >
+            اسکیل‌های چت (${faNumber(chatCount)})
+          </button>
+          <button
+            type="button"
+            role="tab"
+            class=${"tab" + (scope === "assistant" ? " active" : "")}
+            aria-selected=${scope === "assistant" ? "true" : "false"}
+            onClick=${() => switchScope("assistant")}
+          >
+            اسکیل‌های دستیار (${faNumber(assistantCount)})
+          </button>
+        </div>
+        <p class="muted small">
+          اکنون در حال مدیریت اسکیل‌های بخش «${config.label}».
+        </p>
+      </section>
+
+      <section class="card stack">
+        <h2>اسکیل‌های بخش «${config.label}»</h2>
+        ${list.length === 0
+          ? html`<div class="empty">
+              هنوز اسکیلی برای این بخش تعریف نشده است.
+            </div>`
+          : list.map(
+              (skill) => html`
+                <div class="skill-card" key=${skill.id}>
+                  ${editingId === skill.id
+                    ? html`
+                        <div class="field">
+                          <label for=${"skill-name-" + skill.id}>نام اسکیل</label>
+                          <input
+                            id=${"skill-name-" + skill.id}
+                            class="input"
+                            autocomplete="off"
+                            value=${draftName}
+                            onInput=${(event) =>
+                              setDraftName(event.currentTarget.value)}
+                          />
+                        </div>
+                        <div class="field">
+                          <label for=${"skill-content-" + skill.id}>
+                            متن اسکیل
+                          </label>
+                          <textarea
+                            id=${"skill-content-" + skill.id}
+                            class="textarea"
+                            rows="5"
+                            value=${draftContent}
+                            onInput=${(event) =>
+                              setDraftContent(event.currentTarget.value)}
+                          ></textarea>
+                        </div>
+                        <div class="row">
+                          <button
+                            type="button"
+                            class="btn btn-primary btn-small"
+                            disabled=${!draftName.trim() || !draftContent.trim()}
+                            onClick=${saveEdit}
+                          >
+                            <${Icon} name="check" size=${16} /> ذخیره
+                          </button>
+                          <button
+                            type="button"
+                            class="btn btn-ghost btn-small"
+                            onClick=${() => setEditingId("")}
+                          >
+                            <${Icon} name="close" size=${16} /> لغو
+                          </button>
+                        </div>
+                      `
+                    : html`
+                        <div class="row-between">
+                          <label class="skill-toggle">
+                            <input
+                              type="checkbox"
+                              checked=${skill.enabled !== false}
+                              onChange=${(event) =>
+                                onUpdate(skill.id, {
+                                  enabled: event.currentTarget.checked,
+                                })}
+                            />
+                            <span class="item-title">${skill.name}</span>
+                            <span
+                              class=${"badge " +
+                              (skill.enabled !== false ? "ok" : "disabled")}
+                            >
+                              ${skill.enabled !== false ? "فعال" : "غیرفعال"}
+                            </span>
+                          </label>
+                          <div class="row skill-actions">
+                            <button
+                              type="button"
+                              class="mini-icon-btn"
+                              aria-label=${"ویرایش " + skill.name}
+                              title="ویرایش"
+                              onClick=${() => beginEdit(skill)}
+                            >
+                              <${Icon} name="pencil" size=${17} />
+                            </button>
+                            <button
+                              type="button"
+                              class="mini-icon-btn danger"
+                              aria-label=${"حذف " + skill.name}
+                              title="حذف"
+                              onClick=${() => removeSkill(skill)}
+                            >
+                              <${Icon} name="trash" size=${17} />
+                            </button>
+                          </div>
+                        </div>
+                        <p class="skill-content">${skill.content}</p>
+                      `}
+                </div>
+              `,
+            )}
+      </section>
+
+      <section class="card stack">
+        <h2>افزودن اسکیل به بخش «${config.label}»</h2>
+        <form class="stack" onSubmit=${submitNew}>
+          <div class="field">
+            <label for="skill-new-name">نام اسکیل</label>
+            <input
+              id="skill-new-name"
+              class="input"
+              autocomplete="off"
+              placeholder="مثلاً لحن پاسخ‌ها"
+              value=${name}
+              onInput=${(event) => setName(event.currentTarget.value)}
+            />
+          </div>
+          <div class="field">
+            <label for="skill-new-content">متن اسکیل</label>
+            <textarea
+              id="skill-new-content"
+              class="textarea"
+              rows="5"
+              placeholder="دستورالعمل یا نکته‌ای که مدل باید در این بخش رعایت کند…"
+              value=${content}
+              onInput=${(event) => setContent(event.currentTarget.value)}
+            ></textarea>
+            <span class="hint">
+              فقط وقتی اسکیل فعال باشد و در همین بخش گفتگو کنید به مدل تزریق
+              می‌شود.
+            </span>
+          </div>
+          <button
+            type="submit"
+            class="btn btn-primary"
+            disabled=${!name.trim() || !content.trim()}
+          >
+            <${Icon} name="plus" size=${17} /> افزودن اسکیل
+          </button>
+        </form>
+      </section>
+
+      ${confirmDialog.pending
+        ? html`<${ConfirmDialog}
+            message=${confirmDialog.pending}
+            onDecide=${confirmDialog.decide}
+          />`
+        : null}
+    </div>
   `;
 }
 
@@ -1273,7 +2312,7 @@ function PluginDetail({ plugin, confirm, onBack, onToggle, onRemove }) {
   `;
 }
 
-function PluginsPage() {
+function PluginsPage({ initialPluginId = "" } = {}) {
   const [plugins, setPlugins] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -1282,7 +2321,7 @@ function PluginsPage() {
   const [catalog, setCatalog] = useState(null);
   const [catalogLoading, setCatalogLoading] = useState(false);
   const [catalogError, setCatalogError] = useState("");
-  const [selectedId, setSelectedId] = useState("");
+  const [selectedId, setSelectedId] = useState(initialPluginId || "");
   const confirmDialog = useConfirm();
 
   const withApproval = useCallback(
@@ -1457,6 +2496,14 @@ function PluginsPage() {
     <div class="stack">
       ${notice ? html`<div class="notice">${notice}</div>` : null}
       ${error ? html`<div class="error-box">${error}</div>` : null}
+      ${initialPluginId &&
+      !loading &&
+      !plugins.some((plugin) => plugin.id === initialPluginId)
+        ? html`<div class="warn-box">
+            پلاگین «${initialPluginId}» پیدا نشد. از کاتالوگ زیر نصب یا فعالش
+            کنید.
+          </div>`
+        : null}
 
       <section class="card stack">
         <div class="row-between">
@@ -2058,7 +3105,7 @@ const ACCESS_MODES = [
   ["readonly", "فقط‌خواندنی", "هر عملیات نوشتن رد می‌شود."],
 ];
 
-function SettingsPage({ model, models, onModel }) {
+function SettingsPage({ model, models, onModel, onOpenPackages }) {
   const [access, setAccess] = useState("ask");
   const [providers, setProviders] = useState({ selection: {}, roles: {} });
   const [status, setStatus] = useState(null);
@@ -2153,6 +3200,26 @@ function SettingsPage({ model, models, onModel }) {
     <div class="stack">
       ${notice ? html`<div class="notice">${notice}</div>` : null}
       ${error ? html`<div class="error-box">${error}</div>` : null}
+
+      ${onOpenPackages
+        ? html`<section class="card stack">
+            <div class="row-between">
+              <div>
+                <h2>بسته‌ها و به‌روزرسانی‌ها</h2>
+                <p class="muted small">
+                  نصب و به‌روزرسانی UI، هسته و پلاگین‌ها از کاتالوگ.
+                </p>
+              </div>
+              <button
+                type="button"
+                class="btn btn-primary btn-small"
+                onClick=${onOpenPackages}
+              >
+                <${Icon} name="package" size=${16} /> بسته‌ها
+              </button>
+            </div>
+          </section>`
+        : null}
 
       <section class="card stack">
         <h2>حالت دسترسی</h2>
@@ -3265,16 +4332,21 @@ function FilesPage() {
 /* ------------------------------------------------------------------ */
 
 const TABS = [
-  ["chat", "💬", "چت"],
-  ["store", "🛍️", "فروشگاه"],
-  ["files", "📁", "فایل‌ها"],
-  ["plugins", "🧩", "افزونه‌ها"],
-  ["packages", "📦", "بسته‌ها"],
-  ["settings", "⚙️", "تنظیمات"],
+  ["chat", "چت", "chat"],
+  ["store", "فروشگاه", "store"],
+  ["assistant", "دستیار", "assistant"],
 ];
 
 function App() {
   const [page, setPage] = useState("chat");
+  const [agentMode, setAgentMode] = useState("chat");
+  const [drawer, setDrawer] = useState("");
+  const [toolSection, setToolSection] = useState("sessions");
+  const [sessions, setSessions] = useState(loadSessions);
+  const [activeSessions, setActiveSessions] = useState(loadActiveSessions);
+  const [skills, setSkills] = useState(loadSkills);
+  const [renameId, setRenameId] = useState("");
+  const [renameValue, setRenameValue] = useState("");
   const [health, setHealth] = useState({ state: "loading", text: "در حال بررسی…" });
   const [models, setModels] = useState([]);
   const [model, setModel] = useState(() => {
@@ -3285,7 +4357,36 @@ function App() {
     }
   });
   const runner = useToolRunner();
+  const confirmDialog = useConfirm();
   const initialReloadRef = useRef(null);
+
+  useEffect(() => {
+    writeStoredJson(SESSIONS_KEY, sessions);
+  }, [sessions]);
+
+  useEffect(() => {
+    writeStoredJson(ACTIVE_SESSIONS_KEY, activeSessions);
+  }, [activeSessions]);
+
+  useEffect(() => {
+    writeStoredJson(SKILLS_KEY, skills);
+  }, [skills]);
+
+  useEffect(() => {
+    if (!drawer) return undefined;
+    const onKeyDown = (event) => {
+      if (event.key !== "Escape") return;
+      if (
+        event.target &&
+        ["INPUT", "TEXTAREA", "SELECT"].includes(event.target.tagName)
+      ) {
+        return;
+      }
+      setDrawer("");
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [drawer]);
 
   const refreshHealth = useCallback(async () => {
     try {
@@ -3386,62 +4487,590 @@ function App() {
     return () => clearInterval(timer);
   }, [refreshStatus]);
 
+  const sessionsFor = (mode) =>
+    sessions.filter((session) => session.mode === mode);
+
+  const sessionFor = (mode) => {
+    const list = sessionsFor(mode);
+    return (
+      list.find((session) => session.id === activeSessions[mode]) ||
+      list[0] ||
+      null
+    );
+  };
+
+  const openPage = (target) => {
+    setPage(target);
+    if (target === "chat" || target === "assistant") setAgentMode(target);
+    setDrawer("");
+  };
+
+  const selectTab = (tab) => {
+    setPage(tab);
+    if (tab === "chat" || tab === "assistant") setAgentMode(tab);
+    setDrawer("");
+  };
+
+  const updateSessionMessages = useCallback((sessionId, messages) => {
+    setSessions((previous) =>
+      previous.map((session) => {
+        if (session.id !== sessionId) return session;
+        let title = session.title;
+        if (title === SESSION_TITLE) {
+          const firstUser = messages.find(
+            (message) =>
+              message.role === "user" && String(message.content || "").trim(),
+          );
+          if (firstUser) {
+            title = String(firstUser.content)
+              .trim()
+              .replace(/\s+/g, " ")
+              .slice(0, 48);
+          }
+        }
+        return { ...session, title, messages, updatedAt: Date.now() };
+      }),
+    );
+  }, []);
+
+  const createSession = (mode) => {
+    const fresh = makeDefaultSession(mode);
+    setSessions((previous) => [fresh, ...previous]);
+    setActiveSessions((previous) => ({ ...previous, [mode]: fresh.id }));
+    setAgentMode(mode);
+    setPage(mode);
+    setDrawer("");
+    setRenameId("");
+  };
+
+  const openSession = (mode, sessionId) => {
+    setActiveSessions((previous) => ({ ...previous, [mode]: sessionId }));
+    setAgentMode(mode);
+    setPage(mode);
+    setDrawer("");
+    setRenameId("");
+  };
+
+  const beginRename = (session) => {
+    setRenameId(session.id);
+    setRenameValue(session.title);
+  };
+
+  const cancelRename = () => {
+    setRenameId("");
+    setRenameValue("");
+  };
+
+  const commitRename = (sessionId) => {
+    const title = renameValue.trim();
+    if (!title) return;
+    setSessions((previous) =>
+      previous.map((session) =>
+        session.id === sessionId
+          ? { ...session, title, updatedAt: Date.now() }
+          : session,
+      ),
+    );
+    cancelRename();
+  };
+
+  const deleteSession = async (session) => {
+    const approved = await confirmDialog.confirm(
+      "نشست «" + session.title + "» حذف شود؟",
+    );
+    if (!approved) return;
+    let next = sessions.filter((item) => item.id !== session.id);
+    if (!next.some((item) => item.mode === session.mode)) {
+      next = [...next, makeDefaultSession(session.mode)];
+    }
+    setSessions(next);
+    if (activeSessions[session.mode] === session.id) {
+      const fallback = next.find((item) => item.mode === session.mode);
+      setActiveSessions((previous) => ({
+        ...previous,
+        [session.mode]: fallback ? fallback.id : "",
+      }));
+    }
+    if (renameId === session.id) cancelRename();
+  };
+
+  const addSkill = (scope, name, content) => {
+    setSkills((previous) => [
+      ...previous,
+      {
+        id: uniqueId("skill"),
+        scope,
+        name: name.trim(),
+        content: content.trim(),
+        enabled: true,
+        updatedAt: Date.now(),
+      },
+    ]);
+  };
+
+  const updateSkill = (id, patch) => {
+    setSkills((previous) =>
+      previous.map((skill) =>
+        skill.id === id
+          ? { ...skill, ...patch, updatedAt: Date.now() }
+          : skill,
+      ),
+    );
+  };
+
+  const removeSkill = (id) => {
+    setSkills((previous) => previous.filter((skill) => skill.id !== id));
+  };
+
+  const drawerSessions = sessionsFor(agentMode);
+  const drawerActiveSession = sessionFor(agentMode);
+  const currentChatSession =
+    page === "chat" || page === "assistant" ? sessionFor(page) : null;
+  const activeChatSkills =
+    page === "chat" || page === "assistant"
+      ? skills.filter(
+          (skill) => skill.scope === page && skill.enabled !== false,
+        )
+      : [];
+
   return html`
     <div class="app">
       <header class="app-header">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">ف</span>
-          <span class="brand-text">
-            <strong>دستیار فروشگاه</strong>
-            <small>${health.text}</small>
-          </span>
-        </div>
-        <span class=${"health-pill " + health.state} aria-label="وضعیت موتور">
-          ${health.state === "ok"
-            ? "متصل"
-            : health.state === "loading"
-              ? "بررسی"
-              : "خطا"}
-        </span>
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="باز کردن منو"
+          aria-expanded=${drawer === "menu" ? "true" : "false"}
+          onClick=${() => setDrawer(drawer === "menu" ? "" : "menu")}
+        >
+          <${Icon} name="menu" size=${22} />
+        </button>
+
+        <nav class="header-tabs" aria-label="بخش‌های اصلی">
+          ${TABS.map(
+            ([id, label, icon]) => html`
+              <button
+                key=${id}
+                type="button"
+                class=${"header-tab" + (page === id ? " active" : "")}
+                aria-current=${page === id ? "page" : "false"}
+                onClick=${() => selectTab(id)}
+              >
+                <${Icon} name=${icon} size=${16} className="tab-icon" />
+                <span>${label}</span>
+              </button>
+            `,
+          )}
+        </nav>
+
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label="باز کردن ابزارها"
+          aria-expanded=${drawer === "tools" ? "true" : "false"}
+          onClick=${() => setDrawer(drawer === "tools" ? "" : "tools")}
+        >
+          <${Icon} name="more" size=${22} />
+        </button>
       </header>
 
       <main class="main">
-        ${page === "chat"
-          ? html`<${ChatPage}
-              model=${model}
-              models=${models}
-              onModel=${selectModel}
-            />`
+        ${page === "chat" || page === "assistant"
+          ? currentChatSession
+            ? html`<${ChatPage}
+                key=${page + ":" + currentChatSession.id}
+                mode=${page}
+                session=${currentChatSession}
+                skills=${activeChatSkills}
+                model=${model}
+                models=${models}
+                onModel=${selectModel}
+                onMessagesChange=${updateSessionMessages}
+              />`
+            : null
           : null}
         ${page === "store"
           ? html`<${StorePage} run=${runner.run} onStatus=${refreshHealth} />`
           : null}
         ${page === "files" ? html`<${FilesPage} />` : null}
-        ${page === "plugins" ? html`<${PluginsPage} />` : null}
+        ${page === "provider"
+          ? html`<${PluginsPage} key="provider" initialPluginId="model-openai" />`
+          : null}
+        ${page === "plugins" ? html`<${PluginsPage} key="plugins" />` : null}
+        ${page === "skills"
+          ? html`<${SkillsPage}
+              skills=${skills}
+              onAdd=${addSkill}
+              onUpdate=${updateSkill}
+              onRemove=${removeSkill}
+            />`
+          : null}
         ${page === "packages" ? html`<${PackagesPage} />` : null}
         ${page === "settings"
           ? html`<${SettingsPage}
               model=${model}
               models=${models}
               onModel=${selectModel}
+              onOpenPackages=${() => openPage("packages")}
             />`
           : null}
       </main>
 
-      <nav class="bottom-nav" aria-label="ناوبری اصلی">
-        ${TABS.map(([id, icon, label]) => html`
-          <button
-            key=${id}
-            type="button"
-            class=${"nav-btn" + (page === id ? " active" : "")}
-            aria-current=${page === id ? "page" : "false"}
-            onClick=${() => setPage(id)}
-          >
-            <span class="nav-icon" aria-hidden="true">${icon}</span>
-            <span>${label}</span>
-          </button>
-        `)}
-      </nav>
+      ${drawer === "menu"
+        ? html`
+            <div class="drawer-layer">
+              <button
+                type="button"
+                class="drawer-backdrop"
+                aria-label="بستن منو"
+                onClick=${() => setDrawer("")}
+              ></button>
+              <aside
+                class="drawer drawer-right"
+                role="dialog"
+                aria-modal="true"
+                aria-label="منوی اصلی"
+              >
+                <div class="drawer-head">
+                  <div class="brand">
+                    <span class="brand-mark" aria-hidden="true">ف</span>
+                    <span class="brand-text">
+                      <strong>دستیار فروشگاه</strong>
+                      <small>${health.text}</small>
+                    </span>
+                  </div>
+                  <span
+                    class=${"health-pill " + health.state}
+                    aria-label="وضعیت موتور"
+                  >
+                    ${health.state === "ok"
+                      ? "متصل"
+                      : health.state === "loading"
+                        ? "بررسی"
+                        : "خطا"}
+                  </span>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label="بستن منو"
+                    onClick=${() => setDrawer("")}
+                  >
+                    <${Icon} name="close" size=${20} />
+                  </button>
+                </div>
+                <div class="drawer-body">
+                  <nav class="menu-list" aria-label="منوی برنامه">
+                    <button
+                      type="button"
+                      class="menu-item"
+                      onClick=${() => openPage("provider")}
+                    >
+                      <${Icon} name="server" size=${19} />
+                      <span>ارائه‌دهندگان</span>
+                      <${Icon}
+                        name="chevron-left"
+                        size=${16}
+                        className="menu-chevron"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-item"
+                      onClick=${() => openPage("plugins")}
+                    >
+                      <${Icon} name="plugins" size=${19} />
+                      <span>پلاگین‌ها</span>
+                      <${Icon}
+                        name="chevron-left"
+                        size=${16}
+                        className="menu-chevron"
+                      />
+                    </button>
+                    <button
+                      type="button"
+                      class="menu-item"
+                      onClick=${() => openPage("skills")}
+                    >
+                      <${Icon} name="skills" size=${19} />
+                      <span>اسکیل‌ها</span>
+                      <${Icon}
+                        name="chevron-left"
+                        size=${16}
+                        className="menu-chevron"
+                      />
+                    </button>
+                  </nav>
+                </div>
+                <div class="drawer-foot">
+                  <button
+                    type="button"
+                    class="menu-item"
+                    onClick=${() => openPage("settings")}
+                  >
+                    <${Icon} name="settings" size=${19} />
+                    <span>تنظیمات</span>
+                    <${Icon}
+                      name="chevron-left"
+                      size=${16}
+                      className="menu-chevron"
+                    />
+                  </button>
+                </div>
+              </aside>
+            </div>
+          `
+        : null}
+      ${drawer === "tools"
+        ? html`
+            <div class="drawer-layer">
+              <button
+                type="button"
+                class="drawer-backdrop"
+                aria-label="بستن ابزارها"
+                onClick=${() => setDrawer("")}
+              ></button>
+              <aside
+                class="drawer drawer-left"
+                role="dialog"
+                aria-modal="true"
+                aria-label="ابزارها"
+              >
+                <div class="drawer-head">
+                  <div class="drawer-heading">
+                    <strong class="drawer-title">ابزارها</strong>
+                    <span class="muted small">
+                      نشست‌های بخش «${(AGENT_MODES[agentMode] || AGENT_MODES.chat).label}»
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label="بستن ابزارها"
+                    onClick=${() => setDrawer("")}
+                  >
+                    <${Icon} name="close" size=${20} />
+                  </button>
+                </div>
+                <div class="drawer-body">
+                  <section class="drawer-section">
+                    <button
+                      type="button"
+                      class="section-head"
+                      aria-expanded=${toolSection === "sessions"
+                        ? "true"
+                        : "false"}
+                      onClick=${() =>
+                        setToolSection(
+                          toolSection === "sessions" ? "" : "sessions",
+                        )}
+                    >
+                      <${Icon} name="sessions" size=${18} />
+                      <span>نشست‌ها</span>
+                      <span class="count-chip">
+                        ${faNumber(drawerSessions.length)}
+                      </span>
+                      <${Icon} name="chevron-down" size=${17} className="chev" />
+                    </button>
+                    ${toolSection === "sessions"
+                      ? html`
+                          <div class="section-body">
+                            <button
+                              type="button"
+                              class="btn btn-primary btn-small btn-block"
+                              onClick=${() => createSession(agentMode)}
+                            >
+                              <${Icon} name="plus" size=${16} /> نشست جدید
+                            </button>
+                            <p class="drawer-note">
+                              نشست‌های این بخش جدا از بخش
+                              ${agentMode === "chat" ? "«دستیار»" : "«چت»"}
+                              ذخیره می‌شوند.
+                            </p>
+                            <div class="session-list">
+                              ${drawerSessions.length === 0
+                                ? html`<div class="empty">
+                                    هنوز نشستی وجود ندارد.
+                                  </div>`
+                                : drawerSessions.map(
+                                    (session) => html`
+                                      <div
+                                        key=${session.id}
+                                        class=${"session-row" +
+                                        (drawerActiveSession &&
+                                        drawerActiveSession.id === session.id
+                                          ? " active"
+                                          : "")}
+                                      >
+                                        ${renameId === session.id
+                                          ? html`
+                                              <div class="session-rename grow">
+                                                <input
+                                                  class="input"
+                                                  autocomplete="off"
+                                                  autoFocus=${true}
+                                                  aria-label="نام نشست"
+                                                  value=${renameValue}
+                                                  onInput=${(event) =>
+                                                    setRenameValue(
+                                                      event.currentTarget.value,
+                                                    )}
+                                                  onKeyDown=${(event) => {
+                                                    if (event.key === "Enter") {
+                                                      event.preventDefault();
+                                                      commitRename(session.id);
+                                                    }
+                                                    if (event.key === "Escape") {
+                                                      event.preventDefault();
+                                                      event.stopPropagation();
+                                                      cancelRename();
+                                                    }
+                                                  }}
+                                                />
+                                                <button
+                                                  type="button"
+                                                  class="mini-icon-btn"
+                                                  aria-label="ذخیرهٔ نام نشست"
+                                                  title="ذخیره"
+                                                  onClick=${() =>
+                                                    commitRename(session.id)}
+                                                >
+                                                  <${Icon}
+                                                    name="check"
+                                                    size=${17}
+                                                  />
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  class="mini-icon-btn"
+                                                  aria-label="لغو ویرایش نام"
+                                                  title="لغو"
+                                                  onClick=${cancelRename}
+                                                >
+                                                  <${Icon}
+                                                    name="close"
+                                                    size=${17}
+                                                  />
+                                                </button>
+                                              </div>
+                                            `
+                                          : html`
+                                              <button
+                                                type="button"
+                                                class="session-open"
+                                                title=${session.title}
+                                                aria-current=${drawerActiveSession &&
+                                                drawerActiveSession.id ===
+                                                  session.id
+                                                  ? "true"
+                                                  : "false"}
+                                                onClick=${() =>
+                                                  openSession(
+                                                    session.mode,
+                                                    session.id,
+                                                  )}
+                                              >
+                                                <span class="session-title">
+                                                  ${session.title}
+                                                </span>
+                                                <span class="session-meta">
+                                                  ${faNumber(
+                                                    session.messages.length,
+                                                  )}
+                                                  پیام
+                                                </span>
+                                              </button>
+                                              <div class="session-actions">
+                                                <button
+                                                  type="button"
+                                                  class="mini-icon-btn"
+                                                  aria-label=${"ویرایش نام " +
+                                                  session.title}
+                                                  title="ویرایش نام"
+                                                  onClick=${() =>
+                                                    beginRename(session)}
+                                                >
+                                                  <${Icon}
+                                                    name="pencil"
+                                                    size=${16}
+                                                  />
+                                                </button>
+                                                <button
+                                                  type="button"
+                                                  class="mini-icon-btn danger"
+                                                  aria-label=${"حذف " +
+                                                  session.title}
+                                                  title="حذف نشست"
+                                                  onClick=${() =>
+                                                    deleteSession(session)}
+                                                >
+                                                  <${Icon}
+                                                    name="trash"
+                                                    size=${16}
+                                                  />
+                                                </button>
+                                              </div>
+                                            `}
+                                      </div>
+                                    `,
+                                  )}
+                            </div>
+                          </div>
+                        `
+                      : null}
+                  </section>
+
+                  <section class="drawer-section">
+                    <button
+                      type="button"
+                      class="section-head"
+                      aria-expanded=${toolSection === "files"
+                        ? "true"
+                        : "false"}
+                      onClick=${() =>
+                        setToolSection(
+                          toolSection === "files" ? "" : "files",
+                        )}
+                    >
+                      <${Icon} name="folder" size=${18} />
+                      <span>مدیریت فایل</span>
+                      <${Icon} name="chevron-down" size=${17} className="chev" />
+                    </button>
+                    ${toolSection === "files"
+                      ? html`
+                          <div class="section-body">
+                            <p class="drawer-note">
+                              مرور، ویرایش، ساخت، جستجو و انتقال فایل‌های
+                              workspace برنامه.
+                            </p>
+                            <button
+                              type="button"
+                              class="btn btn-primary btn-small btn-block"
+                              onClick=${() => openPage("files")}
+                            >
+                              <${Icon} name="file" size=${16} /> باز کردن مدیریت
+                              فایل
+                            </button>
+                            <p class="drawer-note">
+                              این بخش از پلاگین
+                              <code dir="ltr">tool-fs</code> استفاده می‌کند؛ باید
+                              نصب و فعال باشد.
+                            </p>
+                          </div>
+                        `
+                      : null}
+                  </section>
+                </div>
+              </aside>
+            </div>
+          `
+        : null}
+
+      ${confirmDialog.pending
+        ? html`<${ConfirmDialog}
+            message=${confirmDialog.pending}
+            onDecide=${confirmDialog.decide}
+          />`
+        : null}
 
       ${runner.pending
         ? html`<${ApprovalModal}
