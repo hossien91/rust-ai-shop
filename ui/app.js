@@ -111,11 +111,48 @@ async function api(path, options = {}) {
   return data;
 }
 
-async function callTool(tool, input, plugin, approval) {
+async function callTool(tool, input, plugin, approval, signal) {
   const body = { tool, input: input === undefined ? {} : input };
   if (plugin) body.plugin = plugin;
   if (approval) body.approval = approval;
-  return api("/call", { method: "POST", body });
+  return api("/call", { method: "POST", body, signal });
+}
+
+// The chat becomes an agent conversation only while the `agent` plugin is
+// loaded. Fetching `/plugins` per send keeps enable/disable/install changes
+// effective without a UI reload; any failure falls back to plain chat.
+async function agentPluginReady() {
+  try {
+    const data = await api("/plugins");
+    const body = (data && data.result) || data || {};
+    const plugins = Array.isArray(body)
+      ? body
+      : Array.isArray(body.plugins)
+        ? body.plugins
+        : [];
+    return plugins.some(
+      (plugin) =>
+        plugin &&
+        plugin.id === "agent" &&
+        plugin.enabled !== false &&
+        (!plugin.status || plugin.status === "loaded"),
+    );
+  } catch (_) {
+    return false;
+  }
+}
+
+function pluginToolNames(calls) {
+  return (Array.isArray(calls) ? calls : [])
+    .map((call) => {
+      if (typeof call === "string") return call;
+      if (!call || typeof call !== "object") return "";
+      if (call.function && typeof call.function.name === "string") {
+        return call.function.name;
+      }
+      return typeof call.name === "string" ? call.name : "";
+    })
+    .filter(Boolean);
 }
 
 function hasSecret(name) {
@@ -447,7 +484,7 @@ function loadSkills() {
     .filter(Boolean);
 }
 
-function buildChatSystemPrompt(mode, skills) {
+function buildChatSkillPrompt(mode, skills) {
   const config = AGENT_MODES[mode] || AGENT_MODES.chat;
   const active = (Array.isArray(skills) ? skills : []).filter(
     (skill) =>
@@ -457,9 +494,8 @@ function buildChatSystemPrompt(mode, skills) {
       String(skill.name || "").trim() &&
       String(skill.content || "").trim(),
   );
-  if (active.length === 0) return CHAT_BASE_PROMPT;
+  if (active.length === 0) return "";
   return (
-    CHAT_BASE_PROMPT +
     "\n\nمهارت‌های فعال بخش «" +
     config.label +
     "» (فقط در همین بخش استفاده شوند):\n\n" +
@@ -473,6 +509,10 @@ function buildChatSystemPrompt(mode, skills) {
       )
       .join("\n\n")
   );
+}
+
+function buildChatSystemPrompt(mode, skills) {
+  return CHAT_BASE_PROMPT + buildChatSkillPrompt(mode, skills);
 }
 
 // The provider plugin accepts one text string per message, so attachments are
@@ -879,34 +919,100 @@ function ChatPage({
     setError("");
     const controller = new AbortController();
     abortRef.current = controller;
+    let usingAgent = false;
     try {
-      const history = next
-        .filter((message) => !message.error)
-        .map(messageForRequest);
-      const payload = {
-        model,
-        messages: [
+      const agentReady = await agentPluginReady();
+      if (controller.signal.aborted) return;
+      let content = "";
+      let calls = [];
+      let meta = "";
+      let usage = null;
+      if (agentReady) {
+        // When the agent plugin is loaded, the chat runs a real agent turn
+        // through `POST /call` so the model sees the tool catalog and the
+        // host executes its tool calls. The agent persists the session in kv.
+        usingAgent = true;
+        const task =
+          messageForRequest(userMessage).content +
+          buildChatSkillPrompt(mode, skills);
+        const response = await callTool(
+          "agent.run",
           {
-            role: "system",
-            content: buildChatSystemPrompt(mode, skills),
+            task,
+            session_id: "ui:" + session.id,
+            max_steps: 8,
           },
-          ...history,
-        ],
-      };
-      const data = await api("/v1/chat/completions", {
-        method: "POST",
-        body: payload,
-        signal: controller.signal,
-      });
-      const content =
-        data && data.choices && data.choices[0] && data.choices[0].message
-          ? data.choices[0].message.content
-          : "";
-      const calls = Array.isArray(data && data.usage && data.tool_calls)
-        ? data.usage.tool_calls
-        : [];
-      const meta = data && data.model ? "مدل: " + data.model : "";
-      const usage = normalizeUsage(data && data.usage);
+          "agent",
+          undefined,
+          controller.signal,
+        );
+        if (response && response.requires_approval) {
+          throw new Error(
+            "agent.run نیاز به تأیید دارد و از چت پشتیبانی نمی‌شود.",
+          );
+        }
+        const result =
+          response &&
+          Object.prototype.hasOwnProperty.call(response, "result")
+            ? response.result
+            : response;
+        const answer = result && result.answer;
+        content =
+          typeof answer === "string"
+            ? answer
+            : answer == null
+              ? ""
+              : typeof answer === "object"
+                ? JSON.stringify(answer)
+                : String(answer);
+        const steps = Array.isArray(result && result.steps)
+          ? result.steps
+          : [];
+        calls = [];
+        for (const step of steps) {
+          const stepCalls =
+            step && Array.isArray(step.tool_calls) ? step.tool_calls : [];
+          for (const call of stepCalls) {
+            if (call && typeof call.name === "string") calls.push(call.name);
+          }
+        }
+        meta =
+          "ایجنت: " +
+          (calls.length > 0
+            ? faNumber(calls.length) + " ابزار"
+            : "پاسخ بدون ابزار");
+        if (result && result.stopped === "max_steps") {
+          content += "\n\n[ایجنت به سقف گام‌ها رسید.]";
+        }
+      } else {
+        const history = next
+          .filter((message) => !message.error)
+          .map(messageForRequest);
+        const payload = {
+          model,
+          messages: [
+            {
+              role: "system",
+              content: buildChatSystemPrompt(mode, skills),
+            },
+            ...history,
+          ],
+        };
+        const data = await api("/v1/chat/completions", {
+          method: "POST",
+          body: payload,
+          signal: controller.signal,
+        });
+        content =
+          data && data.choices && data.choices[0] && data.choices[0].message
+            ? data.choices[0].message.content
+            : "";
+        calls = Array.isArray(data && data.usage && data.usage.tool_calls)
+          ? data.usage.tool_calls
+          : [];
+        meta = data && data.model ? "مدل: " + data.model : "";
+        usage = normalizeUsage(data && data.usage);
+      }
       const reply = {
         role: "assistant",
         content: String(content) || "(پاسخی برنگشت)",
@@ -925,7 +1031,9 @@ function ChatPage({
         ...next,
         {
           role: "assistant",
-          content: "خطا در پاسخ مدل: " + message,
+          content:
+            (usingAgent ? "خطا در اجرای ایجنت: " : "خطا در پاسخ مدل: ") +
+            message,
           error: true,
         },
       ]);
@@ -1045,6 +1153,11 @@ function ChatPage({
                 ${message.calls && message.calls.length > 0
                   ? html`<span class="bubble-meta">
                       اجرای ابزار: ${faNumber(message.calls.length)}
+                    </span>`
+                  : null}
+                ${pluginToolNames(message.calls).length > 0
+                  ? html`<span class="bubble-meta" dir="ltr">
+                      ${pluginToolNames(message.calls).join(" · ")}
                     </span>`
                   : null}
                 ${message.meta
