@@ -13,7 +13,7 @@
 # `plugin_toml_matches_the_manifest` keeps the two in sync.
 id = "zenproxy"
 name = "Zen proxy"
-version = "0.2.1"
+version = "0.2.2"
 capabilities = ["log", "kv", "http:127.0.0.1,opencode.ai", "secrets"]
 
 # The role this plugin plays for others: callers ask the host's service
