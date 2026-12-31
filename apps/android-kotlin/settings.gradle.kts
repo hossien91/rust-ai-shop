@@ -1,11 +1,15 @@
 pluginManagement {
     repositories {
-        // Aliyun mirrors first: dl.google.com GET is blocked in this
-        // environment (404 on every artifact GET). Google repos remain
-        // as fallback where they work.
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        maven { url = uri("https://maven.aliyun.com/repository/central") }
-        maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        // Locally, Aliyun mirrors come first: dl.google.com GET is blocked
+        // in this environment (404 on every artifact GET). On GitHub-hosted
+        // runners (CI=true) the official repositories are reachable and the
+        // mirrors occasionally answer with a 502, which Gradle treats as a
+        // hard failure instead of falling through to the next repository.
+        if (System.getenv("CI").isNullOrEmpty()) {
+            maven { url = uri("https://maven.aliyun.com/repository/google") }
+            maven { url = uri("https://maven.aliyun.com/repository/central") }
+            maven { url = uri("https://maven.aliyun.com/repository/gradle-plugin") }
+        }
         google()
         mavenCentral()
         gradlePluginPortal()
@@ -22,8 +26,10 @@ pluginManagement {
 dependencyResolutionManagement {
     repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
     repositories {
-        maven { url = uri("https://maven.aliyun.com/repository/google") }
-        maven { url = uri("https://maven.aliyun.com/repository/central") }
+        if (System.getenv("CI").isNullOrEmpty()) {
+            maven { url = uri("https://maven.aliyun.com/repository/google") }
+            maven { url = uri("https://maven.aliyun.com/repository/central") }
+        }
         google()
         mavenCentral()
     }
