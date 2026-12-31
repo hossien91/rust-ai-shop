@@ -4,10 +4,12 @@
 //! `plugin_*` exports; the plugin calls the `host_*` imports. This plugin
 //! uses five of them: `host_log`, `host_kv_get`, `host_kv_set`,
 //! `host_secret` and `host_http` — the secret is the optional BYOK Zen key,
-//! KV stores the chat-picker model selection (`proxy.selection.*`), and the
-//! HTTP calls are the chat completion, the live catalog and the health
-//! check. `host_spawn` is not imported because the manifest does not ask
-//! for `process`.
+//! KV stores the chat-picker model selection (`proxy.selection.*`) and the
+//! per-model health cache, and the HTTP calls are the chat completion, the
+//! live catalog and the health check. Retry backoff waits inside WASI through
+//! `std::thread::sleep` (`poll_oneoff`), so it adds no host import.
+//! `host_spawn` is not imported because the manifest does not ask for
+//! `process`.
 //!
 //! # Framing of `plugin_call`
 //!
@@ -255,6 +257,10 @@ impl Context for ExtismContext {
         self.require(&Capability::Secrets)?;
         let bytes = self.host_call("secret", host_secret, name)?;
         Ok(Secret::new(bytes))
+    }
+
+    fn sleep_ms(&mut self, ms: u64) {
+        std::thread::sleep(std::time::Duration::from_millis(ms));
     }
 
     fn spawn(&mut self, _request: SpawnRequest<'_>) -> Result<SpawnResult, PluginError> {

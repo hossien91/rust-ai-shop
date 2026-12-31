@@ -967,6 +967,7 @@ function ChatPage({
             task,
             session_id: "ui:" + session.id,
             max_steps: 8,
+            ...(model ? { model } : {}),
           },
           "agent",
           undefined,

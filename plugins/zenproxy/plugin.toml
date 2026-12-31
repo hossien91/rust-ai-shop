@@ -7,13 +7,14 @@
 # route cannot be reached. It reads the optional BYOK key from the secret
 # `zen_api_key`; anonymous access uses the public bearer. `kv` stores the
 # chat-picker model selection (catalog models and custom ids) that the
-# settings page edits through `proxy.selection.*`. The host registers this
+# settings page edits through `proxy.selection.*`, plus a per-model health
+# cache used to order retries and fallbacks. The host registers this
 # manifest before it loads zenproxy.wasm, and the module reports the same
 # manifest through its `plugin_manifest` export;
 # `plugin_toml_matches_the_manifest` keeps the two in sync.
 id = "zenproxy"
 name = "Zen proxy"
-version = "0.2.3"
+version = "0.2.4"
 capabilities = ["log", "kv", "http:127.0.0.1,opencode.ai", "secrets"]
 
 # The role this plugin plays for others: callers ask the host's service

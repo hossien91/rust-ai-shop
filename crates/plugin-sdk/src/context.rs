@@ -437,6 +437,15 @@ pub trait Context {
         })
     }
 
+    /// Pause the plugin for `ms` milliseconds.
+    ///
+    /// The default is a no-op so native and test contexts need not wait.
+    /// The WASM adapter backs it with WASI's `poll_oneoff`; it adds no host
+    /// import, so older hosts keep running newer plugins.
+    fn sleep_ms(&mut self, ms: u64) {
+        let _ = ms;
+    }
+
     /// The service roles the host's bridge currently publishes — the
     /// discovery call behind an orchestrator's tool catalog (`tool_list`).
     /// Read-only, no capability needed, like [`system_info`](Context::system_info).

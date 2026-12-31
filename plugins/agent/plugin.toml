@@ -3,7 +3,7 @@
 # `plugin_toml_matches_the_manifest` keeps the two in sync.
 id = "agent"
 name = "Agent loop"
-version = "0.1.1"
+version = "0.1.2"
 # `service:*` — the orchestrator reaches every role the bridge publishes
 # (`tool_call`); the host's access mode still gates what a write may do.
 capabilities = ["log", "kv", "service:*"]

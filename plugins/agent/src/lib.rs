@@ -70,7 +70,7 @@ pub const TOOLS: &[Tool] = &[
     Tool::with_schema(
         "agent.run",
         "Run one agent turn: loop against the model, execute its tool calls, and return the final answer with a step log.",
-        r#"{"type":"object","properties":{"task":{"type":"string","description":"What the user wants done."},"session_id":{"type":"string","description":"Persist and resume the conversation under this key."},"max_steps":{"type":"integer","description":"Upper bound on model rounds; default 8, clamped to 1..=32."}},"required":["task"]}"#,
+        r#"{"type":"object","properties":{"task":{"type":"string","description":"What the user wants done."},"session_id":{"type":"string","description":"Persist and resume the conversation under this key."},"max_steps":{"type":"integer","description":"Upper bound on model rounds; default 8, clamped to 1..=32."},"model":{"type":"string","description":"Model id to forward to the model provider on every round; omit it to use the provider's own selection."}},"required":["task"]}"#,
     ),
     Tool::new("agent.tools.list", "List this plugin's tools."),
 ];
@@ -88,6 +88,10 @@ struct RunInput {
     /// is clamped to `1..=`[`MAX_STEPS`].
     #[serde(default)]
     max_steps: Option<u32>,
+    /// Model id forwarded to the `model` service on every round; omitted
+    /// means the provider keeps its own default or configured selection.
+    #[serde(default)]
+    model: Option<String>,
 }
 
 /// Why the turn loop stopped.
@@ -474,10 +478,11 @@ impl<C: Context> AgentPlugin<C> {
 
     /// Run one agent turn.
     ///
-    /// Parses the `{task, session_id?, max_steps?}` input, resumes the
-    /// persisted conversation when `session_id` names one, then loops up
+    /// Parses the `{task, session_id?, max_steps?, model?}` input, resumes
+    /// the persisted conversation when `session_id` names one, then loops up
     /// to `max_steps` rounds against the `model` service: every round
-    /// offers the tool registry, echoes the assistant message back and
+    /// forwards `model` when given, offers the tool registry, echoes the
+    /// assistant message back and
     /// answers its tool calls with `role: "tool"` messages. The full
     /// message array is persisted after each round when `session_id` is
     /// present, and kv failures are propagated, never swallowed.
@@ -490,6 +495,7 @@ impl<C: Context> AgentPlugin<C> {
             task,
             session_id,
             max_steps,
+            model,
         } = serde_json::from_slice(input).map_err(|error| {
             PluginError::invalid_input(
                 "agent.run",
@@ -497,6 +503,11 @@ impl<C: Context> AgentPlugin<C> {
             )
         })?;
         let max_steps = max_steps.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, MAX_STEPS);
+        let model = model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .map(str::to_owned);
         let namespace = session_id.as_deref().unwrap_or(DEFAULT_SESSION);
 
         // The catalog is rebuilt every run: a fresh prompt carries it and
@@ -539,10 +550,13 @@ impl<C: Context> AgentPlugin<C> {
         for _ in 0..max_steps {
             // a. every round offers the whole registry, so the model can
             // pick a tool again after seeing one run.
-            let request = json!({
+            let mut request = json!({
                 "messages": messages,
                 "tools": tool_definitions(),
             });
+            if let Some(model) = &model {
+                request["model"] = json!(model);
+            }
             let body = serde_json::to_vec(&request).map_err(|error| PluginError::Internal {
                 message: format!("encoding the model request: {error}"),
             })?;
@@ -680,7 +694,7 @@ impl<C: Context> Plugin for AgentPlugin<C> {
         Manifest {
             id: PluginId::new("agent").expect("`agent` is a valid plugin id"),
             name: "Agent loop".to_string(),
-            version: "0.1.1".parse().expect("`0.1.0` is a valid version"),
+            version: "0.1.2".parse().expect("`0.1.2` is a valid version"),
             // The agent provides nothing: it is a caller, not a role
             // other plugins bridge to.
             provides: BTreeMap::new(),
@@ -945,6 +959,36 @@ mod tests {
             plugin.context.requests[0]["messages"][1]["content"],
             json!("greet me")
         );
+        assert!(
+            plugin.context.requests[0].get("model").is_none(),
+            "without a selected model the provider keeps its own default"
+        );
+    }
+
+    #[test]
+    fn the_selected_model_is_forwarded_to_every_model_round() {
+        let mut plugin = plugin(vec![
+            tool_call_round("call_1", "memory_set", r#"{"key":"mood","value":"sunny"}"#),
+            direct_answer("sunny"),
+        ]);
+        let output = plugin
+            .call(
+                "agent.run",
+                br#"{"task":"remember the mood","session_id":"s1","model":"deepseek-v4.1-flash-free"}"#,
+            )
+            .expect("run");
+        let value: Value = serde_json::from_slice(&output).expect("output json");
+        assert_eq!(value["answer"], json!("sunny"));
+        assert_eq!(plugin.context.requests.len(), 2);
+        assert!(
+            plugin
+                .context
+                .requests
+                .iter()
+                .all(|request| request["model"] == json!("deepseek-v4.1-flash-free")),
+            "the selected model reaches every round: {:?}",
+            plugin.context.requests
+        );
     }
 
     #[test]
@@ -1193,7 +1237,7 @@ mod tests {
         let manifest = AgentPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "agent");
         assert_eq!(manifest.name, "Agent loop");
-        assert_eq!(manifest.version.to_string(), "0.1.1");
+        assert_eq!(manifest.version.to_string(), "0.1.2");
         assert!(manifest.provides.is_empty());
         assert_eq!(manifest.requires.len(), 2);
         assert!(manifest.requires.contains_key("storage"));

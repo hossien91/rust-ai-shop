@@ -56,9 +56,10 @@
   روی `ChatMessage` — شکل کامل turn ابزاری OpenAI.
 
 ### `plugins/agent`
-- `agent.run`: ورودی `{task, session_id?, max_steps?}` (پیش‌فرض ۸، محدود
-  ۱..=۳۲)؛ خروجی `{session_id, answer, stopped: done|max_steps, steps}` با
-  لاگ کامل هر گام.
+- `agent.run`: ورودی `{task, session_id?, max_steps?, model?}` (پیش‌فرض ۸،
+  محدود ۱..=۳۲؛ `model` اختیاری در هر دور به `model.chat` فرستاده می‌شود)؛
+  خروجی `{session_id, answer, stopped: done|max_steps, steps}` با لاگ کامل هر
+  گام.
 - registry ابزار نسخهٔ ۱: `memory_set`/`memory_get` روی `kv` با فضای نام
   `agent:mem:<session>:<key>`؛ ابزار ناشناخته و آرگومان خراب به نتیجهٔ خطایی
   تبدیل می‌شوند تا یک تماس خراب کل حلقه را نکشد.

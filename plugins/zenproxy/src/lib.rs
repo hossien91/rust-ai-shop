@@ -10,9 +10,12 @@
 //!
 //! - [`ZenProxyPlugin::chat`] (`model.chat`): POSTs an OpenAI-shaped chat
 //!   completion to `https://opencode.ai/inference/openai/v1/chat/completions`
-//!   and returns the assistant reply. On `429`/`5xx` it falls back to the
-//!   next free model in the baked catalog (up to [`MAX_CHAT_ATTEMPTS`] tries),
-//!   mirroring upstream's auto-fallback.
+//!   and returns the assistant reply. The requested model is tried first;
+//!   `429`/`5xx`/transport failures retry the same model once after a short
+//!   backoff, then fall back through every free-model candidate (up to
+//!   [`MAX_CHAT_MODELS`] models), mirroring upstream's auto-fallback.
+//!   Per-model health is cached in KV so later calls prefer recently healthy
+//!   models and deprioritize cooling ones.
 //! - [`ZenProxyPlugin::models`] (`proxy.models`): GETs the live free-model
 //!   catalog from `https://opencode.ai/inference/v1/models` and falls back to
 //!   the baked catalog when upstream is unreachable or the body does not parse.
@@ -347,9 +350,91 @@ impl AttemptFailure {
     }
 }
 
-/// How many chat completions to try before giving up: the requested (or
-/// default) model plus free-model fallbacks.
-pub const MAX_CHAT_ATTEMPTS: usize = 3;
+/// Build the surfaced error for an answered retryable attempt: the upstream
+/// status, its snippet and its `Retry-After` when it sent one.
+fn attempt_error(status: u16, failure: &AttemptFailure) -> PluginError {
+    let mut message = format!(
+        "chat completions failed with status {}: {}",
+        failure.status.unwrap_or(status),
+        failure.snippet,
+    );
+    if let Some(secs) = failure.retry_after_secs {
+        message.push_str(&format!(" (retry after {secs}s)"));
+    }
+    PluginError::Host {
+        operation: "http",
+        message,
+    }
+}
+
+/// How long to wait before retry number `attempt` (1 for the first retry):
+/// exponential from [`RETRY_BACKOFF_BASE_MS`], raised to an upstream
+/// `Retry-After` and clamped to [`RETRY_BACKOFF_MAX_MS`].
+fn retry_delay_ms(attempt: usize, retry_after_secs: Option<u64>) -> u64 {
+    let shift = (attempt.saturating_sub(1)).min(6) as u32;
+    let backoff = RETRY_BACKOFF_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(RETRY_BACKOFF_MAX_MS);
+    let hinted = retry_after_secs
+        .map(|secs| secs.saturating_mul(1000))
+        .unwrap_or(0);
+    backoff.max(hinted).min(RETRY_BACKOFF_MAX_MS)
+}
+
+/// Record a retryable failure for `model`: grow its consecutive-failure
+/// count and put it in cooldown for an exponentially longer window, or for
+/// the upstream's `Retry-After` when that is longer (both capped at
+/// [`MODEL_COOLDOWN_MAX_MS`]).
+fn record_model_failure(
+    health: &mut BTreeMap<String, ModelHealth>,
+    model: &str,
+    retry_after: Option<u64>,
+) {
+    let entry = health.entry(model.to_owned()).or_default();
+    entry.failures = entry.failures.saturating_add(1);
+    let shift = entry.failures.saturating_sub(1).min(6) as u32;
+    let backoff = MODEL_COOLDOWN_BASE_MS
+        .saturating_mul(1u64 << shift)
+        .min(MODEL_COOLDOWN_MAX_MS);
+    let hinted = retry_after
+        .map(|secs| secs.saturating_mul(1000))
+        .unwrap_or(0)
+        .min(MODEL_COOLDOWN_MAX_MS);
+    entry.fail_until_ms = now_ms().saturating_add(backoff.max(hinted));
+}
+
+/// Record a successful reply for `model`: clear its cooldown and failure
+/// count and remember when it last answered so later calls try it earlier.
+fn record_model_success(health: &mut BTreeMap<String, ModelHealth>, model: &str) {
+    let entry = health.entry(model.to_owned()).or_default();
+    entry.last_ok_ms = now_ms().max(1);
+    entry.fail_until_ms = 0;
+    entry.failures = 0;
+}
+
+/// Attempts spent on one model before moving to the next: the initial
+/// request plus one same-model retry after a short backoff.
+pub const ATTEMPTS_PER_MODEL: usize = 2;
+
+/// Upper bound on distinct models one chat call may try.
+pub const MAX_CHAT_MODELS: usize = 16;
+
+/// Hard safety cap on the requests one chat call may make across all
+/// candidates (rotation repeats do not consume a model attempt).
+pub const MAX_CHAT_ATTEMPTS: usize = MAX_CHAT_MODELS * ATTEMPTS_PER_MODEL;
+
+/// First same-model retry delay; later retries double it.
+pub const RETRY_BACKOFF_BASE_MS: u64 = 500;
+
+/// Longest a single in-call retry waits, including an upstream `Retry-After`
+/// clamp so one chat call cannot stall for an hour.
+pub const RETRY_BACKOFF_MAX_MS: u64 = 3_000;
+
+/// First health cooldown after a model fails; later failures double it.
+pub const MODEL_COOLDOWN_BASE_MS: u64 = 30_000;
+
+/// Longest health cooldown, also the cap for an upstream `Retry-After`.
+pub const MODEL_COOLDOWN_MAX_MS: u64 = 60 * 60_000;
 
 /// The free-model catalog baked in as a last resort: the plugin still serves
 /// free models when the live catalog is missing or unreachable. These are
@@ -372,6 +457,27 @@ pub const BAKED_MODELS: &[&str] = &[
 /// KV key holding the models chosen for the chat picker and the manually
 /// added custom ids ([`ModelSelection`]).
 pub const MODEL_SELECTION_KEY: &str = "zen:model_selection";
+
+/// KV key holding the per-model health cache ([`ModelHealth`]).
+pub const MODEL_HEALTH_KEY: &str = "zen:model_health";
+
+/// The cached outcome of one free model, persisted between chat calls so a
+/// healthy model stays preferred and a cooling one drops down the chain.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelHealth {
+    /// Unix milliseconds of the last successful reply, or `0` when it has
+    /// not answered successfully yet.
+    #[serde(default)]
+    pub last_ok_ms: u64,
+    /// Unix milliseconds before which the model is cooling down, or `0`
+    /// when it is ready.
+    #[serde(default)]
+    pub fail_until_ms: u64,
+    /// Consecutive failures since the last success, used to grow the next
+    /// cooldown.
+    #[serde(default)]
+    pub failures: u32,
+}
 
 /// A saved chat-picker selection.
 ///
@@ -631,7 +737,7 @@ pub const DEFAULT_MODEL: &str = BAKED_MODELS[0];
 pub const TOOLS: &[Tool] = &[
     Tool::with_schema(
         "model.chat",
-        "Send a chat completion request to OpenCode Zen's free models and return the assistant's reply; falls back to the next free model on 429/5xx.",
+        "Send a chat completion request to OpenCode Zen's free models and return the assistant's reply. The requested model is tried first; on 429/5xx transport errors it retries once after a short backoff, then falls back through every free-model candidate (up to 16 models) while caching per-model health in KV. Selected model is always first even if health says cooling; later calls prefer recently-healthy models and deprioritise cooling ones.",
         r#"{"type":"object","properties":{"model":{"type":"string","description":"Free-model id; defaults to the first catalog model. Unknown ids are sent as-is."},"messages":{"type":"array","description":"The conversation so far.","items":{"type":"object","properties":{"role":{"type":"string","enum":["system","user","assistant","tool"]},"content":{"type":"string"},"tool_call_id":{"type":"string"},"tool_calls":{"type":"array","items":{"type":"object","properties":{"id":{"type":"string"},"function":{"type":"object","properties":{"name":{"type":"string"},"arguments":{"type":"string"}}},"type":"function"}}}},"required":["role","content"]}},"temperature":{"type":"number","description":"Sampling temperature, 0..=2."},"max_tokens":{"type":"integer","description":"Upper bound on reply tokens."},"tools":{"type":"array","description":"Tools the model may call, in OpenAI's function-tool shape; replies come back as tool_calls."}},"required":["messages"]}"#,
     ),
     Tool::with_schema(
@@ -1191,37 +1297,110 @@ impl<C: Context> ZenProxyPlugin<C> {
         })
     }
 
-    /// The next model to try after `current` failed: the next entry of the
-    /// saved chat-picker selection when there is one, otherwise the next
-    /// baked model not tried yet. `current` again when the chain is
-    /// exhausted (the attempt cap still bounds the loop).
-    fn next_model(&mut self, current: &str, tried: &[String]) -> String {
-        let models: Vec<String> = match self.stored_selection() {
-            Some(selection) if !selection.selected.is_empty() => selection.selected,
-            _ => BAKED_MODELS
-                .iter()
-                .map(|model| (*model).to_string())
-                .collect(),
+    /// The ordered model candidates for one chat call.
+    ///
+    /// An explicitly requested model is always first, even when the health
+    /// cache says it is cooling: the caller asked for it by name. Without
+    /// one (an older caller or a request with no `model` field), the whole
+    /// pool is health-ordered. The pool is the saved chat-picker selection
+    /// followed by the baked free catalog (deduped, capped at
+    /// [`MAX_CHAT_MODELS`]); ready models with a recorded success come
+    /// first (most recent success first), then untried ready models, then
+    /// cooling models ordered by when their cooldown ends.
+    fn chat_candidates(
+        &mut self,
+        requested: Option<&str>,
+        health: &BTreeMap<String, ModelHealth>,
+    ) -> Vec<String> {
+        let mut pool: Vec<String> = Vec::new();
+        if let Some(selection) = self.stored_selection() {
+            pool.extend(selection.selected);
+        }
+        pool.extend(BAKED_MODELS.iter().map(|model| (*model).to_string()));
+
+        let mut candidates = Vec::new();
+        if let Some(model) = requested {
+            candidates.push(model.to_string());
+        }
+        for model in pool {
+            if candidates.len() >= MAX_CHAT_MODELS {
+                break;
+            }
+            if valid_model_id(&model) && !candidates.contains(&model) {
+                candidates.push(model);
+            }
+        }
+
+        let now = now_ms();
+        let rank = |(index, model): &(usize, String)| -> (u8, u64, usize) {
+            match health.get(model) {
+                Some(entry) if entry.fail_until_ms > now => (2, entry.fail_until_ms, *index),
+                Some(entry) if entry.last_ok_ms > 0 => (0, u64::MAX - entry.last_ok_ms, *index),
+                _ => (1, 0, *index),
+            }
         };
-        models
+        let requested = requested.map(str::to_owned);
+        let mut rest: Vec<(usize, String)> = candidates
             .into_iter()
-            .find(|model| !tried.contains(model) && model.as_str() != current)
-            .unwrap_or_else(|| current.to_string())
+            .enumerate()
+            .filter(|(_, model)| requested.as_deref() != Some(model.as_str()))
+            .collect();
+        rest.sort_by(|left, right| rank(left).cmp(&rank(right)));
+
+        let mut ordered = Vec::with_capacity(rest.len() + usize::from(requested.is_some()));
+        if let Some(requested) = requested {
+            ordered.push(requested);
+        }
+        ordered.extend(rest.into_iter().map(|(_, model)| model));
+        ordered
+    }
+
+    /// Load the cached model health from KV; an absent or unreadable cache
+    /// (or a context without KV) means no history yet.
+    fn stored_health(&mut self) -> BTreeMap<String, ModelHealth> {
+        self.context
+            .kv_get(MODEL_HEALTH_KEY)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persist the health cache on a best-effort basis: it only orders
+    /// future attempts, so a KV refusal or write failure must not fail a
+    /// chat the user is waiting for.
+    fn store_health(&mut self, health: &BTreeMap<String, ModelHealth>) {
+        if health.is_empty() {
+            return;
+        }
+        let Ok(bytes) = serde_json::to_vec(health) else {
+            return;
+        };
+        let _ = self.context.kv_set(MODEL_HEALTH_KEY, &bytes);
     }
 
     /// Parse `input` as a [`ChatRequest`], POST it to the direct route and
     /// serialise the assistant reply as [`ChatOutput`].
     ///
-    /// Order of events: the direct route only. A spent-allowance `429`
-    /// rotates the session identity and repeats the same attempt once
-    /// (mirroring the gateway's "rotated identity" move); a retryable
-    /// failure hands the attempt to the next free model (up to
-    /// [`MAX_CHAT_ATTEMPTS`] attempts). The local gateway (`127.0.0.1:8888`)
-    /// is never probed from here: on the device it is always down, and a
-    /// dead-gateway probe used to mask the direct route's real `429`.
-    /// Malformed input is [`PluginError::InvalidInput`]; a
-    /// non-retryable or exhausted failure is [`PluginError::Host`] carrying
-    /// the status and a snippet of the body. Missing capabilities surface as
+    /// Order of events: the direct route only. An explicitly requested model
+    /// is tried first; without one the cached health orders the pool (with
+    /// [`DEFAULT_MODEL`] first when there is no history yet). A retryable
+    /// failure (`429`, `5xx`, an `unavailable` `400`, or a transport error)
+    /// retries the same model once after [`retry_delay_ms`]; when those
+    /// attempts are spent the chain moves through every prepared candidate
+    /// ([`MAX_CHAT_MODELS`] at most) and remembers the outcome in the KV
+    /// health cache. A spent-allowance `429` rotates the session identity
+    /// and repeats the same attempt once without consuming a model attempt.
+    /// A plain `400` or a deprecated model (`410`) is surfaced without
+    /// fallback. When the chain is exhausted the error is the requested
+    /// model's first verdict, carrying the upstream `Retry-After` when it
+    /// sent one.
+    ///
+    /// The local gateway (`127.0.0.1:8888`) is never probed from here: on
+    /// the device it is always down, and a dead-gateway probe used to mask
+    /// the direct route's real `429`. Malformed input is
+    /// [`PluginError::InvalidInput`]; a non-retryable or exhausted failure
+    /// is [`PluginError::Host`]. Missing capabilities surface as
     /// [`PluginError::PermissionDenied`] from the context's guards. This
     /// never panics.
     pub fn chat(&mut self, input: &[u8]) -> Result<Vec<u8>, PluginError> {
@@ -1233,13 +1412,16 @@ impl<C: Context> ZenProxyPlugin<C> {
         })?;
         let authorization = self.authorization()?;
 
-        let mut current = request
+        let requested = request
             .model
-            .clone()
-            .unwrap_or_else(|| DEFAULT_MODEL.to_string());
-        let mut tried: Vec<String> = Vec::new();
-        let mut attempts = 0;
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
+        let mut health = self.stored_health();
+        let candidates = self.chat_candidates(requested, &health);
         let mut identity_rotated = false;
+        let mut total_attempts = 0usize;
+        let mut first_failure: Option<PluginError> = None;
         let now = now_ms();
         if self
             .identity
@@ -1248,114 +1430,157 @@ impl<C: Context> ZenProxyPlugin<C> {
         {
             self.identity = Some(ZenIdentity::mint(now));
         }
-        loop {
-            // Only the direct route shapes messages like agent traffic (the
-            // gateway used to inject its own preamble + manifest; it is no
-            // longer probed from `chat` — see [`Upstream::Gateway`]).
-            let messages = inject_preamble(&request.messages);
-            let body = self.wire_body(&request, &current, &messages, true)?;
-            let response = match self.send_chat(Upstream::Direct, &authorization, &body) {
-                Ok(response) => response,
-                Err(error) => {
-                    // A transport failure on the direct route (DNS refused,
-                    // socket reset): the gateway is dead on this device by
-                    // construction, so there is no other route to probe —
-                    // count it as a spent attempt and try the next model,
-                    // mirroring how an answered retryable status falls
-                    // through below.
-                    self.context.log(
-                        LogLevel::Warn,
-                        &format!("direct route unreachable for `{current}`: {error}"),
-                    )?;
-                    attempts += 1;
-                    tried.push(current.clone());
-                    if attempts >= MAX_CHAT_ATTEMPTS {
-                        return Err(PluginError::Host {
-                            operation: "http",
-                            message: format!(
-                                "chat completions failed: {}",
-                                AttemptFailure::from_error(&error).label,
-                            ),
+
+        'candidates: for (index, current) in candidates.iter().enumerate() {
+            let mut retry_after_secs: Option<u64> = None;
+            'attempts: for attempt in 0..ATTEMPTS_PER_MODEL {
+                if attempt > 0 {
+                    let delay = retry_delay_ms(attempt, retry_after_secs);
+                    self.context.sleep_ms(delay);
+                }
+                // A rotation repeats this same attempt without consuming
+                // one of the per-model attempts.
+                loop {
+                    if total_attempts >= MAX_CHAT_ATTEMPTS {
+                        break 'candidates;
+                    }
+                    // Only the direct route shapes messages like agent
+                    // traffic (the gateway used to inject its own preamble +
+                    // manifest; it is no longer probed from `chat` — see
+                    // [`Upstream::Gateway`]).
+                    let messages = inject_preamble(&request.messages);
+                    let body = self.wire_body(&request, current, &messages, true)?;
+                    total_attempts += 1;
+                    let response = match self.send_chat(Upstream::Direct, &authorization, &body) {
+                        Ok(response) => response,
+                        Err(error) => {
+                            // A transport failure on the direct route (DNS
+                            // refused, socket reset): the gateway is dead on
+                            // this device by construction, so there is no
+                            // other route to probe — retry the same model,
+                            // then fall through to the next candidate.
+                            let failure = AttemptFailure::from_error(&error);
+                            if first_failure.is_none() {
+                                first_failure = Some(PluginError::Host {
+                                    operation: "http",
+                                    message: format!("chat completions failed: {}", failure.label),
+                                });
+                            }
+                            record_model_failure(&mut health, current, None);
+                            self.context.log(
+                                LogLevel::Warn,
+                                &format!("direct route unreachable for `{current}`: {error}"),
+                            )?;
+                            retry_after_secs = None;
+                            if attempt + 1 >= ATTEMPTS_PER_MODEL {
+                                break 'attempts;
+                            }
+                            let delay = retry_delay_ms(attempt + 1, retry_after_secs);
+                            self.context.log(
+                                LogLevel::Warn,
+                                &format!(
+                                    "model `{current}` unreachable; retrying in {delay}ms \
+                                     (attempt {}/{ATTEMPTS_PER_MODEL})",
+                                    attempt + 2
+                                ),
+                            )?;
+                            break;
+                        }
+                    };
+                    if (200..300).contains(&response.status) {
+                        let output = decode_chat(&response.body, current)?;
+                        record_model_success(&mut health, current);
+                        self.store_health(&health);
+                        return serde_json::to_vec(&output).map_err(|error| {
+                            PluginError::Internal {
+                                message: format!("encoding the chat output: {error}"),
+                            }
                         });
                     }
-                    current = self.next_model(&current, &tried);
-                    continue;
-                }
-            };
-            if (200..300).contains(&response.status) {
-                let output = decode_chat(&response.body, &current)?;
-                return serde_json::to_vec(&output).map_err(|error| PluginError::Internal {
-                    message: format!("encoding the chat output: {error}"),
-                });
-            }
 
-            let body_hint = String::from_utf8_lossy(&response.body).to_lowercase();
-            // The allowance belongs to the minted identity: when the
-            // upstream reports it spent, mint the next identity and repeat
-            // this same attempt (once per call). The rotation has no effect
-            // when the window is an IP/account refill (measured 2026-12-29:
-            // fresh identities, fresh projects, every free model answer
-            // `429 FreeUsageLimitError` for over an hour) — the chain then
-            // falls through to the next model and, exhausted, reports the
-            // upstream's own verdict with its `Retry-After`, never a local
-            // gateway error.
-            if response.status == 429 && body_hint.contains(FREE_LIMIT_HINT) && !identity_rotated {
-                identity_rotated = true;
-                if let Some(spent) = self.identity.as_ref() {
-                    let spent_session: String = spent.session.chars().take(12).collect();
+                    let body_hint = String::from_utf8_lossy(&response.body).to_lowercase();
+                    // The allowance belongs to the minted identity: when
+                    // upstream reports it spent, mint the next identity and
+                    // repeat this same attempt (once per call). The rotation
+                    // has no effect when the window is an IP/account refill
+                    // (measured 2026-12-29: fresh identities, fresh projects,
+                    // every free model answer `429 FreeUsageLimitError` for
+                    // over an hour) — the chain then falls through the models
+                    // and, exhausted, reports the requested model's verdict
+                    // with its `Retry-After`, never a local gateway error.
+                    if response.status == 429
+                        && body_hint.contains(FREE_LIMIT_HINT)
+                        && !identity_rotated
+                    {
+                        identity_rotated = true;
+                        if let Some(spent) = self.identity.as_ref() {
+                            let spent_session: String = spent.session.chars().take(12).collect();
+                            self.context.log(
+                                LogLevel::Warn,
+                                &format!(
+                                    "free allowance spent for {spent_session}…; rotating the \
+                                     session identity, same attempt"
+                                ),
+                            )?;
+                        }
+                        self.identity = Some(ZenIdentity::mint(now_ms()));
+                        total_attempts = total_attempts.saturating_sub(1);
+                        continue;
+                    }
+
+                    // Upstream's fallback triggers: rate limit, server
+                    // error, or a model the free tier reports unavailable
+                    // (a stale 400 whose body says so). A plain 400 is a
+                    // bad request, not a fallback; a deprecated model (410
+                    // `ModelDeprecated`) is surfaced as-is instead of
+                    // silently switching to another model.
+                    let retryable = response.status == 429
+                        || response.status >= 500
+                        || (response.status == 400 && body_hint.contains("unavailable"));
+                    let failure = AttemptFailure::from_response(&response);
+                    if !retryable {
+                        self.store_health(&health);
+                        return Err(attempt_error(response.status, &failure));
+                    }
+                    if first_failure.is_none() {
+                        first_failure = Some(attempt_error(response.status, &failure));
+                    }
+                    record_model_failure(&mut health, current, failure.retry_after_secs);
+                    retry_after_secs = failure.retry_after_secs;
+                    // An unavailable model will not answer on a second try
+                    // of the same id; move straight to the next candidate.
+                    if response.status == 400 || attempt + 1 >= ATTEMPTS_PER_MODEL {
+                        break 'attempts;
+                    }
+                    let delay = retry_delay_ms(attempt + 1, retry_after_secs);
                     self.context.log(
                         LogLevel::Warn,
                         &format!(
-                            "free allowance spent for {spent_session}…; rotating the session \
-                             identity, same attempt"
+                            "model `{current}` failed with status {}; retrying in {delay}ms \
+                             (attempt {}/{ATTEMPTS_PER_MODEL})",
+                            response.status,
+                            attempt + 2
                         ),
                     )?;
+                    break;
                 }
-                self.identity = Some(ZenIdentity::mint(now_ms()));
-                continue;
             }
-
-            attempts += 1;
-            tried.push(current.clone());
-            // Upstream's fallback triggers: rate limit, server error, or a
-            // model the free tier reports unavailable (a stale 400 whose
-            // body says so). A plain 400 is a bad request, not a fallback;
-            // a deprecated model (410 `ModelDeprecated`) is surfaced as-is
-            // instead of silently switching to another model.
-            let retryable = response.status == 429
-                || response.status >= 500
-                || (response.status == 400 && body_hint.contains("unavailable"));
-            let failure = AttemptFailure::from_response(&response);
-            if !retryable || attempts >= MAX_CHAT_ATTEMPTS {
-                // The upstream answered and this was the last try (or the
-                // failure is not retryable): its verdict is the answer.
-                // Surface it with the `Retry-After` when upstream sent one
-                // — on the device the window is account/IP-scale, so the
-                // honest message is "retry in N seconds", not a guess.
-
-                let mut message = format!(
-                    "chat completions failed with status {}: {}",
-                    failure.status.unwrap_or(response.status),
-                    failure.snippet,
-                );
-                if let Some(secs) = failure.retry_after_secs {
-                    message.push_str(&format!(" (retry after {secs}s)"));
-                }
-                return Err(PluginError::Host {
-                    operation: "http",
-                    message,
-                });
+            if let Some(next) = candidates.get(index + 1) {
+                self.context.log(
+                    LogLevel::Warn,
+                    &format!("model `{current}` failed; falling back to `{next}`"),
+                )?;
             }
-            let next = self.next_model(&current, &tried);
-            self.context.log(
-                LogLevel::Warn,
-                &format!(
-                    "model `{current}` failed with status {}; falling back to `{next}`",
-                    response.status
-                ),
-            )?;
-            current = next;
         }
+
+        self.store_health(&health);
+        Err(first_failure.unwrap_or_else(|| PluginError::Host {
+            operation: "http",
+            message: format!(
+                "chat completions failed: no model candidate completed \
+                 ({total_attempts} attempts)"
+            ),
+        }))
     }
 
     /// One chat round-trip on `upstream`: the full opencode-shaped header
@@ -1678,7 +1903,7 @@ impl<C: Context> Plugin for ZenProxyPlugin<C> {
         Manifest {
             id: PluginId::new("zenproxy").expect("`zenproxy` is a valid plugin id"),
             name: "Zen proxy".to_string(),
-            version: "0.2.3".parse().expect("`0.2.3` is a valid version"),
+            version: "0.2.4".parse().expect("`0.2.4` is a valid version"),
             // The `model` role: callers bridge to the service, not to this
             // plugin id, so another provider can take the role over.
             provides: [("model".to_owned(), Version::new(1, 0, 0))].into(),
@@ -1778,10 +2003,11 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::{
-        API_KEY_SECRET, BAKED_MODELS, CHAT_COMPLETIONS_URL, ChatRequest, DEFAULT_API_KEY,
-        DEFAULT_MODEL, GATEWAY_BASE, GATEWAY_CHAT_URL, GATEWAY_MODELS_URL, GATEWAY_PORT,
-        MODEL_SELECTION_KEY, MODELS_URL, ModelSelection, PREAMBLE_MARKER, TOOLS, UPSTREAM_BASE,
-        USER_AGENT, ZenProxyPlugin, secret_is_missing,
+        API_KEY_SECRET, ATTEMPTS_PER_MODEL, BAKED_MODELS, CHAT_COMPLETIONS_URL, ChatRequest,
+        DEFAULT_API_KEY, DEFAULT_MODEL, GATEWAY_BASE, GATEWAY_CHAT_URL, GATEWAY_MODELS_URL,
+        GATEWAY_PORT, MODEL_HEALTH_KEY, MODEL_SELECTION_KEY, MODELS_URL, ModelHealth,
+        ModelSelection, PREAMBLE_MARKER, RETRY_BACKOFF_BASE_MS, RETRY_BACKOFF_MAX_MS, TOOLS,
+        UPSTREAM_BASE, USER_AGENT, ZenProxyPlugin, secret_is_missing,
     };
 
     /// A request the context received, with owned fields so it outlives the
@@ -1801,6 +2027,9 @@ mod tests {
         capabilities: Vec<Capability>,
         logs: Vec<(LogLevel, String)>,
         requests: Vec<CapturedRequest>,
+        /// Backoff waits requested through [`Context::sleep_ms`], recorded
+        /// instead of actually sleeping.
+        sleeps: Vec<u64>,
         secret: Option<Vec<u8>>,
         kv: BTreeMap<String, Vec<u8>>,
         /// Responses popped in order; the last one is reused when the queue
@@ -1820,6 +2049,7 @@ mod tests {
                 capabilities,
                 logs: Vec::new(),
                 requests: Vec::new(),
+                sleeps: Vec::new(),
                 secret: None,
                 kv: BTreeMap::new(),
                 responses: VecDeque::from([HttpResponse {
@@ -1935,6 +2165,10 @@ mod tests {
                     message: format!("no secret named `{name}`"),
                 }),
             }
+        }
+
+        fn sleep_ms(&mut self, ms: u64) {
+            self.sleeps.push(ms);
         }
 
         fn spawn(&mut self, request: SpawnRequest<'_>) -> Result<SpawnResult, PluginError> {
@@ -2370,10 +2604,9 @@ mod tests {
     }
 
     #[test]
-    fn a_429_falls_back_to_the_next_free_model() {
-        // A plain 429 (no spent-allowance verdict): the model rotates on the
-        // direct route itself. The gateway is never probed from `chat` — on
-        // the device it does not exist.
+    fn a_429_retries_the_same_model_after_backoff_then_succeeds() {
+        // A plain 429 (no spent-allowance verdict) is transient: wait a
+        // short backoff and repeat the same model before rotating away.
         let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
             response(
                 429,
@@ -2386,6 +2619,7 @@ mod tests {
         ]));
         let output = plugin.call("model.chat", chat_input()).unwrap();
         assert_eq!(plugin.context.requests.len(), 2);
+        assert_eq!(plugin.context.sleeps, vec![RETRY_BACKOFF_BASE_MS]);
         assert!(
             plugin
                 .context
@@ -2398,10 +2632,99 @@ mod tests {
         let first: Value = serde_json::from_slice(&plugin.context.requests[0].body).unwrap();
         let second: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
         assert_eq!(first["model"], json!(DEFAULT_MODEL));
-        assert_eq!(second["model"], json!(BAKED_MODELS[1]));
+        assert_eq!(second["model"], json!(DEFAULT_MODEL));
+        let value: Value = serde_json::from_slice(&output).unwrap();
+        assert_eq!(value["content"], json!("ok"));
+        assert_eq!(value["model"], json!(DEFAULT_MODEL));
+
+        let stored = plugin
+            .context
+            .kv
+            .get(MODEL_HEALTH_KEY)
+            .expect("successful health is cached");
+        let health: BTreeMap<String, ModelHealth> = serde_json::from_slice(stored).unwrap();
+        let entry = health.get(DEFAULT_MODEL).expect("the model is cached");
+        assert_eq!(entry.failures, 0);
+        assert_eq!(entry.fail_until_ms, 0);
+        assert!(entry.last_ok_ms > 0);
+    }
+
+    #[test]
+    fn a_429_falls_back_after_the_retry_and_prefers_the_healthy_model_next_time() {
+        // Two 429s spend both attempts on the requested/default model; the
+        // next free model answers. Its success is remembered, so a later
+        // call without an explicit model starts with it instead of the
+        // cooling model.
+        let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
+            response(
+                429,
+                br#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            ),
+            response(
+                429,
+                br#"{"error":{"type":"rate_limit_error","message":"slow down"}}"#,
+            ),
+            response(
+                200,
+                br#"{"choices":[{"message":{"content":"ok"}}],"model":"mimo-v2.6-flash-free"}"#,
+            ),
+        ]));
+        let output = plugin.call("model.chat", chat_input()).unwrap();
+        assert_eq!(plugin.context.requests.len(), 3);
+        assert_eq!(plugin.context.sleeps, vec![RETRY_BACKOFF_BASE_MS]);
+        assert!(
+            plugin
+                .context
+                .requests
+                .iter()
+                .all(|request| request.url == CHAT_COMPLETIONS_URL),
+            "every attempt stayed on the direct route: {:?}",
+            plugin.context.requests
+        );
+        let models: Vec<String> = plugin
+            .context
+            .requests
+            .iter()
+            .map(|request| {
+                serde_json::from_slice::<Value>(&request.body).unwrap()["model"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            models,
+            [
+                DEFAULT_MODEL.to_owned(),
+                DEFAULT_MODEL.to_owned(),
+                BAKED_MODELS[1].to_owned()
+            ]
+        );
         let value: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["content"], json!("ok"));
         assert_eq!(value["model"], json!(BAKED_MODELS[1]));
+
+        let stored = plugin
+            .context
+            .kv
+            .get(MODEL_HEALTH_KEY)
+            .expect("health is cached");
+        let health: BTreeMap<String, ModelHealth> = serde_json::from_slice(stored).unwrap();
+        assert!(health[BAKED_MODELS[1]].last_ok_ms > 0);
+        assert_eq!(health[BAKED_MODELS[1]].failures, 0);
+        assert_eq!(health[DEFAULT_MODEL].failures, 2);
+        assert!(health[DEFAULT_MODEL].fail_until_ms > 0);
+
+        // A second call without a model uses the successful one first.
+        plugin.call("model.chat", chat_input()).unwrap();
+        let fourth: Value = serde_json::from_slice(&plugin.context.requests[3].body).unwrap();
+        assert_eq!(fourth["model"], json!(BAKED_MODELS[1]));
+        assert_eq!(plugin.context.requests.len(), 4);
+        assert_eq!(
+            plugin.context.sleeps,
+            vec![RETRY_BACKOFF_BASE_MS],
+            "the healthy model needs no retry"
+        );
     }
 
     /// The `x-opencode-session` header a captured request wore.
@@ -2423,7 +2746,25 @@ mod tests {
             response(500, b"and down"),
         ]));
         let error = plugin.call("model.chat", chat_input()).unwrap_err();
-        assert_eq!(plugin.context.requests.len(), 3, "MAX_CHAT_ATTEMPTS tries");
+        let expected = BAKED_MODELS.len() * ATTEMPTS_PER_MODEL;
+        assert_eq!(
+            plugin.context.requests.len(),
+            expected,
+            "every free model gets both attempts: {} models x {ATTEMPTS_PER_MODEL}",
+            BAKED_MODELS.len()
+        );
+        assert_eq!(
+            plugin.context.sleeps.len(),
+            BAKED_MODELS.len(),
+            "one backoff before the retry of each model"
+        );
+        assert!(
+            plugin
+                .context
+                .sleeps
+                .iter()
+                .all(|delay| *delay == RETRY_BACKOFF_BASE_MS)
+        );
         assert!(
             matches!(
                 &error,
@@ -2434,7 +2775,10 @@ mod tests {
             ),
             "{error}"
         );
-        assert!(error.to_string().contains("500"), "{error}");
+        // The requested model's first verdict, not whichever model happened
+        // to be last in the chain.
+        assert!(error.to_string().contains("503"), "{error}");
+        assert!(error.to_string().contains("upstream down"), "{error}");
     }
 
     #[test]
@@ -2497,10 +2841,16 @@ mod tests {
                 spent(),
             ]));
         let error = plugin.call("model.chat", chat_input()).unwrap_err();
+        let expected = 1 + BAKED_MODELS.len() * ATTEMPTS_PER_MODEL;
         assert_eq!(
             plugin.context.requests.len(),
-            4,
-            "one rotation + three model tries"
+            expected,
+            "one rotation + both attempts of every free model"
+        );
+        assert_eq!(
+            plugin.context.sleeps,
+            vec![RETRY_BACKOFF_MAX_MS; BAKED_MODELS.len()],
+            "Retry-After 3700s is clamped to the 3s in-call retry cap"
         );
         assert!(
             plugin
@@ -2690,6 +3040,7 @@ mod tests {
     fn the_fallback_chain_uses_the_saved_selection() {
         let mut plugin = ZenProxyPlugin::new(granted_context().with_responses(vec![
             response(503, b"down"),
+            response(503, b"still down"),
             response(
                 200,
                 br#"{"choices":[{"message":{"content":"ok"}}],"model":"second-free"}"#,
@@ -2703,8 +3054,11 @@ mod tests {
             .unwrap();
         let input = br#"{"model":"first-free","messages":[{"role":"user","content":"hi"}]}"#;
         let output = plugin.call("model.chat", input).unwrap();
-        assert_eq!(plugin.context.requests.len(), 2);
-        let second: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
+        assert_eq!(plugin.context.requests.len(), 3);
+        assert_eq!(plugin.context.sleeps, vec![RETRY_BACKOFF_BASE_MS]);
+        let first: Value = serde_json::from_slice(&plugin.context.requests[1].body).unwrap();
+        assert_eq!(first["model"], json!("first-free"), "the retry repeats it");
+        let second: Value = serde_json::from_slice(&plugin.context.requests[2].body).unwrap();
         assert_eq!(second["model"], json!("second-free"));
         let value: Value = serde_json::from_slice(&output).unwrap();
         assert_eq!(value["content"], json!("ok"));
@@ -2843,7 +3197,7 @@ mod tests {
         let manifest = ZenProxyPlugin::<RecordingContext>::manifest();
         assert_eq!(manifest.id.as_str(), "zenproxy");
         assert_eq!(manifest.name, "Zen proxy");
-        assert_eq!(manifest.version.to_string(), "0.2.3");
+        assert_eq!(manifest.version.to_string(), "0.2.4");
         assert_eq!(
             manifest
                 .provides
