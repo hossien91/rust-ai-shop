@@ -456,15 +456,16 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
 - **تأیید دو مرحله‌ای (فاز ۱۹):** نوشتن‌های `storage.put/delete`، `ui.apply/rollback`،
   همهٔ `plugin.install/uninstall/enable/disable/reload/rollback`،
   `package.core|ui|plugin.install`، `package.core|ui|plugin.rollback` و
-  `package.channel`/`package.catalog`، `shell.run` و `http.download` از
-  `approval_gate` عبور می‌کنند. توکن به
+  `package.channel`/`package.catalog`، `shell.run`، `http.download` و ابزارهای
+  نوشتنی `tool-git` (`git.init/clone/add/commit/branch.create/branch.delete/
+  branch.switch/fetch/pull/push`) از `approval_gate` عبور می‌کنند. توکن به
   «ابزار + آرگومان‌ها» bind می‌شود، ۶۰۰ ثانیه اعتبار دارد و یک‌بار مصرف می‌شود
   (جزئیات در بخش ۱۱ بالا).
 - **پل سرویس fail-closed:** `tool_call` ایجنت از طریق `host_call_service` به ابزارهای
   پلاگین دسترسی دارد؛ اما `service_tool_requires_approval` برای نوشتن‌های حساس
-  (storage write، `ui.apply/rollback`، مدیریت پلاگین، `fs.*` نوشتنی، `shell.run` و
-  `http.download`) `ApprovalDenied` می‌دهد. این عملیات فقط از HTTP (`POST /call`
-  با توکن، `/plugins/*`، `/packages/*`) انجام می‌شوند.
+  (storage write، `ui.apply/rollback`، مدیریت پلاگین، `fs.*` نوشتنی، `shell.run`،
+  `http.download` و ابزارهای نوشتنی `git.*`) `ApprovalDenied` می‌دهد. این عملیات
+  فقط از HTTP (`POST /call` با توکن، `/plugins/*`، `/packages/*`) انجام می‌شوند.
 - **`plugin.invoke` فقط‌خواندنی:** ابزار عیب‌یابی/تست ابزار یا route؛ فقط ابزارهای
   غیرنوشتنی و routeهای غیرمدیریتی را اجرا می‌کند. نوشتن‌ها و routeهایی که به
   ابزار مدیریتی یا write برسند رد می‌شوند.
@@ -491,6 +492,7 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
 | `tool-fs` | ابزار فایل محدود به workspace و routeهای `/files/*` | `fs:workspace`، `log` | `fs = 1.0.0`؛ ابزارهای `fs.list/read/content/stat/write/edit/search/mkdir/move/copy/delete/export/import` + routeها |
 | `tool-shell` | اجرای shell با تأیید | `process`، `log` | `shell = 1.0.0`؛ ابزار `shell.run` در registry ایجنت |
 | `tool-curl` | درخواست HTTP و دانلود در workspace از طریق `host_http` | `http:*`، `fs:workspace`، `log` | `http = 1.0.0`؛ ابزارهای `http.request/get/post/download/tools.list`؛ `http.download` با تأیید |
+| `tool-git` | عملیات محلی git درون‌پردازشی با gix (بدون باینری بومی)؛ عملیات شبکه‌ای (clone/fetch/pull/push) از طریق `host_exec` روی CLI بومی git | `log`، `process`، `fs:workspace` | `git = 1.0.0`؛ ابزارهای خواندنی `status/diff/log/show/branch.list/remote.list` و نوشتنی `init/clone/add/commit/branch.create/branch.delete/branch.switch/fetch/pull/push`؛ نوشتن‌ها با تأیید |
 | `tool-logs` | خواندن لاگ ساختاریافته | `log`، `fs` محدود | ابزار `logs.read` + route `GET /logs` |
 | `tool-system` | وضعیت سیستم/منابع | `process` یا `fs` (پیشنهادی)، `log` | ابزار در registry ایجنت |
 | `mcp` | کلاینت MCP | `http` به سرورهای MCP، `log` | ابزارهای MCP برای ایجنت |
@@ -558,6 +560,29 @@ wasmtime با ABI سازگار Extism و host functionهای `log`، `kv`، `htt
   `status`، `headers` و `body`/`body_base64` هستند؛ `http.download` فقط پاسخ
   2xx را با `op: "write"` و `content_b64` در مسیر نسبی workspace ذخیره می‌کند و
   در `write_tools` قرار دارد. `tool-fs` تغییری نکرده است.
+- `plugins/tool-git` یک پلاگین WASM است که `git = 1.0.0` را ارائه می‌دهد.
+  عملیات محلی مخزن (`init`، `status`، `diff`، `log`، `show`، `branch.list`،
+  `remote.list`، `add`، `commit`، `branch.create/delete/switch`) کاملاً
+  درون‌پردازشی با کتابخانهٔ خالص `gix` (نسخهٔ پین‌شدهٔ `=0.87.1`) و روی
+  فایل‌سیستم workspace (capability `fs:workspace`) انجام می‌شوند و به باینری
+  `git` نیاز ندارند. فقط چهار عملیات شبکه‌ای `clone/fetch/pull/push` از
+  `Context::exec("git", ...)`/`host_exec` با آرگومان‌های جدا (بدون shell) و
+  `cwd = /workspace` استفاده می‌کنند و به `process` و باینری `git` میزبان
+  وابسته‌اند. پیش از همهٔ دستورها به‌جز `git.init`/`git.clone` وجود `.git` در
+  خود workspace بررسی می‌شود. ورودی‌ها (مسیر، branch/ref، revision، remote،
+  URL کلون، پیام commit) در پلاگین اعتبارسنجی می‌شوند و URLهای محلی/`file://`/
+  remote-helper رد می‌شوند. برای مسیرهای شبکه‌ای، ABI محیط را با
+  `GIT_TERMINAL_PROMPT=0`، `GIT_PAGER=cat`، `PAGER=cat` و `GIT_EDITOR=true`
+  تنظیم می‌کند؛ تایم‌اوت محلی ۱۲۰ ثانیه، شبکه‌ای ۶۰۰ ثانیه و سقف هر جریان
+  خروجی ۲۵۶ KiB است (محدودیت‌های `exec-mgr` همچنان اعمال می‌شوند).
+  ابزارهای خواندنی در `service_tool_requires_approval` آزادند و هر ابزار
+  `git.*` دیگر fail-closed با `ApprovalDenied` رد می‌شود. `git.init/clone` از
+  بررسی `.git` مستثنا هستند، اما خودشان در `write_tools` هستند. روی اندروید
+  عملیات محلی بدون git کار می‌کنند، اما `clone/fetch/pull/push` همچنان به
+  باینری `git` نیاز دارند. محدودیت‌های شناخته‌شدهٔ مسیر gix: هوک‌ها/filterها
+  اجرا نمی‌شوند، `checkout` ساده است (submodule و فایل‌های حذف‌شده را کامل
+  مدیریت نمی‌کند) و `git.diff` یک diff خطی ساده تولید می‌کند نه خروجی کامل
+  مبدل git؛ merge/rebase و تاریخچهٔ reflog عمومی نیز پوشش داده نمی‌شوند.
 
 ## ۱۳. وضعیت فازها
 

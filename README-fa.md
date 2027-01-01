@@ -53,7 +53,7 @@ rust-ai-shop/
 │   ├── storage-sqlite/      کتابخانهٔ SQLite موتور native
 │   ├── store-woo/           پلاگین ووکامرس (WASM)
 │   ├── ui/                  پلاگین ویرایش UI روی دیسک (`ui.apply/rollback`)
-│   ├── tool-curl/، tool-fs/، tool-logs/، tool-shell/، tool-system/، mcp/، zenproxy/، ...
+│   ├── tool-curl/، tool-fs/، tool-git/، tool-logs/، tool-shell/، tool-system/، mcp/، zenproxy/، ...
 ├── apps/
 │   ├── android-kotlin/      پوستهٔ WebView (چهار فایل Kotlin + boot.html)
 │   ├── android-probe/       پروب آزمایشی مسیر TLS اندروید
@@ -96,17 +96,20 @@ rust-ai-shop/
   `ui.rollback`، همهٔ `plugin.install/uninstall/enable/disable/reload/rollback`،
   `package.core.install`/`package.ui.install`/`package.plugin.install`،
   `package.core.rollback`/`package.ui.rollback`/`package.plugin.rollback` و
-  `package.channel`/`package.catalog`، `shell.run`، `http.download` و
-  نوشتن/ویرایش/ساخت/جابه‌جایی/کپی/حذف/export/import فایل‌های `fs.*` هستند.
+  `package.channel`/`package.catalog`، `shell.run`، `http.download`،
+  `git.init`/`clone`/`add`/`commit`/`branch.create`/`branch.delete`/
+  `branch.switch`/`fetch`/`pull`/`push` و نوشتن/ویرایش/ساخت/جابه‌جایی/کپی/حذف/
+  export/import فایل‌های `fs.*` هستند.
   خواندن‌ها (از جمله `logs.read`، `plugin.list`، `ui.read`، `http.request`،
-  `http.get`، `http.post`، `plugin.invoke` فقط‌خواندنی) آزادند.
+  `http.get`، `http.post`، `git.status`، `git.diff`، `git.log`، `git.show`،
+  `git.branch.list`، `git.remote.list`، `plugin.invoke` فقط‌خواندنی) آزادند.
 - **پل سرویس fail-closed است:** `tool_call` ایجنت نمی‌تواند از طریق
   `host_call_service` نوشتن حساس انجام دهد یا پلاگین/بسته نصب/حذف/فعال/غیرفعال/
   reload/rollback کند؛ چنین فراخوانی‌هایی `ApprovalDenied` می‌دهند. این عملیات
-  شامل `shell.run` و `http.download` هم می‌شوند و فقط از HTTP (`POST /call` با
-  توکن top-level، `/plugins/*`، `/packages/*`) با تأیید کاربر در UI/کلاینت انجام
-  می‌شوند. یعنی ایجنت داخل `tool_call` نمی‌تواند خودش `ui.apply/rollback`،
-  `shell.run` یا نصب پلاگین را انجام دهد.
+  شامل `shell.run`، `http.download` و ابزارهای نوشتنی `tool-git` هم می‌شوند و
+  فقط از HTTP (`POST /call` با توکن top-level، `/plugins/*`، `/packages/*`) با
+  تأیید کاربر در UI/کلاینت انجام می‌شوند. یعنی ایجنت داخل `tool_call` نمی‌تواند
+  خودش `ui.apply/rollback`، `shell.run` یا نصب پلاگین را انجام دهد.
 - **بازگشت خودکار:** core در دو slot (`current`/`previous`) با health probe
   `GET /live` بوت می‌شود؛ اگر core جدید جواب ندهد به previous برمی‌گردد و در
   `failed/` ثبت می‌شود. UI نیز اگر ظرف ۵ ثانیه `uiReady` را صدا نزند، پوسته
@@ -163,6 +166,31 @@ rust-ai-shop/
   سقف بدنهٔ پاسخ در میزبان ۸ MiB است. `http.download` فقط پاسخ 2xx را می‌نویسد،
   مسیر نسبی workspace را از طریق host function `fs` با `content_b64` ذخیره
   می‌کند و در `write_tools` قرار دارد (تأیید لازم است).
+- **`tool-git`:** پلاگین WASM با نقش `git = 1.0.0` و capabilityهای `log`،
+  `process` و `fs:workspace`. عملیات محلی مخزن (`git.init`، `git.status`،
+  `git.diff`، `git.log`، `git.show`، `git.branch.list`، `git.remote.list`،
+  `git.add`، `git.commit`، `git.branch.create/delete/switch`) به‌صورت
+  درون‌پردازشی با کتابخانهٔ خالص `gix` (پین‌شده به `=0.87.1`) روی فایل‌سیستم
+  workspace انجام می‌شوند و به باینری `git` نیاز ندارند؛ بنابراین روی اندروید
+  هم بدون git قابل استفاده‌اند. فقط `git.clone`، `git.fetch`، `git.pull` و
+  `git.push` از مسیر `Context::exec`/`host_exec` با آرگومان‌های جداگانه (بدون
+  shell) در ریشهٔ workspace استفاده می‌کنند و به باینری `git` میزبان نیاز
+  دارند. پیش از هر دستور به‌جز `git.init` و `git.clone`، وجود `.git` در خود
+  workspace بررسی می‌شود تا مخزن خارجی/والد دست‌نخورده بماند. ابزارهای خواندنی
+  `git.status`، `git.diff`، `git.log`، `git.show`، `git.branch.list`،
+  `git.remote.list` و `git.tools.list` آزادند؛ `git.init`، `git.clone`،
+  `git.add`، `git.commit`، `git.branch.create/delete/switch`، `git.fetch`،
+  `git.pull` و `git.push` در `write_tools` هستند و از پل سرویس `ApprovalDenied`
+  می‌گیرند. مسیرها، نام branch/remote، revision، پیام commit و URL کلون
+  اعتبارسنجی می‌شوند (مسیر مطلق/`..`/pathspec magic، گزینه‌های `-`دار،
+  `file://`، مسیر محلی و remote-helper مثل `ext::` رد می‌شوند). برای مسیرهای
+  شبکه‌ای محیط git با `GIT_TERMINAL_PROMPT=0` و pager/editor غیرتعاملی اجرا
+  می‌شود؛ تایم‌اوت دستورهای محلی ۲ دقیقه و شبکه‌ای ۱۰ دقیقه و سقف هر جریان
+  خروجی ۲۵۶ KiB است. محدودیت‌های مسیر gix: هوک‌ها/filterها اجرا نمی‌شوند،
+  `checkout` ساده است (submodule پشتیبانی نمی‌شود) و `git.diff` یک diff خطی
+  ساده است؛ merge/rebase پوشش داده نمی‌شود. برای مقایسه، `git.status` و
+  `git.commit` و `git.branch.*` مسیرهای gix هستند و تنها clone/fetch/pull/push
+  به CLI وابسته‌اند.
 - **`tool-fs` بدون تغییر:** عملیات فایل همچنان از `workspace` محدود و از طریق
   host function `fs` انجام می‌شود؛ این تغییر به آن دست نزده است.
 
@@ -184,10 +212,40 @@ rust-ai-shop/
   می‌شوند. وقتی پلاگین `agent` نصب، فعال و بارگذاری‌شده باشد، ارسال پیام از هر
   دو تب یک نوبت واقعی ایجنت را از طریق `POST /call` با `agent.run` اجرا می‌کند:
   مدل فهرست زندهٔ ابزارها را می‌بیند، `tool_call`ها در هاست اجرا می‌شوند و
-  پاسخ نهایی همراه با نام ابزارهای اجراشده در حباب پاسخ نشان داده می‌شود. اگر
+  پاسخ نهایی همراه با نام ابزارهای اجراشده در حباب پاسخ نشان داده می‌شود.
+  تاریخچهٔ قابل‌مشاهدهٔ نشست هم در فیلد `history` به `agent.run` فرستاده
+  می‌شود تا مدل پیام‌های بالاتر را ببیند، حتی اگر نشست `kv` ایجنت خالی باشد یا
+  پیام‌های قبلی در حالت چت ساده ثبت شده باشند. اگر
   `agent` در دسترس نباشد، رفتار قبلی برقرار است و پیام‌ها به
   `/v1/chat/completions` می‌روند. مدل انتخابی کمپوزر به‌عنوان فیلد `model` در
   `agent.run` فرستاده می‌شود و ایجنت آن را در هر دور به `model.chat` می‌رساند.
+- **Auto-compact چت و دستیار:** پیش از هر ارسال، مصرف تقریبی نشست با پنجرهٔ
+  context همان مدل سنجیده می‌شود (از `context_window` پاسخ `/v1/models` یا
+  پروفایل ارائه‌دهنده؛ فقط برای مدل‌های ناشناخته پیش‌فرض ۱۲۸٬۰۰۰ توکن). وقتی
+  فضای آزاد از ۱۰٪ پنجره یا ۳۲٬۷۶۸
+  توکن کمتر شود، تاریخچهٔ پاسخ‌داده‌شده با یک درخواست اضافه به همان مدل خلاصه
+  و به‌صورت یک checkpoint (با `<compacted-summary>` و در صورت وجود
+  `<recent-messages>`) جایگزین می‌شود؛ پیام جدید کاربر دست‌نخورده می‌ماند. این
+  checkpoint در همان نشست `localStorage` ذخیره می‌شود و در چت به‌صورت کارت
+  «خلاصهٔ خودکار گفتگو» با تعداد پیام‌های فشرده‌شده و متن کامل بازشدنی نمایش
+  داده می‌شود. اگر مدل با خطای پرشدن context پاسخ دهد، UI یک بار compaction
+  اجباری انجام می‌دهد و همان درخواست را تکرار می‌کند؛ شکست خلاصه‌سازی مانع
+  ارسال عادی پیام نیست. پنجرهٔ کوچک‌تر از ۶۵٬۵۳۶ توکن به‌جای ۳۲٬۷۶۸ توکن
+  headroom نسبی (۲۵٪) می‌گیرد تا هر درخواست باعث compaction نشود.
+- **پنجرهٔ context هر مدل:** پنجرهٔ واقعی مدل‌های رایگان Zen از متادیتای
+  ارائه‌دهندهٔ `opencode` در `models.dev` (`limit.context`) در پلاگین
+  `zenproxy` ثابت شده است (مثلاً `big-pickle` و
+  `deepseek-v4.1-flash-free` برابر ۲۰۰٬۰۰۰، `iceman-free` برابر ۲۶۲٬۱۴۴ و
+  `hy4-flash-free` برابر ۱٬۰۴۸٬۵۷۶ توکن) و کاتالوگ زنده اگر فیلد
+  `context`/`limit.context` داشته باشد آن را جایگزین می‌کند. خروجی
+  `proxy.models` و `proxy.catalog` فیلد `context_windows` را برمی‌گرداند و
+  هسته آن را در `/v1/models` به‌صورت `context_window` هر مدل به UI می‌رساند.
+  UI پنجرهٔ هر مدل را کنار نامش در فهرست انتخاب مدل، مدل پیش‌فرض تنظیمات و
+  فهرست مدل‌های Zen نشان می‌دهد و auto-compact هر مدل را با پنجرهٔ خودش
+  می‌سنجد. خود مدل هم بی‌اطلاع نمی‌ماند: چت ساده پنجره، مصرف تقریبی و
+  باقی‌مانده را در system prompt می‌بیند و `agent.run` با فیلد
+  `context_window` در هر دور بودجهٔ زندهٔ همان دور را به system prompt اضافه
+  می‌کند تا پاسخ و انتخاب ابزارش را متناسب با ظرفیت مدل تنظیم کند.
 - **ارائه‌دهندگان:** صفحهٔ «ارائه‌دهندگان» پروفایل‌های API سازگار با OpenAI را
   به‌صورت عمودی نشان می‌دهد؛ کارت «Zen proxy» همیشه اول و ثابت است و مستقیم
   (بدون رله) کار می‌کند. هر پروفایل نام، Base URL، یک یا چند کلید API (چرخشی
@@ -198,7 +256,9 @@ rust-ai-shop/
   همراه دارند. مدل‌های همهٔ پروفایل‌ها در `/v1/models` ادغام می‌شوند و
   `/v1/chat/completions` هر مدل را به پلاگین مالک آن می‌فرستد. نصب تازهٔ
   `model-openai` هیچ پروفایل آماده‌ای نمی‌سازد؛ فقط تنظیمات قدیمیِ تک‌پروفایلی
-  (در صورت وجود) به پروفایل `default` منتقل می‌شوند.
+  (در صورت وجود) به پروفایل `default` منتقل می‌شوند. هر پروفایل فیلد اختیاری
+  «پنجرهٔ context (توکن)» دارد؛ خالی گذاشتن آن (یا فرستادن `context_window: 0`)
+  مقدار ذخیره‌شده را پاک می‌کند و UI به پیش‌فرض ۱۲۸٬۰۰۰ برمی‌گردد.
 - **MCP:** بخش «MCP» در منوی همبرگری فهرست سرورهای MCP را نشان می‌دهد؛
   دکمهٔ «افزودن MCP» پنجره‌ای برای نام، آدرس، سربرگ‌های اختیاری
   `Authorization` و `Cookie` (در Keystore) و فعال بودن باز می‌کند. هر سرور
@@ -210,13 +270,14 @@ rust-ai-shop/
   رایگان Zen (زنده یا فهرست داخلی پلاگین) را با کادر انتخاب می‌آورد؛ فقط
   مدل‌های تیک‌خورده در فهرست انتخاب مدل صفحهٔ چت دیده می‌شوند. مدل دلخواهی که
   در کاتالوگ نیست (مثل `subq-savant-1.4-free`) هم از همان بخش اضافه می‌شود.
-  انتخاب و مدل‌های سفارشی در KV پلاگین ذخیره می‌شوند و پس از ذخیره،
+   انتخاب و مدل‌های سفارشی در KV پلاگین ذخیره می‌شوند و پس از ذخیره،
   `/v1/models` بلافاصله به‌روزرسانی می‌شود. اگر مدلی از سوی OpenCode منسوخ
   شود (پاسخ 410 `ModelDeprecated`)، خطای خود OpenCode نمایش داده می‌شود و
   پلاگین بی‌صدا به مدل دیگری سوییچ نمی‌کند. خطاهای موقت (۴۲۹/۵xx/قطعی
   انتقال) روی همان مدل یک بار با backoff تکرار می‌شوند، سپس همهٔ مدل‌های رایگان
   امتحان می‌شوند و سلامت/سردی مدل‌ها در KV می‌ماند تا درخواست بعدی مدل سالم را
-  جلو بیندازد.
+  جلو بیندازد. پنجرهٔ context هر مدل از کاتالوگ/متادیتای داخلی کنار نامش
+  نمایش داده می‌شود.
 - **کمپوزر چت/دستیار:** دو ردیف؛ ردیف اول ورودی متن و دکمهٔ ارسال/توقف در چپ،
   ردیف دوم (از چپ به راست) پیوست فایل/عکس، سطح دسترسی، مصرف توکن و انتخاب
   مدل. هر چهار کنترل منوی بالارونده دارند. اینتر در کادر متن خط جدید می‌سازد
@@ -361,7 +422,9 @@ APK اندروید فقط یک پوستهٔ WebView است:
   نوشتن‌های `fs.*` را روی پل سرویس رد می‌کند. این تست‌ها و تست‌های دستگاه
   Android 29+/28 هنوز اجرا نشده‌اند؛ export فقط در سطح کد/بررسی ایستا پوشش دارد.
 - تست‌های PATH C: `exec-mgr` (۲۱ تست + ۱ doctest)، `tool-curl` (۱۱ تست واحد و
-  بیلد `wasm32-wasip1`)، `tool-shell` (۸ تست)، `plugin-sdk` (۲۶ تست + ۱
+  بیلد `wasm32-wasip1`)، `tool-git` (۱۲ تست واحد شامل round-trip واقعی با gix
+  بدون نیاز به باینری git برای عملیات محلی، و بیلد `wasm32-wasip1`)،
+  `tool-shell` (۸ تست)، `plugin-sdk` (۲۸ تست + ۱
   doctest)، `wasm-engine` (۱۷ تست)، `host-android` (۵ تست) و
   `cargo check -p host --all-targets` در این محیط اجرا شدند؛ کامپایل هدف
   اندروید و اجرای واقعی روی دستگاه انجام نشد.
@@ -399,8 +462,8 @@ APK اندروید فقط یک پوستهٔ WebView است:
 - `apps/server` روی VPS اوبونتو (فاز ۱۳)؛
 - باینری ثابت arm64 برای Aether (فاز ۲۱)؛
 - اتصال واقعی MCP به یک سرور بیرونی (کد و تست‌های پلاگین موجودند).
-- کامپایل و تست مسیر native اندروید (`host-android` + JNI) و `tool-curl` روی
-  دستگاه واقعی؛ در این محیط NDK/SDK/دستگاه اندروید موجود نبود.
+- کامپایل و تست مسیر native اندروید (`host-android` + JNI) و `tool-curl` و
+  `tool-git` روی دستگاه واقعی؛ در این محیط NDK/SDK/دستگاه اندروید موجود نبود.
 
 ## مجوز
 
