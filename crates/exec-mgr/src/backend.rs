@@ -1,8 +1,7 @@
 //! The backend seam: anything that can start a process and wait for it.
 //!
-//! The manager only ever talks to [`ExecutionBackend`]; native execution,
-//! PRoot and future backends (remote, containers) plug in here. Backends
-//! receive an already validated request and resolved limits.
+//! The manager only ever talks to [`ExecutionBackend`]; new backends plug in
+//! here. Backends receive an already validated request and resolved limits.
 
 use std::time::Duration;
 
@@ -10,7 +9,7 @@ use crate::types::{ExecError, ExecOutcome, ExecRequest, ResolvedLimits};
 
 /// A process launcher the manager can route requests to.
 pub trait ExecutionBackend: Send + Sync {
-    /// Stable name used in requests, logs and replies (`native`, `proot`, ...).
+    /// Stable name used in requests, logs and replies (`native`).
     fn name(&self) -> &'static str;
 
     /// Whether this backend can run here and now. `Err` carries the reason

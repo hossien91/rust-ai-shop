@@ -30,6 +30,7 @@ jobs:
           (cd plugins/hello-tool && cargo build -p hello-tool --release --target wasm32-wasip1)
           (cd plugins/model-openai && cargo build -p model-openai --release --target wasm32-wasip1)
           (cd plugins/agent && cargo build -p agent --release --target wasm32-wasip1)
+          (cd plugins/tool-curl && cargo build -p tool-curl --release --target wasm32-wasip1)
           (cd plugins/tool-fs && cargo build -p tool-fs --release --target wasm32-wasip1)
           (cd plugins/tool-shell && cargo build -p tool-shell --release --target wasm32-wasip1)
           (cd plugins/tool-logs && cargo build -p tool-logs --release --target wasm32-wasip1)
@@ -236,7 +237,7 @@ jobs:
         # plugin directory, matching how the host lays out plugin.wasm.
         run: |
           set -euo pipefail
-          for p in hello-tool model-openai agent tool-fs tool-shell tool-logs \
+          for p in hello-tool model-openai agent tool-curl tool-fs tool-shell tool-logs \
                    tool-system mcp store-woo zenproxy ui; do
             echo "::group::plugins/$p"
             (cd "plugins/$p" && cargo build -p "$p" --release --target wasm32-wasip1)
@@ -253,7 +254,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p plugin-pack
-          for p in hello-tool model-openai agent tool-fs tool-shell tool-logs \
+          for p in hello-tool model-openai agent tool-curl tool-fs tool-shell tool-logs \
                    tool-system mcp store-woo zenproxy ui; do
             id=$(sed -n 's/^id *= *"\(.*\)".*/\1/p' "plugins/$p/plugin.toml" | head -1)
             crate=$(echo "$p" | tr '-' '_')

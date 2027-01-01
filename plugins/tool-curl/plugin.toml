@@ -1,0 +1,17 @@
+# The host registers this manifest before it loads tool_curl.wasm. The module
+# reports the same manifest through its `plugin_manifest` export, and
+# `plugin_toml_matches_the_manifest` keeps the two in sync.
+id = "tool-curl"
+name = "HTTP tools"
+version = "0.1.0"
+capabilities = ["log", "http:*", "fs:workspace"]
+
+# `http.download` writes a response body into the workspace, so the HTTP
+# bridge refuses it without the two-step approval token. Read-only requests
+# (`http.request`, `http.get`, `http.post`, `http.tools.list`) are not gated.
+write_tools = ["http.download"]
+
+# The role this plugin plays for others: callers ask the host's service bridge
+# for `http`, never for this plugin id.
+[provides]
+http = "1.0.0"

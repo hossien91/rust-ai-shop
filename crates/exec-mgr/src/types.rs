@@ -21,10 +21,8 @@ pub const MAX_OUTPUT_BYTES_LIMIT: usize = 4 * 1024 * 1024;
 
 /// One process execution request.
 ///
-/// `cwd` is interpreted by the selected backend: the native backend treats
-/// it as a host directory (the configured guest workspace prefix, usually
-/// `/workspace`, is translated to the host workspace root), while the PRoot
-/// backend treats it as an absolute path inside the guest rootfs.
+/// `cwd` is a host directory; the configured guest workspace prefix, usually
+/// `/workspace`, is translated to the host workspace root.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecRequest {
     /// Program to run. A bare name is resolved through `PATH`; no shell
@@ -48,7 +46,7 @@ pub struct ExecRequest {
     /// Per-stream captured-byte limit (`1..=MAX_OUTPUT_BYTES_LIMIT`).
     #[serde(default)]
     pub max_output_bytes: Option<usize>,
-    /// `native`, `proot`, `remote` or `auto` (the manager default).
+    /// `native` or `auto` (both run on the native backend).
     #[serde(default)]
     pub backend: Option<String>,
     /// Logical session whose defaults and process group this request joins.
@@ -146,7 +144,7 @@ pub enum ExecError {
     /// The caller named a backend the manager does not know.
     #[error("unknown execution backend `{0}`")]
     UnknownBackend(String),
-    /// The backend exists but cannot run here (missing binary, rootfs, OS support).
+    /// The backend exists but cannot run here (missing binary, OS support, ...).
     #[error("execution backend `{backend}` is unavailable: {reason}")]
     Unavailable {
         /// Backend name.
@@ -235,7 +233,7 @@ impl ExecRequest {
         }
         if let Some(backend) = &self.backend {
             check_text("backend", backend)?;
-            if !matches!(backend.as_str(), "native" | "proot" | "remote" | "auto") {
+            if !matches!(backend.as_str(), "native" | "auto") {
                 return Err(ExecError::UnknownBackend(backend.clone()));
             }
         }

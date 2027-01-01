@@ -11,8 +11,6 @@ use serde::{Deserialize, Serialize};
 
 use crate::backend::{ExecutionBackend, ProcessKiller, RunningProcess};
 use crate::native::{NativeBackend, NativeConfig};
-use crate::proot::{ProotBackend, ProotConfig};
-use crate::remote::RemoteBackend;
 use crate::types::{
     DEFAULT_MAX_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS, ExecError, ExecRequest, ExecResult,
     MAX_OUTPUT_BYTES_LIMIT, MAX_TIMEOUT_MS, validate_session_id,
@@ -91,48 +89,30 @@ impl ExecPolicy {
 /// Everything needed to build an [`ExecutionManager`].
 #[derive(Debug, Clone, Default)]
 pub struct ExecConfig {
-    /// `native`, `proot`, `remote` or `auto`/`None` (pick the platform default).
-    pub default_backend: Option<String>,
     /// Host workspace root; also the native backend's default cwd.
     pub workspace_root: Option<PathBuf>,
     /// Guest path mapped to the workspace (default `/workspace`).
     pub workspace_guest: String,
     /// Limits and command policy.
     pub policy: ExecPolicy,
-    /// PRoot configuration; required to register the `proot` backend.
-    pub proot: Option<ProotConfig>,
-    /// Optional endpoint recorded by the `remote` placeholder backend.
-    pub remote_endpoint: Option<String>,
 }
 
 impl ExecConfig {
-    /// Configuration with only the native backend (desktop tests, simple hosts).
+    /// Configuration for the native backend with a mapped workspace root.
     pub fn native_only(workspace_root: Option<PathBuf>) -> Self {
-        let workspace_guest = "/workspace".to_string();
         Self {
-            default_backend: Some("native".to_string()),
             workspace_root,
-            workspace_guest,
+            workspace_guest: "/workspace".to_string(),
             policy: ExecPolicy::default(),
-            proot: None,
-            remote_endpoint: None,
         }
     }
 
     /// Read the execution configuration from `AISHOP_EXEC_*` variables.
     ///
-    /// * `AISHOP_EXEC_BACKEND` — `native`, `proot`, `remote` or `auto`
+    /// * `AISHOP_EXEC_BACKEND` — `native` or `auto` (both run on the native
+    ///   backend; retired names such as `proot`/`remote` are rejected)
     /// * `AISHOP_EXEC_WORKSPACE` — host workspace root (overrides the
     ///   caller-provided default)
-    /// * `AISHOP_EXEC_ROOTFS`, `AISHOP_EXEC_PROOT_TRACER`,
-    ///   `AISHOP_EXEC_PROOT_LOADER`, `AISHOP_EXEC_PROOT_TMPDIR`,
-    ///   `AISHOP_EXEC_RESOLV_CONF`, `AISHOP_EXEC_PROOT_VERBOSE` — PRoot
-    ///   (see [`ProotConfig::from_env`])
-    /// * `AISHOP_EXEC_REMOTE_ENDPOINT` — remote placeholder endpoint
-    ///
-    /// On Android the native backend is never registered and `native` is
-    /// rejected. Without PRoot configuration an Android manager has only the
-    /// unavailable remote placeholder, so process grants stay closed.
     pub fn from_env(workspace_root: Option<&Path>) -> Result<Self, ExecError> {
         let workspace = std::env::var_os("AISHOP_EXEC_WORKSPACE")
             .filter(|value| !value.is_empty())
@@ -143,41 +123,14 @@ impl ExecConfig {
             .map(|value| value.trim().to_ascii_lowercase())
             .filter(|value| !value.is_empty());
         if let Some(name) = &requested
-            && !matches!(name.as_str(), "native" | "proot" | "remote" | "auto")
+            && !matches!(name.as_str(), "native" | "auto")
         {
             return Err(ExecError::UnknownBackend(name.clone()));
         }
-        if cfg!(target_os = "android") && requested.as_deref() == Some("native") {
-            return Err(ExecError::InvalidRequest(
-                "the native backend is not available on Android; use the PRoot backend".to_string(),
-            ));
-        }
-        let has_proot = requested.as_deref() == Some("proot")
-            || nonempty_env("AISHOP_EXEC_ROOTFS").is_some()
-            || nonempty_env("AISHOP_EXEC_PROOT_TRACER").is_some();
-        let proot = if has_proot {
-            Some(
-                ProotConfig::from_env(workspace.as_deref()).map_err(|reason| {
-                    ExecError::InvalidRequest(format!("PRoot configuration: {reason}"))
-                })?,
-            )
-        } else {
-            None
-        };
-        let backend = requested.or_else(|| {
-            if cfg!(target_os = "android") {
-                proot.as_ref().map(|_| "proot".to_string())
-            } else {
-                None
-            }
-        });
         Ok(Self {
-            default_backend: backend,
             workspace_root: workspace,
             workspace_guest: "/workspace".to_string(),
             policy: ExecPolicy::default(),
-            proot,
-            remote_endpoint: nonempty_env("AISHOP_EXEC_REMOTE_ENDPOINT"),
         })
     }
 
@@ -187,52 +140,16 @@ impl ExecConfig {
         let workspace_guest = if self.workspace_guest.is_empty() {
             "/workspace".to_string()
         } else {
-            crate::proot::normalize_guest_path(&self.workspace_guest)
-                .map_err(ExecError::InvalidRequest)?
+            normalize_guest_path(&self.workspace_guest).map_err(ExecError::InvalidRequest)?
         };
-        let mut backends: Vec<Arc<dyn ExecutionBackend>> = Vec::new();
-        if !cfg!(target_os = "android") {
-            backends.push(Arc::new(NativeBackend::new(NativeConfig {
+        let backends: Vec<Arc<dyn ExecutionBackend>> =
+            vec![Arc::new(NativeBackend::new(NativeConfig {
                 workspace_root: self.workspace_root.clone(),
                 workspace_guest: workspace_guest.clone(),
-            })));
-        }
-        if let Some(proot) = self.proot.clone() {
-            backends.push(Arc::new(ProotBackend::new(proot)?));
-        }
-        backends.push(Arc::new(RemoteBackend::new(self.remote_endpoint.clone())));
-
-        let default_backend = match self.default_backend.as_deref() {
-            Some("auto") | None => {
-                if cfg!(target_os = "android") {
-                    if self.proot.is_some() {
-                        "proot".to_string()
-                    } else {
-                        "remote".to_string()
-                    }
-                } else {
-                    "native".to_string()
-                }
-            }
-            Some(name) => name.to_string(),
-        };
-        if !backends
-            .iter()
-            .any(|backend| backend.name() == default_backend)
-        {
-            return Err(ExecError::InvalidRequest(format!(
-                "default backend `{default_backend}` is not registered (available: {})",
-                backends
-                    .iter()
-                    .map(|backend| backend.name())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )));
-        }
+            }))];
         Ok(ExecutionManager {
             inner: Arc::new(Inner {
                 backends,
-                default_backend,
                 policy: self.policy,
                 workspace_root: self.workspace_root,
                 workspace_guest,
@@ -354,7 +271,6 @@ pub struct ExecutionManager {
 
 struct Inner {
     backends: Vec<Arc<dyn ExecutionBackend>>,
-    default_backend: String,
     policy: ExecPolicy,
     workspace_root: Option<PathBuf>,
     workspace_guest: String,
@@ -429,11 +345,6 @@ impl ExecutionManager {
         )
     }
 
-    /// Name of the backend selected for `auto`/unspecified requests.
-    pub fn default_backend(&self) -> &str {
-        &self.inner.default_backend
-    }
-
     /// Registered backend names in registration order.
     pub fn backend_names(&self) -> Vec<&'static str> {
         self.inner
@@ -452,7 +363,7 @@ impl ExecutionManager {
                 let availability = backend.available();
                 BackendStatus {
                     name: backend.name().to_string(),
-                    default: backend.name() == self.inner.default_backend,
+                    default: backend.name() == "native",
                     available: availability.is_ok(),
                     reason: availability.err(),
                 }
@@ -671,7 +582,7 @@ impl ExecutionManager {
             ),
         };
         if let Some(backend) = &spec.backend {
-            if !matches!(backend.as_str(), "native" | "proot" | "remote" | "auto") {
+            if !matches!(backend.as_str(), "native" | "auto") {
                 return Err(ExecError::UnknownBackend(backend.clone()));
             }
         }
@@ -800,7 +711,7 @@ impl ExecutionManager {
 
         let requested = request.backend.as_deref().unwrap_or("auto");
         let name = if requested == "auto" {
-            self.inner.default_backend.as_str()
+            "native"
         } else {
             requested
         };
@@ -954,11 +865,32 @@ fn duration_ms(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-fn nonempty_env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
+/// Normalize the guest path prefix mapped to the workspace.
+///
+/// It must be absolute, must not contain NUL bytes or `..`, and loses
+/// duplicate, trailing and `.` path components.
+fn normalize_guest_path(path: &str) -> Result<String, String> {
+    if path.is_empty() {
+        return Err("guest path is empty".to_string());
+    }
+    if path.contains('\0') {
+        return Err("guest path contains a NUL byte".to_string());
+    }
+    if !path.starts_with('/') {
+        return Err(format!("guest path `{path}` must be absolute"));
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => return Err(format!("guest path `{path}` must not contain `..`")),
+            part => parts.push(part),
+        }
+    }
+    if parts.is_empty() {
+        return Ok("/".to_string());
+    }
+    Ok(format!("/{}", parts.join("/")))
 }
 
 #[cfg(test)]
@@ -1118,39 +1050,39 @@ mod tests {
     }
 
     #[test]
-    fn unknown_and_unavailable_backends_are_reported() {
+    fn unknown_backends_are_reported_and_native_is_available() {
         let temp = tempfile::tempdir().unwrap();
         let manager = native_manager(temp.path());
-        let unknown = manager
-            .execute(ExecRequest {
-                command: "echo".to_string(),
-                backend: Some("qemu".to_string()),
-                ..ExecRequest::default()
-            })
-            .unwrap_err();
-        assert!(matches!(unknown, ExecError::UnknownBackend(_)));
-
-        let remote = manager
-            .execute(ExecRequest {
-                command: "echo".to_string(),
-                backend: Some("remote".to_string()),
-                ..ExecRequest::default()
-            })
-            .unwrap_err();
-        assert!(matches!(remote, ExecError::Unavailable { .. }));
+        for name in ["qemu", "proot", "remote"] {
+            let unknown = manager
+                .execute(ExecRequest {
+                    command: "echo".to_string(),
+                    backend: Some(name.to_string()),
+                    ..ExecRequest::default()
+                })
+                .unwrap_err();
+            assert!(matches!(unknown, ExecError::UnknownBackend(_)), "{name}");
+        }
+        assert_eq!(manager.backend_names(), vec!["native"]);
         let statuses = manager.backend_status();
-        let remote_status = statuses
-            .iter()
-            .find(|status| status.name == "remote")
-            .unwrap();
-        assert!(!remote_status.available);
-        assert!(
-            remote_status
-                .reason
-                .as_deref()
-                .unwrap()
-                .contains("not implemented")
-        );
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].name, "native");
+        assert!(statuses[0].default);
+        assert!(statuses[0].available);
+        assert!(manager.has_available_backend());
+    }
+
+    #[test]
+    fn guest_workspace_prefix_is_normalized_and_validated() {
+        assert_eq!(normalize_guest_path("/a//b/./c/").unwrap(), "/a/b/c");
+        assert_eq!(normalize_guest_path("/").unwrap(), "/");
+        assert!(normalize_guest_path("../x").is_err());
+        assert!(normalize_guest_path("/workspace/../etc").is_err());
+        assert!(normalize_guest_path("/has\0nul").is_err());
+
+        let mut config = ExecConfig::native_only(None);
+        config.workspace_guest = "/workspace/../etc".to_string();
+        assert!(matches!(config.build(), Err(ExecError::InvalidRequest(_))));
     }
 
     #[test]
@@ -1358,54 +1290,5 @@ mod tests {
                 Err(error) => panic!("slot was not released: {error}"),
             }
         }
-    }
-
-    #[test]
-    fn proot_requests_route_through_the_fake_tracer() {
-        use crate::proot::{Bind, ProotConfig};
-        let temp = tempfile::tempdir().unwrap();
-        let base = temp.path();
-        let rootfs = base.join("rootfs");
-        let tracer = base.join("libproot_rs.so");
-        let loader = base.join("libproot_rs_loader.so");
-        let workspace = base.join("workspace");
-        std::fs::create_dir_all(rootfs.join("etc")).unwrap();
-        std::fs::create_dir_all(rootfs.join("bin")).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-        std::fs::write(rootfs.join("etc/os-release"), "ID=fixture\n").unwrap();
-        std::fs::write(rootfs.join("bin/busybox"), b"stub").unwrap();
-        std::fs::write(&loader, b"loader").unwrap();
-        std::fs::write(
-            &tracer,
-            "#!/bin/sh\nprintf 'fake-proot:%s' \"$PROOT_LOADER\"\n",
-        )
-        .unwrap();
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&tracer, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let mut proot = ProotConfig::new(&rootfs, &tracer);
-        proot.loader = Some(loader);
-        proot.tmp_dir = base.join("tmp");
-        proot.workspace_host = Some(workspace.clone());
-        proot.binds = vec![Bind {
-            host: workspace,
-            guest: "/workspace".to_string(),
-        }];
-        let mut config = ExecConfig::native_only(Some(base.to_path_buf()));
-        config.proot = Some(proot);
-        let manager = config.build().unwrap();
-        assert_eq!(manager.backend_names(), vec!["native", "proot", "remote"]);
-        let result = manager
-            .execute(ExecRequest {
-                backend: Some("proot".to_string()),
-                command: "/bin/echo".to_string(),
-                args: vec!["hi".to_string()],
-                ..ExecRequest::default()
-            })
-            .unwrap();
-        assert_eq!(result.backend, "proot");
-        assert_eq!(result.exit_code, Some(0));
-        assert!(String::from_utf8_lossy(&result.stdout).starts_with("fake-proot:/"));
     }
 }

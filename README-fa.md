@@ -53,7 +53,7 @@ rust-ai-shop/
 │   ├── storage-sqlite/      کتابخانهٔ SQLite موتور native
 │   ├── store-woo/           پلاگین ووکامرس (WASM)
 │   ├── ui/                  پلاگین ویرایش UI روی دیسک (`ui.apply/rollback`)
-│   ├── tool-fs/، tool-logs/، tool-shell/، tool-system/، mcp/، zenproxy/، ...
+│   ├── tool-curl/، tool-fs/، tool-logs/، tool-shell/، tool-system/، mcp/، zenproxy/، ...
 ├── apps/
 │   ├── android-kotlin/      پوستهٔ WebView (چهار فایل Kotlin + boot.html)
 │   ├── android-probe/       پروب آزمایشی مسیر TLS اندروید
@@ -71,7 +71,7 @@ rust-ai-shop/
 - پلاگین‌ها **WASM** هستند و روی `wasmtime` در `crates/wasm-engine` با ABI سازگار
   Extism اجرا می‌شوند. glue میزبان در `crates/host/src/runtime.rs` است.
 - host functionها (۱۵ مورد) شامل `log`، `kv`، `http` محدود، `secrets`، `fs` با
-  scope، `storage`، `ui`، `clock`، `process` (فقط دسکتاپ/سرور، پشت تأیید) و
+  scope، `storage`، `ui`، `clock`، `process` (روی دسکتاپ و اندروید، پشت تأیید) و
   `call_service` هستند.
 - **پل سرویس** (`host_call_service`): پلاگین‌ها با capability `service:<name>` به
   provider نصب‌شده می‌رسند، نه به شناسهٔ پلاگین. `model-openai` سرویس
@@ -96,15 +96,17 @@ rust-ai-shop/
   `ui.rollback`، همهٔ `plugin.install/uninstall/enable/disable/reload/rollback`،
   `package.core.install`/`package.ui.install`/`package.plugin.install`،
   `package.core.rollback`/`package.ui.rollback`/`package.plugin.rollback` و
-  `package.channel`/`package.catalog` و نوشتن/ویرایش/ساخت/جابه‌جایی/کپی/حذف/
-  export/import فایل‌های `fs.*`. خواندن‌ها (از جمله `logs.read`،
-  `plugin.list`، `ui.read`، `plugin.invoke` فقط‌خواندنی) آزادند.
+  `package.channel`/`package.catalog`، `shell.run`، `http.download` و
+  نوشتن/ویرایش/ساخت/جابه‌جایی/کپی/حذف/export/import فایل‌های `fs.*` هستند.
+  خواندن‌ها (از جمله `logs.read`، `plugin.list`، `ui.read`، `http.request`،
+  `http.get`، `http.post`، `plugin.invoke` فقط‌خواندنی) آزادند.
 - **پل سرویس fail-closed است:** `tool_call` ایجنت نمی‌تواند از طریق
   `host_call_service` نوشتن حساس انجام دهد یا پلاگین/بسته نصب/حذف/فعال/غیرفعال/
   reload/rollback کند؛ چنین فراخوانی‌هایی `ApprovalDenied` می‌دهند. این عملیات
-  فقط از HTTP (`POST /call` با توکن top-level، `/plugins/*`، `/packages/*`) با
-  تأیید کاربر در UI/کلاینت انجام می‌شوند. یعنی ایجنت داخل `tool_call` نمی‌تواند
-  خودش `ui.apply/rollback` یا نصب پلاگین را انجام دهد.
+  شامل `shell.run` و `http.download` هم می‌شوند و فقط از HTTP (`POST /call` با
+  توکن top-level، `/plugins/*`، `/packages/*`) با تأیید کاربر در UI/کلاینت انجام
+  می‌شوند. یعنی ایجنت داخل `tool_call` نمی‌تواند خودش `ui.apply/rollback`،
+  `shell.run` یا نصب پلاگین را انجام دهد.
 - **بازگشت خودکار:** core در دو slot (`current`/`previous`) با health probe
   `GET /live` بوت می‌شود؛ اگر core جدید جواب ندهد به previous برمی‌گردد و در
   `failed/` ثبت می‌شود. UI نیز اگر ظرف ۵ ثانیه `uiReady` را صدا نزند، پوسته
@@ -143,6 +145,26 @@ rust-ai-shop/
   (پیش‌فرض: `github.com` و میزبان‌های release/raw گیت‌هاب؛ افزودن با
   `AISHOP_FS_IMPORT_HOSTS` یا `Workspace::set_import_hosts`). فایل واردشده در
   workspace نوشته می‌شود و سپس می‌تواند export شود.
+
+## اجرای فرمان و HTTP (PATH C)
+
+- **اجرای native روی اندروید:** `crates/exec-mgr` فقط یک بک‌اند `native` دارد
+  که با `std::process::Command` روی میزبان/برنامه اجرا می‌کند. روی اندروید این
+  فرمان‌ها در UID و دامنهٔ SELinux خود برنامه و با ابزارهای toybox سیستم اجرا
+  می‌شوند؛ PRoot، rootfs، sidecar یا شبیه‌سازی کاربر root وجود ندارد. محدودیت
+  زمان، سقف خروجی، کشتن گروه فرایند، سقف هم‌زمانی، سیاست فرمان مجاز و لاگ
+  حسابرسی همچنان در `exec-mgr` اعمال می‌شوند. `tool-shell` همان قرارداد
+  `process` را دارد و `shell.run` اکنون از `write_tools` و گیت تأیید عبور می‌کند.
+- **`tool-curl`:** پلاگین WASM جدید با نقش `http = 1.0.0` و capabilityهای
+  `log`، `http:*` و `fs:workspace`. ابزارهای `http.request`، `http.get`،
+  `http.post`، `http.download` و `http.tools.list` همه از host function
+  `host_http` استفاده می‌کنند (نه سوکت مستقیم یا فرایند). پاسخ به‌صورت JSON با
+  `status`، `headers` و بدنهٔ متنی (`body`) یا باینری (`body_base64`) برمی‌گردد؛
+  سقف بدنهٔ پاسخ در میزبان ۸ MiB است. `http.download` فقط پاسخ 2xx را می‌نویسد،
+  مسیر نسبی workspace را از طریق host function `fs` با `content_b64` ذخیره
+  می‌کند و در `write_tools` قرار دارد (تأیید لازم است).
+- **`tool-fs` بدون تغییر:** عملیات فایل همچنان از `workspace` محدود و از طریق
+  host function `fs` انجام می‌شود؛ این تغییر به آن دست نزده است.
 
 ## UI قابل‌ویرایش روی دیسک
 
@@ -306,13 +328,17 @@ APK اندروید فقط یک پوستهٔ WebView است:
 - **بازبینی APK در CI:** دو step «Audit the Android shell» و «Audit APK contents»
   فقط `assets/boot.html`، چهار فایل Kotlin و دو کتابخانهٔ native را می‌پذیرند و
   هر `.wasm/.zip/.toml` یا پوشهٔ `assets/plugins|ui|core` را رد می‌کنند.
-- **محدودیت‌های ابزار روی اندروید:** اجرای shell (`shell.run`) روی اندروید
-  ممکن نیست؛ هاست عمداً capability `process` را روی اندروید نمی‌دهد
-  (`crates/wasm-engine/src/host.rs`). به همین دلیل سرویس `shell` از کاتالوگ
-  ابزار ایجنت روی اندروید حذف می‌شود. ابزارهای خواندنی `tool-fs` از طریق
+- **اجرای shell روی اندروید:** `host-android` هنگام `startServer` یک مدیر
+  `exec-mgr` با بک‌اند native می‌سازد و در صورت موفقیت به روتر می‌دهد. بنابراین
+  `shell.run` روی اندروید در دسترس است، اما فقط در UID/SELinux خود برنامه و با
+  ابزارهای toybox سیستم؛ این یک sandbox نیست و root یا توزیع لینوکسی (apt/apk)
+  فراهم نمی‌کند. اگر ساخت مدیر شکست بخورد، `process` به‌صورت fail-closed
+  برداشته می‌شود. `shell.run` از مسیر پل سرویس `ApprovalDenied` می‌دهد و از
+  `/call` تأیید دومرحله‌ای می‌خواهد. ابزارهای خواندنی `tool-fs` از طریق
   `tool_call` کار می‌کنند، اما نوشتن (`fs.write`، `fs.edit`، `fs.delete` و ...)
-  از داخل `tool_call` عمداً fail-closed رد می‌شود؛ نوشتن از مسیر UI با تأیید
-  هسته انجام می‌شود.
+  و `http.download` از داخل `tool_call` عمداً fail-closed رد می‌شود؛ نوشتن از
+  مسیر UI/HTTP با تأیید هسته انجام می‌شود. **ساخت هدف اندروید با NDK/JNI و تست
+  روی دستگاه در این محیط انجام نشده است.**
 
 ## تست‌ها و CI
 
@@ -334,6 +360,11 @@ APK اندروید فقط یک پوستهٔ WebView است:
   `call_service_denies_storage_writes_and_allows_reads` در `runtime.rs` که
   نوشتن‌های `fs.*` را روی پل سرویس رد می‌کند. این تست‌ها و تست‌های دستگاه
   Android 29+/28 هنوز اجرا نشده‌اند؛ export فقط در سطح کد/بررسی ایستا پوشش دارد.
+- تست‌های PATH C: `exec-mgr` (۲۱ تست + ۱ doctest)، `tool-curl` (۱۱ تست واحد و
+  بیلد `wasm32-wasip1`)، `tool-shell` (۸ تست)، `plugin-sdk` (۲۶ تست + ۱
+  doctest)، `wasm-engine` (۱۷ تست)، `host-android` (۵ تست) و
+  `cargo check -p host --all-targets` در این محیط اجرا شدند؛ کامپایل هدف
+  اندروید و اجرای واقعی روی دستگاه انجام نشد.
 
 ## وضعیت فازها
 
@@ -368,6 +399,8 @@ APK اندروید فقط یک پوستهٔ WebView است:
 - `apps/server` روی VPS اوبونتو (فاز ۱۳)؛
 - باینری ثابت arm64 برای Aether (فاز ۲۱)؛
 - اتصال واقعی MCP به یک سرور بیرونی (کد و تست‌های پلاگین موجودند).
+- کامپایل و تست مسیر native اندروید (`host-android` + JNI) و `tool-curl` روی
+  دستگاه واقعی؛ در این محیط NDK/SDK/دستگاه اندروید موجود نبود.
 
 ## مجوز
 

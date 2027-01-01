@@ -14,6 +14,7 @@ members = [
     "plugins/mcp",
     "plugins/store-woo",
     "plugins/storage-sqlite",
+    "plugins/tool-curl",
     "plugins/tool-fs",
     "plugins/tool-shell",
     "plugins/tool-logs",

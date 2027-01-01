@@ -647,8 +647,7 @@ impl PluginRouter {
     ///
     /// `None` builds one from the `AISHOP_EXEC_*` environment (see
     /// [`crate::runtime::BuiltinsServices::with_executor_from_env`]). Android
-    /// passes a PRoot manager built from paths it knows, because it has no
-    /// environment to configure.
+    /// passes a native manager built from the workspace path it knows.
     pub fn load_all_with_ui_and_executor(
         plugins_dir: &Path,
         data_dir: &Path,

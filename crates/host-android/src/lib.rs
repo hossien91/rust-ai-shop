@@ -368,113 +368,6 @@ pub extern "system" fn JNI_OnLoad(
     JNI_VERSION_1_6
 }
 
-/// Directory the linker mapped `libhost_android.so` from, read from
-/// `/proc/self/maps`.
-///
-/// Works when the APK extracts native libraries to its `nativeLibraryDir`.
-/// When the loader mapped the library straight out of the APK the mapped name
-/// contains `.apk!/` and no real directory holds the sibling sidecars; this
-/// yields `None` and the caller falls back to `<filesDir>/proot/`.
-#[cfg(target_os = "android")]
-fn native_library_dir() -> Option<std::path::PathBuf> {
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    for line in maps.lines() {
-        let Some(path) = line.split_whitespace().last() else {
-            continue;
-        };
-        if path.ends_with("/libhost_android.so") && !path.contains(".apk!") {
-            return std::path::Path::new(path)
-                .parent()
-                .map(std::path::Path::to_path_buf);
-        }
-    }
-    None
-}
-
-/// Directories searched for the `libproot_rs*.so` sidecar pair.
-fn sidecar_dirs(files_dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    #[cfg(target_os = "android")]
-    {
-        let mut dirs: Vec<std::path::PathBuf> = native_library_dir().into_iter().collect();
-        dirs.push(files_dir.join("proot"));
-        dirs
-    }
-    #[cfg(not(target_os = "android"))]
-    {
-        std::vec![files_dir.join("proot")]
-    }
-}
-
-/// Build the PRoot-backed execution manager for the Android shell.
-///
-/// Layout under `files_dir` (`<filesDir>`):
-///
-/// * `rootfs/` — rootfs manager base (`current`, `roots/...`), created here
-///   empty; it becomes usable once a rootfs is installed into it.
-/// * `tmp/proot/` — `PROOT_TMP_DIR`, created here.
-/// * `proot/libproot_rs.so` + `proot/libproot_rs_loader.so` — fallback
-///   location for the sidecars when the native library directory is not
-///   readable from `/proc/self/maps`.
-///
-/// The sidecars are first looked up next to `libhost_android.so`. A missing
-/// sidecar pair is an error: the shell then has no execution backend and the
-/// `process` capability stays withheld. This function itself is compiled on
-/// every host so desktop `cargo check` catches typing errors; it is only
-/// called from the Android JNI entry point.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
-pub(crate) fn build_android_executor(
-    files_dir: &std::path::Path,
-    workspace: &std::path::Path,
-) -> Result<exec_mgr::ExecutionManager, String> {
-    let rootfs = files_dir.join("rootfs");
-    std::fs::create_dir_all(&rootfs)
-        .map_err(|error| format!("creating {}: {error}", rootfs.display()))?;
-    let tmp_dir = files_dir.join("tmp").join("proot");
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|error| format!("creating {}: {error}", tmp_dir.display()))?;
-
-    let candidates = sidecar_dirs(files_dir);
-    let Some(tracer) = candidates
-        .iter()
-        .map(|dir| dir.join("libproot_rs.so"))
-        .find(|path| path.is_file())
-    else {
-        return Err(format!(
-            "libproot_rs.so was not found (looked in: {})",
-            candidates
-                .iter()
-                .map(|dir| dir.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    };
-    let loader = tracer
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("/"))
-        .join("libproot_rs_loader.so");
-    if !loader.is_file() {
-        return Err(format!(
-            "libproot_rs_loader.so is missing next to {}",
-            tracer.display()
-        ));
-    }
-
-    let mut proot = exec_mgr::ProotConfig::new(&rootfs, &tracer);
-    proot.loader = Some(loader);
-    proot.tmp_dir = tmp_dir;
-    proot.workspace_host = Some(workspace.to_path_buf());
-    proot.binds = exec_mgr::standard_binds(Some(workspace), &proot.workspace_guest);
-    let config = exec_mgr::ExecConfig {
-        default_backend: Some("proot".to_string()),
-        workspace_root: Some(workspace.to_path_buf()),
-        workspace_guest: "/workspace".to_string(),
-        policy: exec_mgr::ExecPolicy::default(),
-        proot: Some(proot),
-        remote_endpoint: None,
-    };
-    config.build().map_err(|error| error.to_string())
-}
-
 /// Entry point the Kotlin shell calls (`NativeBackend.startServer`): mint a
 /// bearer token, load **every** plugin bundle under `plugins_dir`, boot the
 /// updatable core from `core_dir` and run [`host::serve::Server`] on
@@ -586,15 +479,14 @@ pub extern "system" fn Java_ai_rustaishop_core_NativeBackend_startServer(
     // user's shared Downloads folder from this process.
     let export_sink: std::sync::Arc<dyn host::workspace::ExportSink> =
         std::sync::Arc::new(AndroidExportSink::new());
-    // Process execution on Android runs inside a PRoot guest. The sidecars
-    // (`libproot_rs.so`, `libproot_rs_loader.so`) and an installed rootfs are
-    // required; without them the manager is omitted and the `process`
-    // capability stays withheld, so the agent never gets a shell tool.
-    let files_path = data_path.parent().unwrap_or(data_path);
-    let executor = match build_android_executor(files_path, &workspace_path) {
+    // Process execution on Android uses the native backend: commands run in
+    // the app's UID/SELinux domain (the platform's toybox applets) while
+    // exec-mgr still enforces timeouts, output caps, process groups, policy
+    // and the audit log.
+    let executor = match exec_mgr::ExecConfig::native_only(Some(workspace_path.clone())).build() {
         Ok(manager) => Some(std::sync::Arc::new(manager)),
         Err(error) => {
-            eprintln!("rust-ai-shop: PRoot execution unavailable: {error}");
+            eprintln!("rust-ai-shop: native execution unavailable: {error}");
             None
         }
     };
@@ -929,60 +821,5 @@ mod tests {
             .export("report.txt", "text/plain", b"hello")
             .unwrap_err();
         assert!(error.contains("only available on android"), "{error}");
-    }
-}
-
-#[cfg(test)]
-mod executor_tests {
-    use super::build_android_executor;
-
-    #[test]
-    fn android_executor_needs_sidecars_and_becomes_available_with_a_rootfs() {
-        let temp = tempfile::tempdir().unwrap();
-        let files = temp.path().join("files");
-        let workspace = temp.path().join("workspace");
-        std::fs::create_dir_all(files.join("proot")).unwrap();
-        std::fs::create_dir_all(&workspace).unwrap();
-
-        // No sidecars yet: a clear error, not a silently broken manager.
-        let error = match build_android_executor(&files, &workspace) {
-            Ok(_) => panic!("sidecar-less manager must be rejected"),
-            Err(error) => error,
-        };
-        assert!(error.contains("libproot_rs.so"), "{error}");
-
-        // Sidecar pair present, rootfs directory still empty: the manager is
-        // built but reports no available backend.
-        std::fs::write(files.join("proot/libproot_rs.so"), b"tracer").unwrap();
-        std::fs::write(files.join("proot/libproot_rs_loader.so"), b"loader").unwrap();
-        let manager = build_android_executor(&files, &workspace).unwrap();
-        assert_eq!(manager.default_backend(), "proot");
-        if !cfg!(target_os = "android") {
-            // On Android the native backend does not exist, and the remote
-            // placeholder is never available; on desktop tests the native
-            // backend is registered and would mask the PRoot check, so probe
-            // the PRoot status directly.
-            let status = manager
-                .backend_status()
-                .into_iter()
-                .find(|status| status.name == "proot")
-                .unwrap();
-            assert!(!status.available);
-            let reason = status.reason.clone().unwrap_or_default();
-            assert!(reason.contains("rootfs"), "{status:?}");
-        }
-
-        // A minimal plain rootfs at <files>/rootfs makes PRoot available.
-        let rootfs = files.join("rootfs");
-        std::fs::create_dir_all(rootfs.join("etc")).unwrap();
-        std::fs::create_dir_all(rootfs.join("bin")).unwrap();
-        std::fs::write(rootfs.join("etc/os-release"), "ID=alpine\n").unwrap();
-        std::fs::write(rootfs.join("bin/busybox"), b"stub").unwrap();
-        let status = manager
-            .backend_status()
-            .into_iter()
-            .find(|status| status.name == "proot")
-            .unwrap();
-        assert!(status.available, "{status:?}");
     }
 }

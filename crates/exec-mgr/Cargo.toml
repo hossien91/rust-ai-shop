@@ -4,15 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-description = "Backend-agnostic execution manager: native and PRoot process backends, rootfs manager, sessions"
+description = "Native process execution manager: timeouts, output caps, process groups, sessions and audit log"
 
 [dependencies]
-flate2 = "1.1.11"
 libc = "0.2.192"
 serde = { workspace = true }
 serde_json = { workspace = true }
-sha2 = "0.11.0"
-tar = "0.4.47"
 thiserror = { workspace = true }
 
 [dev-dependencies]

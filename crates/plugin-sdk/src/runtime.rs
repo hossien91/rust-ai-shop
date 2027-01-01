@@ -223,9 +223,8 @@ pub trait RuntimeServices: Send + Sync {
     /// at least one request.
     ///
     /// The WASM runtime consults this when deciding whether a sandbox's
-    /// `process` grant can ever succeed. On Android the process capability
-    /// is withheld unless a PRoot-backed manager is configured and its
-    /// rootfs and tracer are present.
+    /// `process` grant can ever succeed. When no execution manager is wired
+    /// (or its backend is unavailable), the process capability is withheld.
     fn exec_available(&self) -> bool {
         false
     }

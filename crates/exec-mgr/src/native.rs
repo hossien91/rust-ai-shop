@@ -1,10 +1,9 @@
 //! The native backend: runs programs directly on the host OS.
 //!
-//! This is the desktop and test backend. It is **not** a sandbox — a process
-//! started here has exactly the host user's access, just like the
-//! `std::process::Command` call `host_exec` used to make. On Android it is
-//! disabled at compile time by [`NativeBackend::available`]; Android process
-//! execution must go through PRoot.
+//! This backend is available on every platform, including Android. It is
+//! **not** a sandbox — a process started here has exactly the host user's
+//! access, like any `std::process::Command` call. On Android that means the
+//! app's UID and SELinux domain, where the platform's toybox applets live.
 
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -91,12 +90,8 @@ impl ExecutionBackend for NativeBackend {
     }
 
     fn available(&self) -> Result<(), String> {
-        if cfg!(target_os = "android") {
-            return Err(
-                "the native backend is disabled on Android; configure the PRoot backend"
-                    .to_string(),
-            );
-        }
+        // Native execution is allowed on every platform; on Android it runs
+        // inside the app's UID/SELinux domain (toybox-compatible commands).
         Ok(())
     }
 

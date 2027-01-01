@@ -312,10 +312,9 @@ mod tests {
 
     #[test]
     fn tools_list_is_platform_independent() {
-        // Android with a PRoot execution manager runs shell.run like any other
-        // host; when no execution manager is wired the host withholds the
-        // `process` grant and hides the `shell` role from its own catalog.
-        // The plugin therefore lists its tools on every platform.
+        // Whether a shell can actually run is the host's decision: without an
+        // execution manager it withholds the `process` grant. The plugin
+        // therefore lists its tools on every platform.
         let ctx = RecordingContext {
             exec_calls: vec![],
             android: true,
@@ -370,5 +369,17 @@ mod tests {
         let cap_strs: Vec<&str> = caps.iter().filter_map(|v| v.as_str()).collect();
         assert!(cap_strs.contains(&"log"));
         assert!(cap_strs.contains(&"process"));
+
+        let tool_names: Vec<&str> = TOOLS.iter().map(|tool| tool.name).collect();
+        let write_tools: Vec<&str> = parsed["write_tools"]
+            .as_array()
+            .expect("write_tools is an array")
+            .iter()
+            .map(|value| value.as_str().expect("write_tools entries are strings"))
+            .collect();
+        assert!(write_tools.contains(&"shell.run"));
+        for tool in &write_tools {
+            assert!(tool_names.contains(tool), "TOOLS misses {tool}");
+        }
     }
 }

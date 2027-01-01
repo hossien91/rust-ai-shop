@@ -82,6 +82,8 @@ fn service_tool_requires_approval(service: &str, tool: &str) -> bool {
                 | "fs.import"
                 | "import"
         ),
+        "shell" => tool == "shell.run",
+        "http" => tool == "http.download",
         _ => false,
     }
 }
@@ -131,15 +133,11 @@ impl BuiltinsServices {
         match ExecConfig::from_env(Some(workspace_root)).and_then(ExecConfig::build) {
             Ok(manager) => {
                 let available = manager.has_available_backend();
-                let summary = format!(
-                    "execution manager installed: default backend `{}` ({})",
-                    manager.default_backend(),
-                    if available {
-                        "available"
-                    } else {
-                        "no backend available yet"
-                    }
-                );
+                let summary = if available {
+                    "execution manager installed: native backend available".to_string()
+                } else {
+                    "execution manager installed: no backend available yet".to_string()
+                };
                 let _ = self
                     .builtins
                     .log
@@ -554,21 +552,7 @@ impl RuntimeServices for BuiltinsServices {
     fn list_services(&self) -> Vec<String> {
         // Every role the bridge publishes — what `host_list_services`
         // hands an orchestrator so it can build its tool catalog.
-        let services = self.bridge.services();
-        // Android without a working execution backend withholds the
-        // `process` capability from every plugin (see `wasm_engine`'s
-        // instantiate), so a `tool-shell` provider could never run there.
-        // Keep its role out of the catalog instead of advertising a tool the
-        // agent can only call to receive a permission error. With a PRoot
-        // execution manager wired in, the role is published normally.
-        if cfg!(target_os = "android") && !self.exec_available() {
-            services
-                .into_iter()
-                .filter(|service| service != "shell")
-                .collect()
-        } else {
-            services
-        }
+        self.bridge.services()
     }
 
     fn exec_available(&self) -> bool {
@@ -1396,6 +1380,8 @@ mod tests {
             ("fs", "fs.delete"),
             ("fs", "fs.export"),
             ("fs", "fs.import"),
+            ("shell", "shell.run"),
+            ("http", "http.download"),
         ] {
             let error = services
                 .call_service(service, tool, b"{}")
@@ -1416,6 +1402,11 @@ mod tests {
             ("fs", "fs.stat"),
             ("fs", "fs.search"),
             ("fs", "fs.tools.list"),
+            ("shell", "shell.tools.list"),
+            ("http", "http.get"),
+            ("http", "http.post"),
+            ("http", "http.request"),
+            ("http", "http.tools.list"),
         ] {
             let error = services
                 .call_service(service, tool, b"{}")

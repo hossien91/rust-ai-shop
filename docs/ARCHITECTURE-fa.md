@@ -456,13 +456,15 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
 - **تأیید دو مرحله‌ای (فاز ۱۹):** نوشتن‌های `storage.put/delete`، `ui.apply/rollback`،
   همهٔ `plugin.install/uninstall/enable/disable/reload/rollback`،
   `package.core|ui|plugin.install`، `package.core|ui|plugin.rollback` و
-  `package.channel`/`package.catalog` از `approval_gate` عبور می‌کنند. توکن به
+  `package.channel`/`package.catalog`، `shell.run` و `http.download` از
+  `approval_gate` عبور می‌کنند. توکن به
   «ابزار + آرگومان‌ها» bind می‌شود، ۶۰۰ ثانیه اعتبار دارد و یک‌بار مصرف می‌شود
   (جزئیات در بخش ۱۱ بالا).
 - **پل سرویس fail-closed:** `tool_call` ایجنت از طریق `host_call_service` به ابزارهای
   پلاگین دسترسی دارد؛ اما `service_tool_requires_approval` برای نوشتن‌های حساس
-  (storage write، `ui.apply/rollback`، مدیریت پلاگین) `ApprovalDenied` می‌دهد.
-  این عملیات فقط از HTTP (`POST /call` با توکن، `/plugins/*`، `/packages/*`) انجام می‌شوند.
+  (storage write، `ui.apply/rollback`، مدیریت پلاگین، `fs.*` نوشتنی، `shell.run` و
+  `http.download`) `ApprovalDenied` می‌دهد. این عملیات فقط از HTTP (`POST /call`
+  با توکن، `/plugins/*`، `/packages/*`) انجام می‌شوند.
 - **`plugin.invoke` فقط‌خواندنی:** ابزار عیب‌یابی/تست ابزار یا route؛ فقط ابزارهای
   غیرنوشتنی و routeهای غیرمدیریتی را اجرا می‌کند. نوشتن‌ها و routeهایی که به
   ابزار مدیریتی یا write برسند رد می‌شوند.
@@ -486,8 +488,9 @@ kernel رویدادها را در یک صف نگه می‌دارد و `drain_eve
 |---|---|---|---|
 | `agent` | حلقهٔ نوبت، registry ابزار، تأیید، نشست | `log`، `kv`، `service:model` (فعلی: `plugins/agent/plugin.toml`) | نه؛ به `storage` و `model` نسخهٔ `^1` نیاز دارد و ابزارها در registry خودش دیده می‌شوند |
 | `model-openai` | کلاینت مدل سازگار با OpenAI | `log`، `http:api.openai.com`، `secrets` | `model = 1.0.0` (در کد تعریف شد؛ ایجنت از این مسیر به مدل می‌رسد) |
-| `tool-fs` | ابزار فایل محدود به workspace و routeهای `/files/*` | `fs:workspace`، `log` | ابزارهای `fs.list/read/content/stat/write/edit/search/mkdir/move/copy/delete/export/import` + routeها |
-| `tool-shell` | اجرای shell با تأیید | `process`، `log`، `fs` | ابزار در registry ایجنت |
+| `tool-fs` | ابزار فایل محدود به workspace و routeهای `/files/*` | `fs:workspace`، `log` | `fs = 1.0.0`؛ ابزارهای `fs.list/read/content/stat/write/edit/search/mkdir/move/copy/delete/export/import` + routeها |
+| `tool-shell` | اجرای shell با تأیید | `process`، `log` | `shell = 1.0.0`؛ ابزار `shell.run` در registry ایجنت |
+| `tool-curl` | درخواست HTTP و دانلود در workspace از طریق `host_http` | `http:*`، `fs:workspace`، `log` | `http = 1.0.0`؛ ابزارهای `http.request/get/post/download/tools.list`؛ `http.download` با تأیید |
 | `tool-logs` | خواندن لاگ ساختاریافته | `log`، `fs` محدود | ابزار `logs.read` + route `GET /logs` |
 | `tool-system` | وضعیت سیستم/منابع | `process` یا `fs` (پیشنهادی)، `log` | ابزار در registry ایجنت |
 | `mcp` | کلاینت MCP | `http` به سرورهای MCP، `log` | ابزارهای MCP برای ایجنت |
@@ -532,6 +535,29 @@ wasmtime با ABI سازگار Extism و host functionهای `log`، `kv`، `htt
 - صفحهٔ «فایل‌ها» در `ui/app.js` فقط از `/files/*` استفاده می‌کند. تست‌های
   واحد workspace و runtime نوشته شده‌اند، اما تست Cargo/CI/دستگاه Android
   اجرا نشده است و SAF برای انتخاب پوشهٔ بیرونی پیاده نشده است (اختیاری).
+
+### اجرای فرمان و HTTP (PATH C)
+
+- `crates/exec-mgr` فقط بک‌اند `native` را ثبت می‌کند: `std::process::Command`
+  با محدودیت زمان، سقف خروجی، کشتن گروه فرایند، سقف هم‌زمانی، سیاست فرمان مجاز،
+  نشست و لاگ حسابرسی. `proot.rs`، `rootfs.rs`، `remote.rs` و مثال
+  `rootfs_install` حذف شده‌اند؛ `AISHOP_EXEC_ROOTFS`، `AISHOP_EXEC_PROOT_*` و
+  `AISHOP_EXEC_REMOTE_ENDPOINT` دیگر خوانده نمی‌شوند. فقط
+  `AISHOP_EXEC_WORKSPACE` و `AISHOP_EXEC_BACKEND` (`native` یا `auto`) می‌مانند
+  و نام‌های بازنشسته مثل `proot`/`remote` با `UnknownBackend` رد می‌شوند.
+- روی اندروید `host-android::startServer` مدیر را با
+  `ExecConfig::native_only(workspace_path)` می‌سازد و در صورت موفقیت به روتر
+  می‌دهد؛ خطا فقط لاگ می‌شود و موتور WASM در نبود مدیر، `process` را
+  fail-closed برمی‌دارد. `shell.run` هم در `write_tools` افزونهٔ `tool-shell`
+  قرار دارد و هم در `service_tool_requires_approval`، پس از پل سرویس
+  `ApprovalDenied` می‌گیرد و از `/call` توکن تأیید می‌خواهد. این اجرا روی
+  اندروید در UID/SELinux خود برنامه و با toybox سیستم است، نه sandbox و نه
+  rootfs؛ کامپایل هدف اندروید و تست دستگاه هنوز انجام نشده است.
+- `plugins/tool-curl` یک پلاگین WASM است که `http = 1.0.0` را ارائه می‌دهد و
+  فقط از `host_http` و (برای دانلود) `host_fs` استفاده می‌کند. پاسخ‌ها JSON با
+  `status`، `headers` و `body`/`body_base64` هستند؛ `http.download` فقط پاسخ
+  2xx را با `op: "write"` و `content_b64` در مسیر نسبی workspace ذخیره می‌کند و
+  در `write_tools` قرار دارد. `tool-fs` تغییری نکرده است.
 
 ## ۱۳. وضعیت فازها
 
