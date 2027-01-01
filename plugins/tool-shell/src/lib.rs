@@ -117,29 +117,20 @@ impl<C: Context> ToolShellPlugin<C> {
     /// `<role>.tools.list` — `shell` here — so without this entry `shell.run`
     /// is absent from `POST /call`'s index and from the agent's catalog.
     fn tools_list(&mut self) -> Result<Vec<u8>, PluginError> {
-        // Android refuses the `process` capability outright, so advertising
-        // shell.run there only leads to a capability error. Keep the list
-        // empty on that platform; the host also omits the shell role from
-        // its catalog on Android.
-        let android = self
-            .context
-            .system_info()
-            .map(|info| info.os == "android")
-            .unwrap_or(false);
-        let tools: Vec<Value> = if android {
-            Vec::new()
-        } else {
-            TOOLS
-                .iter()
-                .map(|tool| {
-                    serde_json::json!({
-                        "name": tool.name,
-                        "description": tool.description,
-                        "input_schema": tool.input_schema,
-                    })
+        // The list is platform-independent: whether a shell can actually run
+        // is the host's decision. A host with no execution manager withholds
+        // the `process` grant and omits the `shell` role from its catalog, so
+        // advertising it here never promises a capability the host refuses.
+        let tools: Vec<Value> = TOOLS
+            .iter()
+            .map(|tool| {
+                serde_json::json!({
+                    "name": tool.name,
+                    "description": tool.description,
+                    "input_schema": tool.input_schema,
                 })
-                .collect()
-        };
+            })
+            .collect();
         Ok(serde_json::to_vec(&serde_json::json!({ "tools": tools })).unwrap_or_default())
     }
 }
@@ -320,9 +311,11 @@ mod tests {
     }
 
     #[test]
-    fn tools_list_is_empty_on_android() {
-        // The host denies `process` there, so the agent must not be offered a
-        // shell tool that can only fail at execution time.
+    fn tools_list_is_platform_independent() {
+        // Android with a PRoot execution manager runs shell.run like any other
+        // host; when no execution manager is wired the host withholds the
+        // `process` grant and hides the `shell` role from its own catalog.
+        // The plugin therefore lists its tools on every platform.
         let ctx = RecordingContext {
             exec_calls: vec![],
             android: true,
@@ -330,7 +323,13 @@ mod tests {
         let mut plugin = ToolShellPlugin::new(ctx);
         let output = plugin.call("shell.tools.list", b"{}").unwrap();
         let parsed: Value = serde_json::from_slice(&output).unwrap();
-        assert_eq!(parsed["tools"], serde_json::json!([]));
+        let names: Vec<&str> = parsed["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["shell.run", "shell.tools.list"]);
     }
 
     #[test]

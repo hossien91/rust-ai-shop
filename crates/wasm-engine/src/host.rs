@@ -242,11 +242,10 @@ fn error_slot_message(error: &PluginError) -> String {
 }
 
 fn granted(capabilities: &[Capability], needed: &Capability) -> bool {
-    // Android has no sidecar/process escape hatch: even a manifest that asks
-    // for `process` must be refused by the exec, spawn and require imports.
-    if cfg!(target_os = "android") && matches!(needed, Capability::Process) {
-        return false;
-    }
+    // `process` is stripped from the store's grants at instantiation when the
+    // host has no execution manager that can run it (see `engine.rs`), so the
+    // Android policy and the desktop no-executor case need no special case
+    // here: exec, spawn and require all consult the same list.
     capabilities
         .iter()
         .any(|held| plugin_sdk::allows(held, needed))
@@ -928,6 +927,7 @@ fn host_exec_impl(caller: &mut Caller<'_, HostState>, args: &[Val]) -> i64 {
     let Some(kernel) = kernel_of(caller) else {
         return -1;
     };
+    let services = caller.data().services.clone();
     let capabilities = caller.data().capabilities.clone();
     let bytes = match read_guest_bytes(caller, &kernel, req_ptr, req_len) {
         Ok(bytes) => bytes,
@@ -944,31 +944,18 @@ fn host_exec_impl(caller: &mut Caller<'_, HostState>, args: &[Val]) -> i64 {
             );
         }
     };
-    let Some(command) = request_json
+    if request_json
         .get("command")
         .and_then(serde_json::Value::as_str)
-    else {
+        .is_none()
+    {
         return fail_neg(
             caller,
             &kernel,
             STATUS_INVALID_INPUT,
             "exec request needs a `command` string",
         );
-    };
-    let command = command.to_string();
-    let args_vec: Vec<String> = request_json
-        .get("args")
-        .and_then(serde_json::Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let cwd = request_json
-        .get("cwd")
-        .and_then(serde_json::Value::as_str)
-        .map(String::from);
+    }
     // `Process` capability check: exec needs `process` capability.
     if !granted(&capabilities, &Capability::Process) {
         return fail_neg(
@@ -978,30 +965,15 @@ fn host_exec_impl(caller: &mut Caller<'_, HostState>, args: &[Val]) -> i64 {
             "capability `process` was not granted",
         );
     }
-    // Execute the command.
-    let mut cmd = std::process::Command::new(&command);
-    cmd.args(&args_vec);
-    if let Some(ref work_dir) = cwd {
-        cmd.current_dir(work_dir);
-    }
-    let output = match cmd.output() {
-        Ok(out) => out,
-        Err(error) => {
-            return fail_neg(
-                caller,
-                &kernel,
-                STATUS_ERROR,
-                &format!("exec failed: {error}"),
-            );
-        }
+    // The manager rejects requests it cannot honour (bad limits, unknown or
+    // unavailable backend, command policy) instead of spawning anything
+    // directly: this import has no process primitives of its own, so the
+    // configured ExecutionManager decides what runs, where and for how long.
+    let result = match services.exec_request(&bytes) {
+        Ok(result) => result,
+        Err(error) => return fail_plugin_error(caller, &kernel, &error),
     };
-    let result = serde_json::json!({
-        "status": output.status.code().unwrap_or(-1),
-        "stdout": String::from_utf8_lossy(&output.stdout),
-        "stderr": String::from_utf8_lossy(&output.stderr),
-    })
-    .to_string();
-    match write_guest_result(caller, &kernel, out_ptr, cap, result.as_bytes()) {
+    match write_guest_result(caller, &kernel, out_ptr, cap, &result) {
         Ok(written) => written,
         Err(error) => fail_neg(caller, &kernel, STATUS_ERROR, &error),
     }

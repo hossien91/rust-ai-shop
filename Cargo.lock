@@ -682,6 +682,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "exec-mgr"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "tar",
+ "tempfile",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "extism-convert"
 version = "1.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1031,6 +1045,7 @@ dependencies = [
  "base64 0.23.1",
  "config",
  "ed25519-dalek",
+ "exec-mgr",
  "flate2",
  "getrandom 0.4.4",
  "kernel",
@@ -1058,9 +1073,11 @@ dependencies = [
 name = "host-android"
 version = "0.1.0"
 dependencies = [
+ "exec-mgr",
  "host",
  "jni",
  "plugin-sdk",
+ "tempfile",
 ]
 
 [[package]]

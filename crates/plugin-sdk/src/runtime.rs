@@ -200,6 +200,36 @@ pub trait RuntimeServices: Send + Sync {
             message: String::from("no fs access is wired into this host"),
         })
     }
+    /// Run one process-execution request (`process`, JSON-encoded
+    /// `{command, args, cwd?, env?, timeout_ms?, ...}`) through the host's
+    /// execution manager.
+    ///
+    /// The reply is a JSON object: `{status, stdout, stderr, exit_code,
+    /// signal, timed_out, stdout_truncated, stderr_truncated, backend,
+    /// duration_ms}`. Requests are passed as bytes so this trait stays
+    /// usable from WASM guests, which cannot share host Rust types.
+    ///
+    /// Deny-by-default: a host with no execution manager wired in answers
+    /// with a typed error instead of pretending the command ran.
+    fn exec_request(&self, request: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let _ = request;
+        Err(PluginError::Host {
+            operation: "exec",
+            message: String::from("no execution manager is wired into this host"),
+        })
+    }
+
+    /// Whether this host currently has an execution manager that can run
+    /// at least one request.
+    ///
+    /// The WASM runtime consults this when deciding whether a sandbox's
+    /// `process` grant can ever succeed. On Android the process capability
+    /// is withheld unless a PRoot-backed manager is configured and its
+    /// rootfs and tracer are present.
+    fn exec_available(&self) -> bool {
+        false
+    }
+
     /// Run a tool on another plugin through the service bridge
     /// (`service:<name>`, granted by the caller's sandbox).
     ///

@@ -6,6 +6,7 @@ members = [
     "crates/wasm-engine",
     "crates/host",
     "crates/plugin-sdk",
+    "crates/exec-mgr",
     "crates/host-android",
     "plugins/hello-tool",
     "plugins/model-openai",

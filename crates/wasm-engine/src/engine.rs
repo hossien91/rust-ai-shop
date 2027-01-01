@@ -223,7 +223,14 @@ impl WasmPlugin {
                 })?;
         }
         let wasi = wasi_builder.build_p1();
-        let capabilities = Arc::new(sandbox.capabilities.clone());
+        // Withhold `process` unless this host can actually execute commands
+        // (no execution manager wired, or on Android no PRoot rootfs/tracer):
+        // exec, spawn and require then refuse the grant consistently.
+        let mut capabilities = sandbox.capabilities.clone();
+        if !services.exec_available() {
+            capabilities.retain(|capability| !matches!(capability, kernel::Capability::Process));
+        }
+        let capabilities = Arc::new(capabilities);
         let budget = sandbox.fuel.unwrap_or(DEFAULT_FUEL);
         let timeout = sandbox.timeout;
 

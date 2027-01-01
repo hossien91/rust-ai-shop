@@ -15,10 +15,11 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 #[allow(unused_imports)]
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
+use exec_mgr::{ExecConfig, ExecError, ExecRequest, ExecutionManager};
 use plugin_sdk::{
     HttpRequest, HttpResponse, LogLevel, PluginError, PluginInstance, RuntimeServices, Secret,
     ToolService,
@@ -90,6 +91,7 @@ pub struct BuiltinsServices {
     bridge: ServiceBridge,
     ui_dir: Option<PathBuf>,
     workspace: Arc<crate::workspace::Workspace>,
+    executor: Option<Arc<ExecutionManager>>,
 }
 
 impl BuiltinsServices {
@@ -105,11 +107,56 @@ impl BuiltinsServices {
                     .unwrap_or_default()
                     .join("workspace"),
             )),
+            executor: None,
         };
         services
             .bridge
             .provide(STORAGE_SERVICE, Arc::new(NativeStorageService { storage }));
         services
+    }
+
+    /// Install the execution manager that `host_exec` delegates to.
+    pub fn with_executor(mut self, executor: Arc<ExecutionManager>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
+    /// Build an execution manager from the `AISHOP_EXEC_*` environment (see
+    /// [`ExecConfig::from_env`]) for `workspace_root` and install it.
+    ///
+    /// A configuration error is logged and leaves the services without an
+    /// executor, so `host_exec` fails closed with "no execution manager"
+    /// rather than silently falling back to a different policy.
+    pub fn with_executor_from_env(mut self, workspace_root: &Path) -> Self {
+        match ExecConfig::from_env(Some(workspace_root)).and_then(ExecConfig::build) {
+            Ok(manager) => {
+                let available = manager.has_available_backend();
+                let summary = format!(
+                    "execution manager installed: default backend `{}` ({})",
+                    manager.default_backend(),
+                    if available {
+                        "available"
+                    } else {
+                        "no backend available yet"
+                    }
+                );
+                let _ = self
+                    .builtins
+                    .log
+                    .write(if available { "info" } else { "warn" }, &summary);
+                self.executor = Some(Arc::new(manager));
+            }
+            Err(error) => {
+                let summary = format!("execution manager disabled: {error}");
+                let _ = self.builtins.log.write("warn", &summary);
+            }
+        }
+        self
+    }
+
+    /// The installed execution manager, if any.
+    pub fn executor(&self) -> Option<Arc<ExecutionManager>> {
+        self.executor.clone()
     }
 
     /// Serve `host_ui` operations out of `ui_dir` (`filesDir/ui`).
@@ -194,6 +241,24 @@ impl ServiceBridge {
             .keys()
             .cloned()
             .collect()
+    }
+}
+
+/// Translate an execution-manager failure into the plugin-visible error.
+fn exec_error_to_plugin(error: ExecError) -> PluginError {
+    match error {
+        ExecError::InvalidRequest(message) => PluginError::InvalidInput {
+            tool: "host_exec".to_string(),
+            reason: message,
+        },
+        ExecError::UnknownBackend(name) => PluginError::InvalidInput {
+            tool: "host_exec".to_string(),
+            reason: format!("unknown exec backend `{name}`"),
+        },
+        other => PluginError::Host {
+            operation: "exec",
+            message: other.to_string(),
+        },
     }
 }
 
@@ -490,13 +555,13 @@ impl RuntimeServices for BuiltinsServices {
         // Every role the bridge publishes — what `host_list_services`
         // hands an orchestrator so it can build its tool catalog.
         let services = self.bridge.services();
-        // Android refuses the `process` capability outright (see
-        // `wasm_engine::host::granted`), so a `tool-shell` provider can never
-        // run there. Keep its role out of the catalog instead of advertising
-        // a tool the agent can only call to receive a capability error. The
-        // dead-end stays honest for direct `tool_call` attempts through the
-        // provider's own capability error.
-        if cfg!(target_os = "android") {
+        // Android without a working execution backend withholds the
+        // `process` capability from every plugin (see `wasm_engine`'s
+        // instantiate), so a `tool-shell` provider could never run there.
+        // Keep its role out of the catalog instead of advertising a tool the
+        // agent can only call to receive a permission error. With a PRoot
+        // execution manager wired in, the role is published normally.
+        if cfg!(target_os = "android") && !self.exec_available() {
             services
                 .into_iter()
                 .filter(|service| service != "shell")
@@ -504,6 +569,45 @@ impl RuntimeServices for BuiltinsServices {
         } else {
             services
         }
+    }
+
+    fn exec_available(&self) -> bool {
+        self.executor
+            .as_ref()
+            .is_some_and(|executor| executor.has_available_backend())
+    }
+
+    fn exec_request(&self, request: &[u8]) -> Result<Vec<u8>, PluginError> {
+        let Some(executor) = &self.executor else {
+            return Err(PluginError::Host {
+                operation: "exec",
+                message: "no execution manager is configured on this host".to_string(),
+            });
+        };
+        let request: ExecRequest =
+            serde_json::from_slice(request).map_err(|error| PluginError::InvalidInput {
+                tool: "host_exec".to_string(),
+                reason: format!("invalid exec request: {error}"),
+            })?;
+        let result = executor.execute(request).map_err(exec_error_to_plugin)?;
+        let reply = serde_json::json!({
+            "status": result.exit_code.unwrap_or(-1),
+            "stdout": String::from_utf8_lossy(&result.stdout),
+            "stderr": String::from_utf8_lossy(&result.stderr),
+            "exit_code": result.exit_code,
+            "signal": result.signal,
+            "timed_out": result.timed_out,
+            "stdout_truncated": result.stdout_truncated,
+            "stderr_truncated": result.stderr_truncated,
+            "truncated": result.stdout_truncated || result.stderr_truncated,
+            "backend": result.backend,
+            "duration_ms": result.duration_ms,
+            "session_id": result.session_id,
+        });
+        serde_json::to_vec(&reply).map_err(|error| PluginError::Host {
+            operation: "exec",
+            message: format!("could not encode exec result: {error}"),
+        })
     }
 
     fn system_info(&self) -> plugin_sdk::SystemInfo {

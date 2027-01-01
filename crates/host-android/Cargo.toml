@@ -11,6 +11,9 @@ description = "JNI bridge for the Android shell: Keystore-backed Secrets source 
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+# Used by the Android PRoot executor helper (kept outside `cfg(android)` so it
+# is still compile-checked on desktop hosts).
+exec-mgr = { path = "../exec-mgr" }
 plugin-sdk = { path = "../plugin-sdk" }
 
 [target.'cfg(target_os = "android")'.dependencies]
@@ -18,3 +21,6 @@ plugin-sdk = { path = "../plugin-sdk" }
 # in-process so the Kotlin shell needs no external backend binary.
 host = { path = "../host" }
 jni = "0.22"
+
+[dev-dependencies]
+tempfile = "3.27.0"

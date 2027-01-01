@@ -240,10 +240,12 @@ impl WasmBridge {
         if let Some(plugins_dir) = plugin_dir.parent() {
             crate::builtin::migrate_legacy_sidecar(&storage, plugins_dir)?;
         }
+        let workspace = default_workspace_dir(data_dir);
         let services: Arc<dyn RuntimeServices> = Arc::new(
             crate::runtime::BuiltinsServices::new(builtins)
                 .with_ui_dir(ui_dir)
-                .with_workspace_dir(default_workspace_dir(data_dir)),
+                .with_workspace_dir(workspace.clone())
+                .with_executor_from_env(&workspace),
         );
         Self::load_with_services(plugin_dir, services)
     }
@@ -630,6 +632,32 @@ impl PluginRouter {
         secrets: Arc<dyn plugin_sdk::Secrets>,
         export_sink: Option<Arc<dyn crate::workspace::ExportSink>>,
     ) -> Result<(Self, Vec<String>), Box<dyn std::error::Error>> {
+        Self::load_all_with_ui_and_executor(
+            plugins_dir,
+            data_dir,
+            ui_dir,
+            workspace_dir,
+            secrets,
+            export_sink,
+            None,
+        )
+    }
+
+    /// [`load_all_with_ui_and_workspace`] with an explicit execution manager.
+    ///
+    /// `None` builds one from the `AISHOP_EXEC_*` environment (see
+    /// [`crate::runtime::BuiltinsServices::with_executor_from_env`]). Android
+    /// passes a PRoot manager built from paths it knows, because it has no
+    /// environment to configure.
+    pub fn load_all_with_ui_and_executor(
+        plugins_dir: &Path,
+        data_dir: &Path,
+        ui_dir: &Path,
+        workspace_dir: &Path,
+        secrets: Arc<dyn plugin_sdk::Secrets>,
+        export_sink: Option<Arc<dyn crate::workspace::ExportSink>>,
+        executor: Option<Arc<exec_mgr::ExecutionManager>>,
+    ) -> Result<(Self, Vec<String>), Box<dyn std::error::Error>> {
         // ONE services object for every bundle: one builtins install
         // (shared log/kv) and — what `agent.run` on a phone needs — ONE
         // service bridge, so a plugin's `call_service` reaches the other
@@ -649,6 +677,10 @@ impl PluginRouter {
         let mut services = crate::runtime::BuiltinsServices::new(builtins)
             .with_ui_dir(ui_dir)
             .with_workspace_dir(workspace_dir);
+        services = match executor {
+            Some(manager) => services.with_executor(manager),
+            None => services.with_executor_from_env(workspace_dir),
+        };
         if let Some(sink) = export_sink {
             services = services.with_export_sink(sink);
         }
