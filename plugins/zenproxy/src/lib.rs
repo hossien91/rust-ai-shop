@@ -392,7 +392,7 @@ fn record_model_failure(
 ) {
     let entry = health.entry(model.to_owned()).or_default();
     entry.failures = entry.failures.saturating_add(1);
-    let shift = entry.failures.saturating_sub(1).min(6) as u32;
+    let shift = entry.failures.saturating_sub(1).min(6);
     let backoff = MODEL_COOLDOWN_BASE_MS
         .saturating_mul(1u64 << shift)
         .min(MODEL_COOLDOWN_MAX_MS);
@@ -1345,7 +1345,7 @@ impl<C: Context> ZenProxyPlugin<C> {
             .enumerate()
             .filter(|(_, model)| requested.as_deref() != Some(model.as_str()))
             .collect();
-        rest.sort_by(|left, right| rank(left).cmp(&rank(right)));
+        rest.sort_by_key(&rank);
 
         let mut ordered = Vec::with_capacity(rest.len() + usize::from(requested.is_some()));
         if let Some(requested) = requested {

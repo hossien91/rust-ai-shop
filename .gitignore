@@ -6,3 +6,4 @@ crates/*/target/
 local.properties
 storage.sqlite*
 .bak
+__pycache__/
